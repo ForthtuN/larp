@@ -1,0 +1,46 @@
+name: CNF RCAS Windows
+on:
+  push:
+    branches: [rcas-dlss]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    name: Release
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked --release -p larp
+      - name: Smoke test and stage the update
+        shell: pwsh
+        run: |
+          & ./target/release/larp.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force package/bin | Out-Null
+          Copy-Item target/release/larp.exe package/bin/
+          Copy-Item LICENSE,docs/rcas.md package/
+          $env:GITHUB_SHA | Set-Content package/BUILD-COMMIT.txt
+          "$((Get-FileHash package/bin/larp.exe -Algorithm SHA256).Hash)  bin/larp.exe" | Set-Content package/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: larp-cnf-rcas-windows-update
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
+  test:
+    name: Test
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-gpu --lib sharpen::tests

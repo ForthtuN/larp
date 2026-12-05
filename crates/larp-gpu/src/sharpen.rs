@@ -1,9 +1,8 @@
 //! Sharpening of the upscaled picture, one strength for whichever upscaler
 //! answers the title's (the layer's settings, [`ask`]): FSR sharpens with
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
-//! has no sharpening of its own, so an NVIDIA Image Scaling pass of ours in
-//! its sharpen-only mode runs on DLSS's output, in the title's list where
-//! the dispatch stands. With the title's own upscaler nothing is sharpened.
+//! has no sharpening of its own, so an NIS (sharpen-only) or RCAS pass runs
+//! on DLSS's output in the title's command list. With the title's own upscaler nothing is sharpened.
 //!
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
 //! FSR object's sharpness, 0 from its constructor), and its own sharpening
@@ -60,6 +59,13 @@ use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+static RCAS_SELECTED: AtomicBool = AtomicBool::new(false);
+
+/// Selects RCAS instead of NIS for subsequent DLSS evaluations.
+pub fn ask_rcas(rcas: bool) {
+    RCAS_SELECTED.store(rcas, Relaxed);
+}
+
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
@@ -71,6 +77,9 @@ pub fn ask(strength: f64) {
 pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
+
+const RCAS: &str = include_str!("rcas.hlsl");
+const RCAS_BLOCK: u32 = 8;
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
@@ -90,6 +99,7 @@ const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
+static FAILED_PIPE: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 /// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
 /// whether it was HDR.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
@@ -101,7 +111,7 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!("sharpening: post-DLSS pass given up for the run; DLSS's picture is not sharpened: {why}");
     }
 }
 
@@ -194,9 +204,12 @@ fn source(hdr: bool) -> String {
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
+const fn pipeline_index(hdr: bool, rcas: bool) -> usize {
+    (hdr as usize) + 2 * (rcas as usize)
+}
+
 /// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+/// pipelines for both algorithms in SDR and linear HDR, and our texture.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -204,7 +217,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -286,25 +299,35 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: std::array::from_fn(|_| OnceLock::new()),
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
-            .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+    /// One independent pipeline per algorithm and color mode.
+    fn pipeline(&self, device: &ID3D12Device, hdr: bool, rcas: bool) -> Option<&ID3D12PipelineState> {
+        self.pipelines[pipeline_index(hdr, rcas)]
+            .get_or_init(|| match self.make(device, hdr, rcas) {
+                Ok(pipeline) => Some(pipeline),
+                Err(err) => {
+                    let name = if rcas { "RCAS" } else { "NIS" };
+                    tracing::warn!("sharpening: {name} pipeline failed (HDR {hdr}): {err}");
+                    let _ = FAILED_PIPE[pipeline_index(hdr, rcas)].set(format!("{name}: {err}"));
+                    None
+                }
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, hdr: bool, rcas: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let hlsl = if rcas {
+            format!("#define LARP_RCAS_HDR {}\n{RCAS}", u8::from(hdr))
+        } else {
+            source(hdr)
+        };
+        let code = crate::host::compile(&hlsl, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -370,7 +393,7 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            "sharpening: a copy of the DLSS output made for its size and format"
         );
         *copy = Some(made.clone());
         Some(made)
@@ -408,12 +431,20 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let rcas = RCAS_SELECTED.load(Relaxed);
+    let Some(pipeline) = pass.pipeline(&host.device, hdr, rcas) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
+    let nis = config(strength, width, height, hdr);
+    // Same root signature; RCAS uses the first four DWORDs at b0.
+    let rcas_constants = [strength.to_bits(), width, height, 0];
+    let (constant_count, constants, block, name) = if rcas {
+        (4, rcas_constants.as_ptr().cast::<c_void>(), RCAS_BLOCK, "RCAS")
+    } else {
+        (CONSTANTS, (&raw const nis).cast::<c_void>(), BLOCK, "NIS")
+    };
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -437,31 +468,35 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, if rcas { "layer: RCAS sharpening of DLSS's picture" } else { "layer: NIS sharpening of DLSS's picture" });
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("{name} sharpening: DLSS output copied and sharpened"));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
+        crate::shows::wrote(cpu(0), Some(&copy), "as the sharpening input");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+        crate::shows::wrote(cpu(1), Some(output), "as the sharpening output");
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRoot32BitConstants(0, constant_count, constants, 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        l.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
     }
     list.keep(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
+    static FIRST_RECORDED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    if !FIRST_RECORDED[pipeline_index(hdr, rcas)].swap(true, Relaxed) {
+        tracing::info!(name, hdr, width, height, strength, "sharpening: mode recorded after DLSS");
+    }
 }
 
 /// For the settings menu: which sharpener runs, or why none.
@@ -469,19 +504,24 @@ pub fn status() -> String {
     if strength() <= 0.0 {
         return larp_core::i18n::text("status.sharpen_off").to_owned();
     }
-    if let Some(why) = GIVEN_UP.get() {
-        return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
-    }
+    let rcas = RCAS_SELECTED.load(Relaxed);
     match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) {
-                larp_core::i18n::text("status.sharpen_mode_hdr")
-            } else {
-                "SDR"
-            };
-            larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+        crate::dlss::DLSS => {
+            if let Some(why) = GIVEN_UP.get() {
+                return larp_core::i18n::format("status.sharpen_failed", &[why]);
+            }
+            if LAST_DLSS.load(Relaxed) == 0 {
+                let key = if rcas { "status.sharpen_rcas" } else { "status.sharpen_nis" };
+                return larp_core::i18n::text(key).to_owned();
+            }
+            let hdr = HDR.load(Relaxed);
+            if let Some(why) = FAILED_PIPE[pipeline_index(hdr, rcas)].get() {
+                return larp_core::i18n::format("status.sharpen_failed", &[why]);
+            }
+            let mode = if hdr { larp_core::i18n::text("status.sharpen_mode_hdr") } else { "SDR" };
+            let key = if rcas { "status.sharpen_rcas_mode" } else { "status.sharpen_nis_mode" };
+            larp_core::i18n::format(key, &[&mode])
         }
-        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
@@ -494,11 +534,36 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
+        "  sharpening (DLSS output) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
          output made{}",
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::s;
+
+    #[test]
+    fn rcas_shaders_compile_for_sdr_and_hdr() {
+        for hdr in [false, true] {
+            let source = format!("#define LARP_RCAS_HDR {}\n{RCAS}", u8::from(hdr));
+            let bytecode = crate::host::compile(&source, s!("main"), s!("cs_5_1"))
+                .unwrap_or_else(|err| panic!("RCAS compile failed (HDR {hdr}): {err}"));
+            assert!(bytecode.starts_with(b"DXBC"));
+        }
+    }
+
+    #[test]
+    fn sharpening_pipelines_are_distinct() {
+        assert_eq!(
+            [pipeline_index(false, false), pipeline_index(true, false),
+             pipeline_index(false, true), pipeline_index(true, true)],
+            [0, 1, 2, 3],
+        );
+    }
 }
