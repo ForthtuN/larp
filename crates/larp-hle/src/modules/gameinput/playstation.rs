@@ -244,20 +244,26 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The effects to send: the title's own effects (from the hook) when it
-/// has an active effect, otherwise the trigger levels GameInput's
-/// `SetRumble` carries.
+/// Prefer the title's adaptive effect independently on each trigger.
+/// A trigger with no active effect falls back to its own GameInput rumble level.
+fn combine_triggers(built: Triggers, levels: Triggers) -> Triggers {
+    let pick = |effect: Trigger, level: Trigger| {
+        if effect[0] != 0 { effect } else { level }
+    };
+    Triggers {
+        left: pick(built.left, levels.left),
+        right: pick(built.right, levels.right),
+    }
+}
+
+/// The effects to send to the pad.
 pub(super) fn triggers() -> Triggers {
     match trigger_mode_override() {
         Some("2") => return test_effect(),
         Some("3") => return title_demo_effect(),
         _ => {}
     }
-    let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
-    }
-    lock_triggers(&LEVELS)
+    combine_triggers(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -276,6 +282,21 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
     Triggers {
         left: transition(sent.left, wanted.left),
         right: transition(sent.right, wanted.right),
+    }
+}
+
+/// After an unconfirmed write either the previous or the attempted effect
+/// might be on the pad. Retain any possibly active effect so a subsequent
+/// request for zero still sends the explicit hardware release.
+#[cfg(any(windows, test))]
+fn possible_triggers(previous: Triggers, attempted: Triggers) -> Triggers {
+    let active = |effect: Trigger| effect[0] != 0 && effect[0] != 0x05;
+    let pick = |old: Trigger, new: Trigger| {
+        if active(old) { old } else if active(new) { new } else { [0; 11] }
+    };
+    Triggers {
+        left: pick(previous.left, attempted.left),
+        right: pick(previous.right, attempted.right),
     }
 }
 
@@ -774,7 +795,7 @@ pub(super) fn slots(
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -801,7 +822,8 @@ mod host {
 
     use super::{
         DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
+        possible_triggers, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -985,7 +1007,7 @@ mod host {
         }
         // SAFETY: the write started above.
         if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
+            return put as usize == report.len();
         }
         // SAFETY: cancel the write and wait for it to end, so nothing reads
         // the report once we return.
@@ -1134,21 +1156,22 @@ mod host {
         };
         let lightbar = configured_lightbar();
         let mut sent_lightbar = false;
-        let mut write_failed = false;
+        // A failed output remains pending, with a short backoff so a broken
+        // HID endpoint cannot monopolize its reader.
+        let mut retry_after: Option<Instant> = None;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
             let wanted_triggers = triggers();
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar
+                || retry_after.is_some())
+                && retry_after.is_none_or(|at| Instant::now() >= at)
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = true;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1158,13 +1181,23 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = true;
+                    retry_after = None;
+                } else {
+                    if retry_after.is_none() {
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad rumble report did not go out; will retry"
+                        );
+                    }
+                    // The write may have reached the device before timing out.
+                    // Do not lose the ability to explicitly release either trigger.
+                    sent_triggers = possible_triggers(sent_triggers, wanted_triggers);
+                    retry_after = Some(Instant::now() + Duration::from_millis(u64::from(WRITE_MS)));
                 }
             }
             // SAFETY: plain data; only the event is set.
@@ -1664,6 +1697,41 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn adaptive_effects_fall_back_per_trigger() {
+        let adaptive = zone_effect(0x21, 3, 0);
+        let rumble = zone_effect(0x26, 4, 40);
+        let levels = Triggers { left: rumble, right: rumble };
+        let left_only = Triggers { left: adaptive, right: [0; 11] };
+        let right_only = Triggers { left: [0; 11], right: adaptive };
+        assert_eq!(combine_triggers(left_only, levels).left, adaptive);
+        assert_eq!(combine_triggers(left_only, levels).right, rumble);
+        assert_eq!(combine_triggers(right_only, levels).left, rumble);
+        assert_eq!(combine_triggers(right_only, levels).right, adaptive);
+        assert_eq!(combine_triggers(Triggers::default(), levels).left, rumble);
+        assert_eq!(combine_triggers(Triggers::default(), levels).right, rumble);
+    }
+
+    #[test]
+    fn failed_writes_preserve_explicit_release_on_both_triggers() {
+        let effect = zone_effect(0x21, 3, 0);
+        let left = Triggers { left: effect, right: [0; 11] };
+        let right = Triggers { left: [0; 11], right: effect };
+        // A failed write may have started an effect even from a clean state.
+        let uncertain = possible_triggers(Triggers::default(), left);
+        let released = resolve_trigger_transition(uncertain, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, [0; 11]);
+        // A later failure may leave the old or the new trigger active.
+        let uncertain = possible_triggers(uncertain, right);
+        let uncertain = possible_triggers(uncertain, Triggers::default());
+        let released = resolve_trigger_transition(uncertain, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, effect_off());
+        assert_eq!(resolve_trigger_transition(uncertain, right).left, effect_off());
+        assert_eq!(resolve_trigger_transition(uncertain, right).right, effect);
     }
 
     #[test]
