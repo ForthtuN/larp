@@ -213,6 +213,22 @@ pub(super) fn encode_multi_position(mode: u8, strengths: [u8; 10], frequency_hz:
     effect
 }
 
+/// Sony's uniform zone-bitmask form across all 10 zones (`force` in `0..=7`).
+fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
+    let mut effect = [0u8; 11];
+    effect[0] = mode;
+    effect[1] = 0xFF; // zones 0..7
+    effect[2] = 0x03; // zones 8..9
+    let force = u32::from(force.min(7));
+    let mut bits = 0u32;
+    for zone in 0..10 {
+        bits |= force << (3 * zone);
+    }
+    effect[3..7].copy_from_slice(&bits.to_le_bytes());
+    effect[9] = frequency;
+    effect
+}
+
 static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
     left: [0; 11],
     right: [0; 11],
