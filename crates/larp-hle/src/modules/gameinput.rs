@@ -27,6 +27,10 @@ use crate::{HleExport, HleModule};
 pub mod mouse;
 mod taps;
 mod playstation;
+#[cfg(any(windows, test))]
+mod ps5_trigger;
+#[cfg(any(windows, test))]
+mod haptics;
 mod script;
 mod sdl;
 mod stats;
@@ -67,9 +71,11 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
-pub fn install_dualsense_triggers() {
-    playstation::install_hook();
+/// Installs independently guarded DualSense trigger and audio-haptics hooks.
+pub fn install_dualsense_triggers(size: usize, known_build: bool) {
+    playstation::install_hook(size, known_build);
+    #[cfg(windows)]
+    haptics::install(size, known_build);
 }
 
 /// The documented errors.
