@@ -40,7 +40,8 @@ jobs:
           # on post-1.1.6 pipeline-identity code and is unnecessary on this PC.
           apply_pr 525 459db1396fe1703265add4bccf81753bbd016c0c b72066abcc7129909000901052bfd1c7259bf15c --exclude=crates/larp-gpu/src/host.rs
           git diff 459db1396fe1703265add4bccf81753bbd016c0c...b72066abcc7129909000901052bfd1c7259bf15c -- crates/larp-gpu/src/host.rs > host.patch
-          python -c "import re,pathlib; p=pathlib.Path('host.patch'); s=p.read_text(); parts=re.split(r'(?m)(?=^@@ )',s); drop=[x for x in parts[1:] if 'EnumAdapterByGpuPreference' in x]; assert len(drop)==1; p.write_text(parts[0]+''.join(x for x in parts[1:] if x not in drop))"
+          # Preserve Git patch LF bytes on the Windows runner.
+          python -c "import re,pathlib; p=pathlib.Path('host.patch'); s=p.read_bytes(); parts=re.split(rb'(?m)(?=^@@ )',s); drop=[x for x in parts[1:] if b'EnumAdapterByGpuPreference' in x]; assert len(drop)==1; p.write_bytes(parts[0]+b''.join(x for x in parts[1:] if x not in drop))"
           git apply --3way --index host.patch
           rm host.patch
           git diff --cached --check
