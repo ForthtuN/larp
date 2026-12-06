@@ -911,7 +911,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, request_single_sdl_rumble, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1062,6 +1062,7 @@ mod host {
         id: u64,
         /// The open HID handle (`HANDLE` as `usize`); valid while listed in [`PADS`].
         handle: usize,
+        dualsense_output: bool,
         path: Vec<u16>,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
@@ -1116,6 +1117,59 @@ mod host {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
             pad.rumble = (low, high);
         }
+    }
+
+    fn single_ready_sdl_output(
+        allow: bool,
+        mut candidates: impl Iterator<Item = (u64, bool)>,
+    ) -> Option<u64> {
+        if !allow {
+            return None;
+        }
+        let (id, ready) = candidates.next()?;
+        (ready && candidates.next().is_none()).then_some(id)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn sdl_rumble_only_targets_one_ready_native_output() {
+        let target = |allow, candidates: &[(u64, bool)]| {
+            single_ready_sdl_output(allow, candidates.iter().copied())
+        };
+        assert_eq!(target(true, &[]), None);
+        assert_eq!(target(false, &[(1, true)]), None);
+        assert_eq!(target(true, &[(1, false)]), None);
+        assert_eq!(target(true, &[(1, true), (2, false)]), None);
+        assert_eq!(target(true, &[(1, true), (2, true)]), None);
+        assert_eq!(target(true, &[(1, true)]), Some(1));
+    }
+
+    /// SDL does not identify our HID connection. Route only when one SDL
+    /// DualSense was seen and exactly one usable native DualSense can match it.
+    /// On a route change, release only the previously owned connection.
+    pub(in super::super) fn request_single_sdl_rumble(
+        previous: Option<u64>,
+        allow: bool,
+        speeds: (u16, u16),
+    ) -> Option<u64> {
+        let mut pads = lock();
+        let target = single_ready_sdl_output(
+            allow,
+            pads.iter()
+                .filter(|pad| pad.dualsense_output && !pad.releasing)
+                .map(|pad| (pad.id, pad.state.is_some())),
+        );
+        if let Some(previous) = previous.filter(|id| Some(*id) != target)
+            && let Some(pad) = pads.iter_mut().find(|pad| pad.id == previous)
+        {
+            pad.rumble = (0, 0);
+        }
+        if let Some(target) = target
+            && let Some(pad) = pads.iter_mut().find(|pad| pad.id == target)
+        {
+            pad.rumble = speeds;
+        }
+        target
     }
 
     /// Stops rumble motors and releases DualSense adaptive triggers (`0x05`) on
@@ -1380,6 +1434,7 @@ mod host {
                         pads.push(Pad {
                             id,
                             handle: raw,
+                            dualsense_output: pad == Sony::DualSense && reports.output > 0,
                             path: path.clone(),
                             mac,
                             state: None,
