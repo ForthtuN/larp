@@ -59,11 +59,11 @@ use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
-static RCAS_SELECTED: AtomicBool = AtomicBool::new(false);
+static SHARPENER: SharpenerSelection = SharpenerSelection::new();
 
 /// Selects RCAS instead of NIS for subsequent DLSS evaluations.
 pub fn ask_rcas(rcas: bool) {
-    RCAS_SELECTED.store(rcas, Relaxed);
+    SHARPENER.set_rcas(rcas);
 }
 
 
@@ -204,8 +204,72 @@ fn source(hdr: bool) -> String {
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
-const fn pipeline_index(hdr: bool, rcas: bool) -> usize {
-    (hdr as usize) + 2 * (rcas as usize)
+/// Snapshot the menu choice once per dispatch so the pipeline and its
+/// constants cannot come from different algorithms during a live switch.
+struct SharpenerSelection(AtomicBool);
+
+impl SharpenerSelection {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn set_rcas(&self, rcas: bool) {
+        self.0.store(rcas, Relaxed);
+    }
+
+    fn mode(&self, hdr: bool) -> SharpenMode {
+        SharpenMode { hdr, rcas: self.0.load(Relaxed) }
+    }
+
+    fn dispatch_mode(&self, hdr: bool, strength: f32) -> Option<SharpenMode> {
+        (strength > 0.0).then(|| self.mode(hdr))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharpenMode {
+    hdr: bool,
+    rcas: bool,
+}
+
+impl SharpenMode {
+    const fn index(self) -> usize {
+        (self.hdr as usize) + 2 * (self.rcas as usize)
+    }
+
+    fn pipeline_slot<T>(self, slots: &[OnceLock<T>; 4]) -> &OnceLock<T> {
+        &slots[self.index()]
+    }
+
+    const fn block(self) -> u32 {
+        if self.rcas { RCAS_BLOCK } else { BLOCK }
+    }
+
+    const fn name(self) -> &'static str {
+        if self.rcas { "RCAS" } else { "NIS" }
+    }
+
+    fn constants(self, strength: f32, width: u32, height: u32) -> DispatchConstants {
+        if self.rcas {
+            DispatchConstants::Rcas([strength.to_bits(), width, height, 0])
+        } else {
+            DispatchConstants::Nis(config(strength, width, height, self.hdr))
+        }
+    }
+}
+
+enum DispatchConstants {
+    Rcas([u32; 4]),
+    Nis(Config),
+}
+
+impl DispatchConstants {
+    fn root_values(&self) -> (u32, *const c_void) {
+        match self {
+            Self::Rcas(values) => (values.len() as u32, values.as_ptr().cast()),
+            Self::Nis(values) => (CONSTANTS, (values as *const Config).cast()),
+        }
+    }
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -306,14 +370,14 @@ impl Pass {
     }
 
     /// One independent pipeline per algorithm and color mode.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool, rcas: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[pipeline_index(hdr, rcas)]
-            .get_or_init(|| match self.make(device, hdr, rcas) {
+    fn pipeline(&self, device: &ID3D12Device, mode: SharpenMode) -> Option<&ID3D12PipelineState> {
+        mode.pipeline_slot(&self.pipelines)
+            .get_or_init(|| match self.make(device, mode.hdr, mode.rcas) {
                 Ok(pipeline) => Some(pipeline),
                 Err(err) => {
-                    let name = if rcas { "RCAS" } else { "NIS" };
-                    tracing::warn!("sharpening: {name} pipeline failed (HDR {hdr}): {err}");
-                    let _ = FAILED_PIPE[pipeline_index(hdr, rcas)].set(format!("{name}: {err}"));
+                    let name = mode.name();
+                    tracing::warn!("sharpening: {name} pipeline failed (HDR {}): {err}", mode.hdr);
+                    let _ = mode.pipeline_slot(&FAILED_PIPE).set(format!("{name}: {err}"));
                     None
                 }
             })
@@ -423,7 +487,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    let Some(mode) = SHARPENER.dispatch_mode(hdr, strength) else { return };
+    if GIVEN_UP.get().is_some() {
         return;
     }
     // SAFETY: the host texture of the title's output, alive while the
@@ -431,20 +496,15 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let rcas = RCAS_SELECTED.load(Relaxed);
-    let Some(pipeline) = pass.pipeline(&host.device, hdr, rcas) else { return };
+    let Some(pipeline) = pass.pipeline(&host.device, mode) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let nis = config(strength, width, height, hdr);
-    // Same root signature; RCAS uses the first four DWORDs at b0.
-    let rcas_constants = [strength.to_bits(), width, height, 0];
-    let (constant_count, constants, block, name) = if rcas {
-        (4, rcas_constants.as_ptr().cast::<c_void>(), RCAS_BLOCK, "RCAS")
-    } else {
-        (CONSTANTS, (&raw const nis).cast::<c_void>(), BLOCK, "NIS")
-    };
+    let constants = mode.constants(strength, width, height);
+    let (constant_count, constant_ptr) = constants.root_values();
+    let block = mode.block();
+    let name = mode.name();
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -468,7 +528,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, if rcas { "layer: RCAS sharpening of DLSS's picture" } else { "layer: NIS sharpening of DLSS's picture" });
+    crate::cardzones::own(list, if mode.rcas { "layer: RCAS sharpening of DLSS's picture" } else { "layer: NIS sharpening of DLSS's picture" });
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("{name} sharpening: DLSS output copied and sharpened"));
     let l = &list.list;
@@ -486,7 +546,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, constant_count, constants, 0);
+        l.SetComputeRoot32BitConstants(0, constant_count, constant_ptr, 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
     }
@@ -494,7 +554,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
     static FIRST_RECORDED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
-    if !FIRST_RECORDED[pipeline_index(hdr, rcas)].swap(true, Relaxed) {
+    if !FIRST_RECORDED[mode.index()].swap(true, Relaxed) {
         tracing::info!(name, hdr, width, height, strength, "sharpening: mode recorded after DLSS");
     }
 }
@@ -504,7 +564,8 @@ pub fn status() -> String {
     if strength() <= 0.0 {
         return larp_core::i18n::text("status.sharpen_off").to_owned();
     }
-    let rcas = RCAS_SELECTED.load(Relaxed);
+    let mode = SHARPENER.mode(HDR.load(Relaxed));
+    let rcas = mode.rcas;
     match crate::dlss::upscaler() {
         crate::dlss::DLSS => {
             if let Some(why) = GIVEN_UP.get() {
@@ -514,11 +575,10 @@ pub fn status() -> String {
                 let key = if rcas { "status.sharpen_rcas" } else { "status.sharpen_nis" };
                 return larp_core::i18n::text(key).to_owned();
             }
-            let hdr = HDR.load(Relaxed);
-            if let Some(why) = FAILED_PIPE[pipeline_index(hdr, rcas)].get() {
+            if let Some(why) = mode.pipeline_slot(&FAILED_PIPE).get() {
                 return larp_core::i18n::format("status.sharpen_failed", &[why]);
             }
-            let mode = if hdr { larp_core::i18n::text("status.sharpen_mode_hdr") } else { "SDR" };
+            let mode = if mode.hdr { larp_core::i18n::text("status.sharpen_mode_hdr") } else { "SDR" };
             let key = if rcas { "status.sharpen_rcas_mode" } else { "status.sharpen_nis_mode" };
             larp_core::i18n::format(key, &[&mode])
         }
@@ -559,11 +619,49 @@ mod tests {
     }
 
     #[test]
-    fn sharpening_pipelines_are_distinct() {
-        assert_eq!(
-            [pipeline_index(false, false), pipeline_index(true, false),
-             pipeline_index(false, true), pipeline_index(true, true)],
-            [0, 1, 2, 3],
-        );
+    fn live_sharpener_switch_selects_cached_pipeline_and_matching_constants() {
+        let selection = SharpenerSelection::new();
+        let slots: [OnceLock<u32>; 4] = std::array::from_fn(|_| OnceLock::new());
+        let mut next = 0;
+        let mut pipeline = |mode: SharpenMode| {
+            *mode.pipeline_slot(&slots).get_or_init(|| {
+                next += 1;
+                next
+            })
+        };
+        let strength = 0.375_f32;
+        let (width, height) = (2560, 1440);
+        // Warm both NIS modes before switching, as when changing the menu
+        // after DLSS has already run. Keep both RCAS slots alive afterward.
+        let nis_sdr = pipeline(selection.dispatch_mode(false, strength).unwrap());
+        let nis_hdr = pipeline(selection.dispatch_mode(true, strength).unwrap());
+        for (hdr, expected_nis) in [(false, nis_sdr), (true, nis_hdr)] {
+            selection.set_rcas(true);
+            let mode = selection.dispatch_mode(hdr, strength).unwrap();
+            let rcas = pipeline(mode);
+            assert_ne!(rcas, expected_nis);
+            let constants = mode.constants(strength, width, height);
+            assert_eq!(constants.root_values().0, 4);
+            assert!(matches!(constants, DispatchConstants::Rcas(words)
+                if words == [strength.to_bits(), width, height, 0]));
+            assert_eq!((mode.name(), mode.block()), ("RCAS", 8));
+            assert!(selection.dispatch_mode(hdr, 0.0).is_none());
+
+            selection.set_rcas(false);
+            let mode = selection.dispatch_mode(hdr, strength).unwrap();
+            assert_eq!(pipeline(mode), expected_nis);
+            let constants = mode.constants(strength, width, height);
+            assert_eq!(constants.root_values().0, 28);
+            assert!(matches!(constants, DispatchConstants::Nis(values)
+                if values.input_viewport == [0, 0, width, height]
+                    && values.sharp_start_y == if hdr { 0.3 } else { 0.45 }));
+            assert_eq!((mode.name(), mode.block()), ("NIS", 32));
+            assert!(selection.dispatch_mode(hdr, 0.0).is_none());
+
+            selection.set_rcas(true);
+            assert_eq!(pipeline(selection.dispatch_mode(hdr, strength).unwrap()), rcas);
+            selection.set_rcas(false);
+        }
+        assert_eq!(next, 4, "four distinct pipeline slots initialized once");
     }
 }
