@@ -1,0 +1,47 @@
+name: DualSense PR head verification
+on:
+  push:
+    branches: [test/dualsense-pr-heads]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Windows Release and tests (${{ matrix.feature }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - feature: adaptive-triggers
+            ref: ed9870b0ce3a89c3f733eb3193052864535430a7
+            filter: modules::gameinput::playstation::tests
+          - feature: usb-haptics
+            ref: 02488e50a88d8b9ec941d4c7bd5f4ea9ab7356f6
+            filter: modules::gameinput::haptics
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      PR_HEAD: ${{ matrix.ref }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Verify the exact pull request head
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($actual -ne $env:PR_HEAD) { throw "Expected $env:PR_HEAD, got $actual" }
+          Write-Host "Testing $actual"
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked --release -p larp
+      - name: Smoke test Windows executable
+        shell: pwsh
+        run: |
+          & ./target/release/larp.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: cargo test --locked -p larp-hle --lib ${{ matrix.filter }}
+      - if: matrix.feature == 'adaptive-triggers'
+        run: cargo test --locked -p larp-hle --lib modules::gameinput::ps5_trigger
+      - if: matrix.feature == 'adaptive-triggers'
+        run: cargo test --locked -p larp-loader --lib vehicle_notch
