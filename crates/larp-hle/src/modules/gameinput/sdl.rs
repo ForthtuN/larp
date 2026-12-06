@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, playstation,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -77,6 +77,7 @@ const BUTTONS: [(c_int, u32); 14] = [
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
+const TOUCHPAD: c_int = 20;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
@@ -132,6 +133,8 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -318,6 +321,8 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    sony: Option<playstation::Sony>,
+    native_rumble: Option<u64>,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -331,14 +336,15 @@ struct Raw {
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    fn read(api: &Api, gamepad: Gamepad, sony: bool) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
                 buttons: BUTTONS
                     .iter()
                     .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                    .fold(0, |all, (_, bit)| all | bit)
+                    | (if sony && (api.get_gamepad_button)(gamepad, TOUCHPAD) { VIEW } else { 0 }),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -445,6 +451,9 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            if let Some(id) = pad.native_rumble {
+                playstation::rumble(id, 0, 0);
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -472,11 +481,25 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
-            let raw = Raw::read(&self.api, gamepad);
+            // SAFETY: SDL vendor/product properties are valid for this open pad.
+            let sony = unsafe {
+                playstation::Sony::of(
+                    (self.api.get_gamepad_vendor)(gamepad),
+                    (self.api.get_gamepad_product)(gamepad),
+                )
+            };
+            if sony == Some(playstation::Sony::DualSense)
+                && playstation::mode() != playstation::Mode::Off
+            {
+                let _ = playstation::pads(); // Starts the existing HID scan once.
+            }
+            let raw = Raw::read(&self.api, gamepad, sony.is_some());
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                sony,
+                native_rumble: None,
                 raw,
                 rumble: None,
             });
@@ -496,7 +519,7 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.sony.is_some());
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -521,6 +544,9 @@ impl Thread<'_> {
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let one_dualsense = self.pads.iter().flatten()
+            .filter(|pad| pad.sony == Some(playstation::Sony::DualSense))
+            .count() == 1;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -533,6 +559,17 @@ impl Thread<'_> {
                 continue;
             };
             let stop = speeds == (0, 0);
+            let native = one_dualsense && pad.sony == Some(playstation::Sony::DualSense)
+                && playstation::mode() != playstation::Mode::Off
+                && (playstation::enabled() || super::haptics::active());
+            if native || pad.native_rumble.is_some() {
+                let target = playstation::request_single_sdl_rumble(pad.native_rumble, native, speeds);
+                pad.native_rumble = target.filter(|_| !stop);
+                if target.is_some() {
+                    pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+                    continue;
+                }
+            }
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -557,6 +594,9 @@ impl Thread<'_> {
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            if let Some(id) = pad.native_rumble {
+                playstation::rumble(id, 0, 0);
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
