@@ -1,7 +1,7 @@
-name: CNF memory allocation and lifetime fixes
+name: CNF v1.1.7 memory and performance
 on:
   push:
-    branches: [fix-memory-lifetimes]
+    branches: [test-v1.1.7-memory-lifetimes]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,10 +30,10 @@ jobs:
           git config user.name "Temporary test integration"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           upstream=https://github.com/gamingwithhomie/larp.git
-          git fetch --no-tags "$upstream" "459db1396fe1703265add4bccf81753bbd016c0c"
-          test "$(git rev-parse FETCH_HEAD)" = "459db1396fe1703265add4bccf81753bbd016c0c"
-          git merge --no-ff --no-edit "459db1396fe1703265add4bccf81753bbd016c0c"
-          git merge-base --is-ancestor "459db1396fe1703265add4bccf81753bbd016c0c" HEAD
+          git fetch --no-tags "$upstream" "84241f6deda67b460405c11f2e9a14e82496a247"
+          test "$(git rev-parse FETCH_HEAD)" = "84241f6deda67b460405c11f2e9a14e82496a247"
+          git merge --no-ff --no-edit "84241f6deda67b460405c11f2e9a14e82496a247"
+          git merge-base --is-ancestor "84241f6deda67b460405c11f2e9a14e82496a247" HEAD
           apply_pr() {
             local pr="$1" base="$2" head="$3"
             shift 3
@@ -125,7 +125,7 @@ jobs:
           Set-Content -LiteralPath target/release/larp.sha256 -Value $hash -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-memory-lifetimes-${{ matrix.mask }}
+          name: larp-v1.1.7-memory-lifetimes-${{ matrix.mask }}
           path: |
             target/release/larp.exe
             target/release/larp.sha256
