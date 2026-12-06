@@ -1,0 +1,47 @@
+name: CNF 1.1.12 RCAS and DualSense Windows
+on:
+  push:
+    branches: [rcas-dualsense-v1.1.12]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    name: Release
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked --release -p larp
+      - name: Smoke test and stage the update
+        shell: pwsh
+        run: |
+          & ./target/release/larp.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Commit: $env:GITHUB_SHA"
+          Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: larp-v1.1.12-windows-rcas-dualsense
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
+  test:
+    name: Test
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-gpu --lib sharpen::tests
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::ps5_trigger
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::haptics
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::playstation::tests
+      - run: cargo test --locked -p larp-loader --lib vehicle_notch
