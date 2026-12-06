@@ -25,3 +25,19 @@ This port does not replace CNF rumble, change PS5 haptics, or touch RCAS.
 4. Run the Windows Release and Test jobs. In-game verification still needs
    a native DualSense: check gas resistance, that the notch drops correctly,
    that changing one trigger does not release the other, and USB/Bluetooth.
+
+### Lightbar and legacy vibration
+
+The DualSense lightbar follows the title by default with adaptive triggers enabled.
+Use `LARP_DS_LIGHTBAR=game` to enable it independently, `off` for darkness,
+or a fixed named/hex colour to override. The current colour is resent on reconnect
+and retried on failed writes. DualShock 4 and Xbox light output are unchanged.
+
+`LARP_DS_PS5_RUMBLE=1` selects the optional PS5 motor split for the title's
+single-strength legacy vibration. Leave it unset for the existing behavior.
+The split acts at the title level, so enable it only for a DualSense-only setup;
+it does not change the USB PadHaptics waveform or resistance. The hook refuses
+unknown title images or an emitter slot that does not match.
+
+Based on [Darner #276](https://git.gtahub.st/TrustNo1/Darner/pulls/276)
+(vann) and [VIctory-xmem #367](https://github.com/lobomfz/VIctory-xmem/pull/367).

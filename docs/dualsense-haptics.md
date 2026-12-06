@@ -17,3 +17,11 @@ The game's own PadHaptics mixer output is captured at 48 kHz and played on chann
 4. Check Windows release and test jobs. Hardware acceptance remains: USB HD haptics during driving/footsteps, L2/R2 at the same time, no pad-speaker audio, disconnect/reconnect, fallback via Bluetooth, disabled setting and no unintended output on other sound devices. Watch the haptics logs for frames played and dropped.
 
 No local builds are required. The Windows CI artifact stays EXE-only. This change does not change shader translation, rendering settings, or shader cache policy.
+
+### SDL3
+
+SDL3 touchpad clicks map to View on recognized PlayStation pads. For a single
+DualSense with an unambiguous active HID output, SDL3 shares the native output
+path while adaptive triggers or USB audio haptics are active. Other pads and
+ambiguous setups keep SDL rumble. This scoped integration is inspired by
+[wh1te-rgb’s PR #543](https://github.com/gamingwithhomie/larp/pull/543).

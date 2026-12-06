@@ -134,8 +134,7 @@ fn trigger_mode_override() -> Option<&'static str> {
 /// (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`).
 pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
     static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
-        let raw = std::env::var("LARP_DS_LIGHTBAR").ok()?;
-        parse_lightbar_color(&raw)
+        lightbar_policy(std::env::var("LARP_DS_LIGHTBAR").ok().as_deref(), enabled()).1
     });
     *LIGHTBAR
 }
@@ -155,13 +154,66 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
     let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
     let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
     Some([r, g, b])
+}
+
+// The title's lightbar events come from Darner #276 (vann).
+// Store a valid bit and RGB together so pad readers need no additional lock.
+#[cfg(windows)]
+static TITLE_LIGHTBAR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+pub(super) fn game_lightbar_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        lightbar_policy(std::env::var("LARP_DS_LIGHTBAR").ok().as_deref(), enabled()).0
+    });
+    *ENABLED
+}
+
+fn lightbar_policy(raw: Option<&str>, triggers: bool) -> (bool, Option<[u8; 3]>) {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("game") => (true, None),
+        Some(s) if s.eq_ignore_ascii_case("off") => (false, Some([0; 3])),
+        Some(s) => (false, parse_lightbar_color(s)),
+        None => (triggers, None),
+    }
+}
+
+#[cfg(windows)]
+fn lightbar_event(kind: i32, rgb: [u8; 3]) -> Option<[u8; 3]> {
+    match kind {
+        1 => Some(rgb),
+        2 => Some([0, 0, 0x40]),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn wanted_lightbar() -> Option<[u8; 3]> {
+    configured_lightbar().or_else(|| {
+        let [r, g, b, valid] = TITLE_LIGHTBAR.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes();
+        (valid != 0).then_some([r, g, b])
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn game_lightbar_and_manual_override_are_independent() {
+    assert_eq!(lightbar_policy(None, true), (true, None));
+    assert_eq!(lightbar_policy(None, false), (false, None));
+    assert_eq!(lightbar_policy(Some("game"), false), (true, None));
+    assert_eq!(lightbar_policy(Some("off"), true), (false, Some([0; 3])));
+    assert_eq!(lightbar_policy(Some("#1234ab"), true), (false, Some([0x12, 0x34, 0xab])));
+    assert_eq!(lightbar_policy(Some("aé123"), true), (false, None));
+    assert_eq!(lightbar_event(1, [1, 2, 3]), Some([1, 2, 3]));
+    assert_eq!(lightbar_event(2, [1, 2, 3]), Some([0, 0, 64]));
+    assert_eq!(lightbar_event(9, [1, 2, 3]), None);
 }
 
 /// A strong vibration on both triggers: full force on every zone. It stays
@@ -356,7 +408,9 @@ pub(super) fn install_hook(size: usize, known_build: bool) {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !enabled() {
+    if !enabled() && !game_lightbar_enabled()
+        && std::env::var("LARP_DS_PS5_RUMBLE").as_deref() != Ok("1")
+    {
         return;
     }
     if !adaptive_hook_supported(size, known_build) {
@@ -366,6 +420,13 @@ pub(super) fn install_hook(size: usize, known_build: bool) {
     let Some(base) = crate::runtime::main_image() else {
         return;
     };
+    if std::env::var("LARP_DS_PS5_RUMBLE").as_deref() == Ok("1") && mode() != Mode::Off {
+        // SAFETY: fingerprinted title image, before the title executes.
+        unsafe { larp_loader::ps5_rumble::install(base, size, known_build) };
+    }
+    if !enabled() && !game_lightbar_enabled() {
+        return;
+    }
     let slot = (base + APPLY_SLOT_RVA) as *mut usize;
     let original = base + APPLY_RVA;
     // SAFETY: the slot is in the mapped image's read-only data.
@@ -400,7 +461,7 @@ pub(super) fn install_hook(size: usize, known_build: bool) {
     };
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
     tracing::info!("adaptive triggers: forwarding the title's PS5 effects");
-    if std::env::var("LARP_DS_VEHICLE_NOTCH").as_deref() != Ok("0") {
+    if enabled() && std::env::var("LARP_DS_VEHICLE_NOTCH").as_deref() != Ok("0") {
         let log = std::env::var("LARP_DS_EFFECTS_LOG").as_deref() == Ok("1");
         // SAFETY: this is the fingerprinted title image, before title threads start.
         unsafe { larp_loader::vehicle_notch::install(base, size, log) };
@@ -477,7 +538,18 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let ty = unsafe { getter(object) };
         // SAFETY: the fingerprinted title's effect object stores its target and payload here.
         let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
-        if !matches!(target, 2 | 3) {
+        if target == 4 && game_lightbar_enabled() {
+            if let Some([r, g, b]) = lightbar_event(ty, if ty == 1 {
+                // SAFETY: the title's RGB event stores three colour bytes here.
+                unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 3]>()) }
+            } else {
+                [0; 3]
+            }) {
+                TITLE_LIGHTBAR.store(u32::from_le_bytes([r, g, b, 1]), std::sync::atomic::Ordering::Relaxed);
+            }
+            continue;
+        }
+        if !enabled() || !matches!(target, 2 | 3) {
             continue;
         }
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
@@ -733,7 +805,7 @@ fn rumble_report_for_mode(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, request_single_sdl_rumble, rumble, stop_rumble};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -854,7 +926,7 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
+        DONGLE, PadState, SONY, Sony, Triggers, wanted_lightbar, dongle_empty, mac, parse,
         possible_triggers, resolve_trigger_transition, rumble_report_for_mode, serial_mac,
         triggers,
     };
@@ -877,6 +949,7 @@ mod host {
         id: u64,
         path: Vec<u16>,
         wired_dualsense: bool,
+        dualsense_output: bool,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
@@ -925,6 +998,59 @@ mod host {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
             pad.rumble = (low, high);
         }
+    }
+
+    fn single_ready_sdl_output(
+        allow: bool,
+        mut candidates: impl Iterator<Item = (u64, bool)>,
+    ) -> Option<u64> {
+        if !allow {
+            return None;
+        }
+        let (id, ready) = candidates.next()?;
+        (ready && candidates.next().is_none()).then_some(id)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn sdl_rumble_only_targets_one_ready_native_output() {
+        let target = |allow, candidates: &[(u64, bool)]| {
+            single_ready_sdl_output(allow, candidates.iter().copied())
+        };
+        assert_eq!(target(true, &[]), None);
+        assert_eq!(target(false, &[(1, true)]), None);
+        assert_eq!(target(true, &[(1, false)]), None);
+        assert_eq!(target(true, &[(1, true), (2, false)]), None);
+        assert_eq!(target(true, &[(1, true), (2, true)]), None);
+        assert_eq!(target(true, &[(1, true)]), Some(1));
+    }
+
+    /// SDL does not identify our HID connection. Route only when one SDL
+    /// DualSense was seen and exactly one usable native DualSense can match it.
+    /// On a route change, release only the previously owned connection.
+    pub(in super::super) fn request_single_sdl_rumble(
+        previous: Option<u64>,
+        allow: bool,
+        speeds: (u16, u16),
+    ) -> Option<u64> {
+        let mut pads = lock();
+        let target = single_ready_sdl_output(
+            allow,
+            pads.iter()
+                .filter(|pad| pad.dualsense_output)
+                .map(|pad| (pad.id, pad.state.is_some())),
+        );
+        if let Some(previous) = previous.filter(|id| Some(*id) != target)
+            && let Some(pad) = pads.iter_mut().find(|pad| pad.id == previous)
+        {
+            pad.rumble = (0, 0);
+        }
+        if let Some(target) = target
+            && let Some(pad) = pads.iter_mut().find(|pad| pad.id == target)
+        {
+            pad.rumble = speeds;
+        }
+        target
     }
 
     /// Asks every open pad to stop its motors and release DualSense adaptive
@@ -1121,6 +1247,7 @@ mod host {
                         id,
                         path: path.clone(),
                         wired_dualsense: pad == Sony::DualSense && !bluetooth,
+                        dualsense_output: pad == Sony::DualSense && reports.output > 0,
                         mac,
                         state: None,
                         rumble: (0, 0),
@@ -1196,8 +1323,7 @@ mod host {
         } else {
             Triggers::default()
         };
-        let lightbar = configured_lightbar();
-        let mut sent_lightbar = false;
+        let mut sent_lightbar = None;
         let mut sent_haptics = false;
         // A failed output remains pending, with a short backoff so a broken
         // HID endpoint cannot monopolize its reader.
@@ -1207,7 +1333,8 @@ mod host {
                 break 'pad "no event";
             }
             let wanted_triggers = triggers();
-            let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            let lightbar = if kind == Sony::DualSense { wanted_lightbar() } else { None };
+            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             // No audio/HID pairing guess with multiple wired DualSense pads.
             let audio_haptics = kind == Sony::DualSense && !bluetooth
                 && super::super::haptics::active()
@@ -1232,7 +1359,7 @@ mod host {
                 if write(handle, wrote, &report) {
                     sent = wanted;
                     sent_triggers = wanted_triggers;
-                    sent_lightbar = true;
+                    sent_lightbar = lightbar;
                     sent_haptics = audio_haptics;
                     retry_after = None;
                 } else {

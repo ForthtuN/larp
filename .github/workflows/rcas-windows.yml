@@ -1,7 +1,7 @@
-name: CNF 1.1.12 RCAS and DualSense Windows
+name: CNF 1.1.12 RCAS and DualSense Plus Windows
 on:
   push:
-    branches: [rcas-dualsense-v1.1.12]
+    branches: [rcas-dualsense-v1.1.12-plus]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.1.12-windows-rcas-dualsense
+          name: larp-v1.1.12-windows-rcas-dualsense-plus
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
@@ -45,3 +45,5 @@ jobs:
       - run: cargo test --locked -p larp-hle --lib modules::gameinput::haptics
       - run: cargo test --locked -p larp-hle --lib modules::gameinput::playstation::tests
       - run: cargo test --locked -p larp-loader --lib vehicle_notch
+      - run: cargo test --locked -p larp-loader --lib ps5_rumble
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::sdl
