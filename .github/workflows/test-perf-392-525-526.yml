@@ -1,0 +1,69 @@
+name: Temporary CNF memory and performance test
+on:
+  push:
+    branches: [test-perf-392-525-526]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-build:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply pinned upstream PRs without unrelated upstream changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "f3a0db903c06db4984f2c8176f26e7d9180b61b6"
+          git config user.name "Temporary test integration"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          upstream=https://github.com/gamingwithhomie/larp.git
+          apply_pr() {
+            local pr="$1" base="$2" head="$3"
+            shift 3
+            git fetch --no-tags "$upstream" "$head"
+            test "$(git rev-parse FETCH_HEAD)" = "$head"
+            git cat-file -e "$base^{commit}" || git fetch --no-tags "$upstream" "$base"
+            git diff --binary "$base...$head" | git apply --3way --index "$@"
+            git diff --cached --check
+            git diff --cached --stat
+            git commit -m "Temporary test: upstream PR #$pr ($head)"
+          }
+          apply_pr 392 c048b3a54c9539a79e781dd6c46a09a08603256f 155a8c1c92375b3d6253a394958c22a0d191f0ac
+          apply_pr 525 459db1396fe1703265add4bccf81753bbd016c0c b72066abcc7129909000901052bfd1c7259bf15c
+          # The upstream controller change caches a Darner-specific rumble mode.
+          # Our native adaptive-trigger/HD-haptics encoder is different; retain it unchanged.
+          apply_pr 526 459db1396fe1703265add4bccf81753bbd016c0c c45769f794ce15524041f799c100498263222751 --exclude=crates/larp-hle/src/modules/gameinput/playstation.rs
+          git diff --exit-code "f3a0db903c06db4984f2c8176f26e7d9180b61b6" HEAD -- crates/larp-hle/src/modules/gameinput/playstation.rs crates/larp-hle/src/modules/gameinput/haptics.rs crates/larp-hle/src/modules/gameinput/ps5_trigger.rs crates/larp-gpu/src/sharpen.rs crates/larp-gpu/src/rcas.hlsl
+          git log -4 --oneline
+          git diff --stat "f3a0db903c06db4984f2c8176f26e7d9180b61b6" HEAD
+          echo "Integrated tree: $(git rev-parse HEAD^{tree})"
+      - run: rustup toolchain install stable --profile minimal
+      - name: Test GPU memory and existing RCAS
+        run: cargo test --locked -p larp-gpu --lib -- --skip hardware_test --skip compare_listed_shader_resolution
+      - name: Test media decoding
+        run: cargo test --locked -p larp-formats --lib
+      - name: Test HLE and controller integration
+        run: cargo test --locked -p larp-hle --lib -- --skip look_picture
+      - name: Test vehicle notch
+        run: cargo test --locked -p larp-loader --lib vehicle_notch
+      - name: Build temporary executable
+        run: cargo build --locked --release -p larp
+      - name: Smoke test and hash
+        shell: pwsh
+        run: |
+          & ./target/release/larp.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD
+          Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: larp-v1.1.6-temporary-perf-392-525-526
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
