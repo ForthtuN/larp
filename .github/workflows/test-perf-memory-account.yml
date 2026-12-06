@@ -1,7 +1,7 @@
-name: CNF memory account diagnostics (1011)
+name: CNF memory allocation and lifetime fixes
 on:
   push:
-    branches: [test-perf-memory-account]
+    branches: [fix-memory-lifetimes]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD
-          test "$(git diff --name-only f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD)" = ".github/workflows/test-perf-memory-account.yml"
+          test "$(git diff --name-only f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD)" = "$(printf '%s\n' .github/workflows/test-perf-memory-account.yml patches/memory-lifetimes.py)"
           git config user.name "Temporary test integration"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           upstream=https://github.com/gamingwithhomie/larp.git
@@ -92,8 +92,27 @@ jobs:
           git diff -- crates/larp-gpu/src/hostmem.rs
           git add crates/larp-gpu/src/hostmem.rs
           git commit -m "Opt-in release memory pool telemetry"
+      - name: Apply memory allocation and lifetime fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python patches/memory-lifetimes.py
+          git diff --check
+          test "$(git diff --name-only)" = "$(printf '%s\n' crates/larp-gpu/src/cardmem.rs crates/larp-gpu/src/draw.rs crates/larp-gpu/src/hostmem.rs crates/larp-gpu/src/poolheap.rs)"
+          git diff --stat
+          git diff -- crates/larp-gpu/src/cardmem.rs crates/larp-gpu/src/draw.rs crates/larp-gpu/src/hostmem.rs crates/larp-gpu/src/poolheap.rs
+          git add crates/larp-gpu/src/cardmem.rs crates/larp-gpu/src/draw.rs crates/larp-gpu/src/hostmem.rs crates/larp-gpu/src/poolheap.rs
+          git commit -m "Select actual alias allocation cost and bound retired CPU table caches"
       - run: rustup toolchain install stable --profile minimal
-      - name: Build temporary executable
+      - name: Test allocation and retirement policy
+        run: |
+          cargo test --locked --release -p larp-gpu --lib alias_budget_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p larp-gpu --lib retired_table_cache_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p larp-gpu --lib pack_members_matches_cubic_reference
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build memory-lifetime candidate
         run: cargo build --locked --release -p larp
       - name: Smoke test and hash
         shell: pwsh
@@ -106,7 +125,7 @@ jobs:
           Set-Content -LiteralPath target/release/larp.sha256 -Value $hash -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-memory-account-${{ matrix.mask }}
+          name: larp-memory-lifetimes-${{ matrix.mask }}
           path: |
             target/release/larp.exe
             target/release/larp.sha256
