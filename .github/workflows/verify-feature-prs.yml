@@ -1,0 +1,58 @@
+name: Verify standalone and combined PRs
+on:
+  push:
+    branches: [verify-pr487-495-496-03064a8]
+permissions:
+  contents: read
+jobs:
+  rcas:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 79909ee0d53110fae35ce1ee1cc8ff5a9752473d
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-gpu --lib sharpen::tests
+  haptics:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: f20e38041556503a4c5f9f6c5f62b20b73e1ebee
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::haptics
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::playstation::tests
+  triggers:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 062d1b8bf69883cb4819bd063185e10ce01e22d5
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::ps5_trigger
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::playstation::tests
+      - run: cargo test --locked -p larp-loader --lib vehicle_notch
+  combined:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-gpu --lib sharpen::tests
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::haptics
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::playstation::tests
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput::ps5_trigger
+      - run: cargo test --locked -p larp-loader --lib vehicle_notch
+      - run: cargo check --locked -p larp
