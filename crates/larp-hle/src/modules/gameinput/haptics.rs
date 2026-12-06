@@ -567,6 +567,7 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
+                let report_now = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
                 let (got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
@@ -575,7 +576,7 @@ mod player {
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
                     let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                    if report_now {
                         ring.frames = 0;
                         ring.dropped = 0;
                         ring.peak = 0.0;
@@ -602,7 +603,7 @@ mod player {
                 } else if padding == 0 {
                     starved += 1;
                 }
-                if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                if report_now {
                     let secs = logged.elapsed().as_secs_f32();
                     tracing::info!(
                         mixer_frames_per_s = stats.0 as f32 / secs,
