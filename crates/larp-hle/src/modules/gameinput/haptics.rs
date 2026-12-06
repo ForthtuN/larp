@@ -33,7 +33,7 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -151,6 +151,28 @@ impl Ring {
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
+/// Number of whole mixer blocks skipped because the player held the ring.
+static CONTENDED_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Never wait for the optional controller playback thread on the game mixer.
+fn push_from_mixer(
+    state: &Mutex<Option<Ring>>,
+    contended_blocks: &AtomicUsize,
+    left: &[f32],
+    right: &[f32],
+) {
+    let mut guard = match state.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => {
+            contended_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
+    };
+    if let Some(ring) = guard.as_mut() {
+        ring.push(left, right);
+    }
+}
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -244,9 +266,7 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
-        }
+        push_from_mixer(&RING_STATE, &CONTENDED_BLOCKS, left, right);
     }
 }
 
@@ -587,6 +607,7 @@ mod player {
                     tracing::info!(
                         mixer_frames_per_s = stats.0 as f32 / secs,
                         dropped = stats.1,
+                        contended_blocks = super::CONTENDED_BLOCKS.swap(0, Ordering::Relaxed),
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
@@ -642,6 +663,23 @@ mod tests {
         r.trim(1);
         assert_eq!(r.pop_into(&mut out), 1);
         assert_eq!(out[0], [3.0, 0.0]);
+    }
+
+    #[test]
+    fn mixer_skips_held_ring_and_resumes_after_release() {
+        let state = Mutex::new(Some(Ring::new(4)));
+        let contended = AtomicUsize::new(0);
+        let held = state.lock().unwrap();
+        push_from_mixer(&state, &contended, &[1.0], &[-1.0]);
+        assert_eq!(contended.load(Ordering::Relaxed), 1);
+        assert_eq!(held.as_ref().unwrap().len, 0);
+        drop(held);
+
+        push_from_mixer(&state, &contended, &[2.0], &[-2.0]);
+        assert_eq!(contended.load(Ordering::Relaxed), 1);
+        let mut out = [[0.0; 2]];
+        assert_eq!(state.lock().unwrap().as_mut().unwrap().pop_into(&mut out), 1);
+        assert_eq!(out, [[2.0, -2.0]]);
     }
 
     #[test]
