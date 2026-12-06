@@ -1,0 +1,20 @@
+name: DualSense Haptics, Triggers and SDL3
+on:
+  push:
+    branches: [verify-dualsense-combined-sdl]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 6dc08ed2080929b44d2ffe30d36352040e93d28f
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo check --locked -p larp
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput
+      - run: cargo test --locked -p larp-loader --lib vehicle_notch
