@@ -1,0 +1,35 @@
+name: RCAS upstream main compatibility test
+on:
+  push:
+    branches: [test/rcas-upstream-main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    name: Release
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked --release -p larp
+      - name: Smoke test Windows executable
+        shell: pwsh
+        run: |
+          & ./target/release/larp.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  test:
+    name: Test
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked -p larp-gpu --lib sharpen::tests
