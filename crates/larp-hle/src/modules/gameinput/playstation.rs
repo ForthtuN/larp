@@ -629,6 +629,7 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+#[cfg(test)]
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -638,7 +639,21 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
-    let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
+    rumble_report_for_mode(pad, bluetooth, length, low, high, triggers, lightbar, false)
+}
+
+fn rumble_report_for_mode(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    audio_haptics: bool,
+) -> Vec<u8> {
+    let audio_haptics = audio_haptics && pad == Sony::DualSense && !bluetooth;
+    let (low, high) = if audio_haptics { (0, 0) } else { ((low >> 8) as u8, (high >> 8) as u8) };
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
         48
     } else {
@@ -670,6 +685,9 @@ pub(super) fn rumble_report_with_lightbar(
     // DualSense: compatible vibration and haptics select, plus the triggers
     // that carry an effect. DualShock 4: the motors only (not the light bar).
     r[common] = match pad {
+        // Clear compatible vibration and its select bit while native audio
+        // haptics play. Trigger flags below remain entirely independent.
+        Sony::DualSense if audio_haptics => 0x00,
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
     };
@@ -740,6 +758,15 @@ pub(super) fn mode() -> Mode {
 #[cfg(windows)]
 pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+}
+
+#[cfg(windows)]
+pub(super) fn wired_dualsense_present() -> bool {
+    mode() != Mode::Off && hid_paths().iter().any(|path| {
+        let path = String::from_utf16_lossy(path).to_ascii_lowercase();
+        path.contains("vid_054c") && !path.contains("{00001124-")
+            && in_path(&path) == Some(Sony::DualSense)
+    })
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -822,7 +849,7 @@ mod host {
 
     use super::{
         DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
-        possible_triggers, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        possible_triggers, resolve_trigger_transition, rumble_report_for_mode, serial_mac,
         triggers,
     };
 
@@ -843,6 +870,7 @@ mod host {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
         path: Vec<u16>,
+        wired_dualsense: bool,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
@@ -1079,6 +1107,7 @@ mod host {
                     pads.push(Pad {
                         id,
                         path: path.clone(),
+                        wired_dualsense: pad == Sony::DualSense && !bluetooth,
                         mac,
                         state: None,
                         rumble: (0, 0),
@@ -1156,6 +1185,7 @@ mod host {
         };
         let lightbar = configured_lightbar();
         let mut sent_lightbar = false;
+        let mut sent_haptics = false;
         // A failed output remains pending, with a short backoff so a broken
         // HID endpoint cannot monopolize its reader.
         let mut retry_after: Option<Instant> = None;
@@ -1165,14 +1195,18 @@ mod host {
             }
             let wanted_triggers = triggers();
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            // No audio/HID pairing guess with multiple wired DualSense pads.
+            let audio_haptics = kind == Sony::DualSense && !bluetooth
+                && super::super::haptics::active()
+                && lock().iter().filter(|pad| pad.wired_dualsense).count() == 1;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar
-                || retry_after.is_some())
+                || audio_haptics != sent_haptics || retry_after.is_some())
                 && retry_after.is_none_or(|at| Instant::now() >= at)
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                let report = rumble_report_with_lightbar(
+                let report = rumble_report_for_mode(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1180,11 +1214,13 @@ mod host {
                     wanted.1,
                     outgoing_triggers,
                     lightbar,
+                    audio_haptics,
                 );
                 if write(handle, wrote, &report) {
                     sent = wanted;
                     sent_triggers = wanted_triggers;
                     sent_lightbar = true;
+                    sent_haptics = audio_haptics;
                     retry_after = None;
                 } else {
                     if retry_after.is_none() {
@@ -1697,6 +1733,26 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn usb_audio_haptics_preserve_triggers_and_disable_only_legacy_rumble() {
+        let triggers = Triggers { left: zone_effect(0x21, 3, 0), right: effect_off() };
+        let usb = rumble_report_for_mode(Sony::DualSense, false, 48, 0xffff, 0xffff, triggers, None, true);
+        assert_eq!(usb[1], 0x04 | 0x08);
+        assert_eq!(&usb[3..5], &[0, 0]);
+        assert_eq!(&usb[11..22], &triggers.right);
+        assert_eq!(&usb[22..33], &triggers.left);
+        let bt = rumble_report_for_mode(Sony::DualSense, true, 78, 0xffff, 0xffff, triggers, None, true);
+        assert_eq!(bt[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(&bt[5..7], &[255, 255]);
+        assert_eq!(&bt[74..78], &crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+        let ds4 = rumble_report_for_mode(Sony::DualShock4, false, 32, 0xffff, 0xffff, triggers, None, true);
+        assert_eq!(ds4[1], 0x01);
+        assert_eq!(&ds4[4..6], &[255, 255]);
+        let fallback = rumble_report_for_mode(Sony::DualSense, false, 48, 0xffff, 0xffff, triggers, None, false);
+        assert_eq!(fallback[1], 0x03 | 0x04 | 0x08);
+        assert_eq!(&fallback[3..5], &[255, 255]);
     }
 
     #[test]
