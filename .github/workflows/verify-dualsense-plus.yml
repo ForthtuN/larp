@@ -1,0 +1,21 @@
+name: DualSense lightbar and PS5 rumble
+on:
+  push:
+    branches: [verify-dualsense-plus]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 1093715e9e47a4d9013d4862427cd4c6d2c4646c
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo check --locked -p larp
+      - run: cargo test --locked -p larp-hle --lib modules::gameinput
+      - run: cargo test --locked -p larp-loader --lib ps5_rumble
+      - run: cargo test --locked -p larp-loader --lib vehicle_notch
