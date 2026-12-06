@@ -19,7 +19,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "f3a0db903c06db4984f2c8176f26e7d9180b61b6"
+          git merge-base --is-ancestor f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD
+          test "$(git diff --name-only f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD)" = ".github/workflows/test-perf-392-525-526.yml"
           git config user.name "Temporary test integration"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           upstream=https://github.com/gamingwithhomie/larp.git
@@ -35,7 +36,15 @@ jobs:
             git commit -m "Temporary test: upstream PR #$pr ($head)"
           }
           apply_pr 392 c048b3a54c9539a79e781dd6c46a09a08603256f 155a8c1c92375b3d6253a394958c22a0d191f0ac
-          apply_pr 525 459db1396fe1703265add4bccf81753bbd016c0c b72066abcc7129909000901052bfd1c7259bf15c
+          # Apply the host changes separately; the adapter-selection hunk depends
+          # on post-1.1.6 pipeline-identity code and is unnecessary on this PC.
+          apply_pr 525 459db1396fe1703265add4bccf81753bbd016c0c b72066abcc7129909000901052bfd1c7259bf15c --exclude=crates/larp-gpu/src/host.rs
+          git diff 459db1396fe1703265add4bccf81753bbd016c0c...b72066abcc7129909000901052bfd1c7259bf15c -- crates/larp-gpu/src/host.rs > host.patch
+          python -c "import re,pathlib; p=pathlib.Path('host.patch'); s=p.read_text(); parts=re.split(r'(?m)(?=^@@ )',s); drop=[x for x in parts[1:] if 'EnumAdapterByGpuPreference' in x]; assert len(drop)==1; p.write_text(parts[0]+''.join(x for x in parts[1:] if x not in drop))"
+          git apply --index host.patch
+          rm host.patch
+          git diff --cached --check
+          git commit -m "PR #525: integrate host optimizations, retain existing adapter selection"
           # The upstream controller change caches a Darner-specific rumble mode.
           # Our native adaptive-trigger/HD-haptics encoder is different; retain it unchanged.
           apply_pr 526 459db1396fe1703265add4bccf81753bbd016c0c c45769f794ce15524041f799c100498263222751 --exclude=crates/larp-hle/src/modules/gameinput/playstation.rs
