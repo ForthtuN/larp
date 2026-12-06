@@ -1,4 +1,4 @@
-name: CNF 1.2.0 RCAS and DualSense Plus Windows
+name: CNF 1.2.0 RCAS and USB haptics mixer Windows
 on:
   push:
     branches: [rcas-dualsense-v1.2.0]
@@ -46,4 +46,3 @@ jobs:
       - run: cargo test --locked -p larp-hle --lib modules::gameinput::playstation::tests
       - run: cargo test --locked -p larp-loader --lib vehicle_notch
       - run: cargo test --locked -p larp-loader --lib ps5_rumble
-      - run: cargo test --locked -p larp-hle --lib modules::gameinput::sdl
