@@ -561,7 +561,8 @@ impl Thread<'_> {
             let stop = speeds == (0, 0);
             let native = one_dualsense && pad.sony == Some(playstation::Sony::DualSense)
                 && playstation::mode() != playstation::Mode::Off
-                && (playstation::enabled() || super::haptics::active());
+                && (playstation::enabled() || playstation::game_lightbar_enabled()
+                    || playstation::configured_lightbar().is_some() || super::haptics::active());
             if native || pad.native_rumble.is_some() {
                 let target = playstation::request_single_sdl_rumble(pad.native_rumble, native, speeds);
                 pad.native_rumble = target.filter(|_| !stop);

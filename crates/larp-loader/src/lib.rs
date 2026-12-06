@@ -36,6 +36,7 @@ mod threads;
 mod thunks;
 mod tls;
 pub mod vehicle_notch;
+pub mod ps5_rumble;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
