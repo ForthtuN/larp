@@ -1,0 +1,158 @@
+name: Temporary CNF PR 615 and switchable PR 525 presentation
+on:
+  push:
+    branches: [test-perf-main-615-flags]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-build:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [Release, GPU-test]
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Integrate pinned upstream main and performance PRs
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD
+          test "$(git diff --name-only f3a0db903c06db4984f2c8176f26e7d9180b61b6 HEAD)" = ".github/workflows/test-perf-main-615-flags.yml"
+          git config user.name "Temporary test integration"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          upstream=https://github.com/gamingwithhomie/larp.git
+          git fetch --no-tags "$upstream" "459db1396fe1703265add4bccf81753bbd016c0c"
+          test "$(git rev-parse FETCH_HEAD)" = "459db1396fe1703265add4bccf81753bbd016c0c"
+          git merge --no-ff --no-edit "459db1396fe1703265add4bccf81753bbd016c0c"
+          git merge-base --is-ancestor "459db1396fe1703265add4bccf81753bbd016c0c" HEAD
+          apply_pr() {
+            local pr="$1" base="$2" head="$3"
+            shift 3
+            git fetch --no-tags "$upstream" "$head"
+            test "$(git rev-parse FETCH_HEAD)" = "$head"
+            git cat-file -e "$base^{commit}" || git fetch --no-tags "$upstream" "$base"
+            git diff --binary "$base...$head" | git apply --3way --index "$@"
+            git diff --cached --check
+            git diff --cached --stat
+            git commit -m "Temporary test: upstream PR #$pr ($head)"
+          }
+          apply_pr 392 c048b3a54c9539a79e781dd6c46a09a08603256f 155a8c1c92375b3d6253a394958c22a0d191f0ac
+          apply_pr 525 459db1396fe1703265add4bccf81753bbd016c0c b72066abcc7129909000901052bfd1c7259bf15c
+          # The upstream controller change caches a Darner-specific rumble mode.
+          # Our native adaptive-trigger/HD-haptics encoder is different; retain it unchanged.
+          apply_pr 526 459db1396fe1703265add4bccf81753bbd016c0c c45769f794ce15524041f799c100498263222751 --exclude=crates/larp-hle/src/modules/gameinput/playstation.rs
+          apply_pr 615 459db1396fe1703265add4bccf81753bbd016c0c 66b6d4b29dee555eaaa1816c296fbe689f23a8cf
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("crates/larp-gpu/src/host.rs")
+          s = p.read_text(encoding="utf-8")
+          def replace(old, new):
+              global s
+              assert s.count(old) == 1, (old[:120], s.count(old))
+              s = s.replace(old, new, 1)
+          replace('fn card_clock_needed() -> bool {\n    cfg!(feature = "diagnostics") || crate::overlay::shown()\n}', '''// Read once: a process must not switch swap-chain or accounting policy mid-frame.
+          fn perf_525_display() -> bool {
+              static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+              *ON.get_or_init(|| std::env::var("LARP_PERF_525_DISPLAY").as_deref() == Ok("1"))
+          }
+          
+          fn perf_525_clock() -> bool {
+              static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+              *ON.get_or_init(|| std::env::var("LARP_PERF_525_CLOCK").as_deref() == Ok("1"))
+          }
+          
+          fn card_clock_needed() -> bool {
+              !perf_525_clock() || cfg!(feature = "diagnostics") || crate::overlay::shown()
+          }''')
+          replace('''        let preferred = match CreateDXGIFactory1::<IDXGIFactory6>() {
+                      Ok(factory) => factory
+                          .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                          .ok(),
+                      Err(_) => None,
+                  };''','''        tracing::info!(
+                      display = perf_525_display(),
+                      clock = perf_525_clock(),
+                      "PR #525 switches (display: adapter, buffers, present barriers; clock: conditional accounting)"
+                  );
+                  let preferred = if perf_525_display() {
+                      match CreateDXGIFactory1::<IDXGIFactory6>() {
+                          Ok(factory) => factory
+                              .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                              .ok(),
+                          Err(_) => None,
+                      }
+                  } else {
+                      None
+                  };''')
+          replace('''const BUFFERS: u32 = 3;
+          
+          ''','''const BUFFERS: u32 = 2;
+          
+          ''')
+          replace('''    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }''','''    if crate::slfg::ready() {
+                  crate::slfg::buffers()
+              } else if perf_525_display() {
+                  3
+              } else {
+                  BUFFERS
+              }''')
+          replace('''            // The layer's panel over the frame, if one shows.
+                      let overlay = if crate::overlay::shown() {''','''            // Original presentation state path when the PR's display changes are disabled.
+                      if !perf_525_display() && state != D3D12_RESOURCE_STATE_COPY_DEST {
+                          to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                      }
+                      // The layer's panel over the frame, if one shows.
+                      let overlay = if crate::overlay::shown() {''')
+          replace('''            crate::barriers::record_textures(list, &unread);
+                      if state != D3D12_RESOURCE_STATE_PRESENT {
+                          to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+                      }
+                      crate::cardzones::layer_close(list);''','''            crate::barriers::record_textures(list, &unread);
+                      if perf_525_display() {
+                          if state != D3D12_RESOURCE_STATE_PRESENT {
+                              to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+                          }
+                      } else {
+                          list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+                      }
+                      crate::cardzones::layer_close(list);''')
+          p.write_bytes(s.encode("utf-8"))
+          PY
+          git diff --check
+          git diff --stat
+          git add crates/larp-gpu/src/host.rs
+          git commit -m "Gate PR 525 display and clock changes; default to original paths"
+          git diff --exit-code "f3a0db903c06db4984f2c8176f26e7d9180b61b6" HEAD -- crates/larp-hle/src/modules/gameinput/playstation.rs crates/larp-hle/src/modules/gameinput/haptics.rs crates/larp-hle/src/modules/gameinput/ps5_trigger.rs crates/larp-gpu/src/sharpen.rs crates/larp-gpu/src/rcas.hlsl
+          git log -5 --oneline
+          git diff --stat "f3a0db903c06db4984f2c8176f26e7d9180b61b6" HEAD
+          echo "Integrated tree: $(git rev-parse HEAD^{tree})"
+      - run: rustup toolchain install stable --profile minimal
+      - name: Test GPU memory and existing RCAS
+        if: matrix.mode == 'GPU-test'
+        run: cargo test --locked -p larp-gpu --lib -- --skip hardware_test --skip compare_listed_shader_resolution
+      - name: Build temporary executable
+        if: matrix.mode == 'Release'
+        run: cargo build --locked --release -p larp
+      - name: Smoke test and hash
+        if: matrix.mode == 'Release'
+        shell: pwsh
+        run: |
+          & ./target/release/larp.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD
+          Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.mode == 'Release'
+        with:
+          name: larp-main-459db13-perf-392-525-526-615-flags
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
