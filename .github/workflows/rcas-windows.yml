@@ -1,7 +1,7 @@
-name: CNF 1.1.5 RCAS and DualSense Windows
+name: CNF 1.1.6 RCAS and DualSense Windows
 on:
   push:
-    branches: [rcas-dualsense-v1.1.5]
+    branches: [rcas-dualsense-v1.1.6]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.1.5-windows-rcas-dualsense
+          name: larp-v1.1.6-windows-rcas-dualsense
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
