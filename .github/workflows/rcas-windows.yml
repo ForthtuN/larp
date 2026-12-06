@@ -1,7 +1,7 @@
-name: CNF RCAS Windows
+name: CNF 1.1.5 RCAS and DualSense Windows
 on:
   push:
-    branches: [rcas-dlss, rcas-dualsense]
+    branches: [rcas-dualsense-v1.1.5]
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,16 +22,12 @@ jobs:
         run: |
           & ./target/release/larp.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force package/bin | Out-Null
-          Copy-Item target/release/larp.exe package/bin/
-          Copy-Item LICENSE,docs/rcas.md package/
-          if (Test-Path docs/dualsense-darner.md) { Copy-Item docs/dualsense-darner.md package/ }
-          $env:GITHUB_SHA | Set-Content package/BUILD-COMMIT.txt
-          "$((Get-FileHash package/bin/larp.exe -Algorithm SHA256).Hash)  bin/larp.exe" | Set-Content package/SHA256SUMS.txt
+          Write-Host "Commit: $env:GITHUB_SHA"
+          Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-cnf-rcas-dualsense-windows-update
-          path: package/
+          name: larp-v1.1.5-windows-rcas-dualsense
+          path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
   test:
