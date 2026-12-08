@@ -566,6 +566,10 @@ public:
     */
     ID3D12Heap* GetHeap() const;
 
+    // Larp extension: snapshot the containing block under the allocator lock.
+    // The allocation must stay alive for the call. No residency is changed.
+    bool GetContainingBlockStatistics(Statistics* stats) const;
+
     /// Changes custom pointer for an allocation to a new value.
     void SetPrivateData(void* pPrivateData) { m_pPrivateData = pPrivateData; }
 

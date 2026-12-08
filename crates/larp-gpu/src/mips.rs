@@ -1586,6 +1586,72 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+// Only inspect a bounded number of old cache entries periodically and only
+// when over budget. Normal deferred retirement remains authoritative.
+const RECLAIM_SCAN: usize = 256;
+const RECLAIM_INTERVAL: u64 = 30;
+const RECLAIM_BLOCKS: usize = 4;
+
+fn heap_trim_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_MIP_HEAP_TRIM").as_deref() == Ok("1"))
+}
+
+struct ReclaimHeap {
+    sample: crate::texheap::PieceStats,
+    bytes: u64,
+    ticks: Vec<u64>,
+    consistent: bool,
+}
+
+impl ReclaimHeap {
+    fn new(sample: crate::texheap::PieceStats) -> Self {
+        Self { sample, bytes: 0, ticks: Vec::new(), consistent: true }
+    }
+
+    fn add(&mut self, tick: u64, piece: crate::texheap::PieceStats) {
+        self.consistent &= self.sample.heap == piece.heap
+            && self.sample.capacity == piece.capacity
+            && self.sample.allocated == piece.allocated
+            && self.sample.count == piece.count;
+        self.bytes = self.bytes.saturating_add(piece.bytes);
+        self.ticks.push(tick);
+    }
+
+    fn complete(&self) -> bool {
+        self.consistent && !self.ticks.is_empty()
+            && self.ticks.len() as u64 == self.sample.count
+            && self.bytes == self.sample.allocated
+    }
+}
+
+// Return cache ticks to discard and conservative remaining free pool space.
+// A released block takes its already-free space with it. Samples can age:
+// a new allocation can prevent the heap from disappearing, so no reclaimed
+// VRAM is assumed in the budget. The normal cache ceiling remains in force.
+fn reclaim_plan(mut groups: Vec<ReclaimHeap>, mut free: u64, reserve: u64, mut excess: u64)
+    -> (Vec<u64>, u64)
+{
+    groups.retain(ReclaimHeap::complete);
+    groups.sort_unstable_by_key(|g| (g.bytes, g.ticks[0]));
+    let mut ticks = Vec::new();
+    let mut selected = 0;
+    for group in groups {
+        if excess == 0 || selected == RECLAIM_BLOCKS {
+            break;
+        }
+        let spare = group.sample.capacity.saturating_sub(group.sample.allocated);
+        if free < spare || free - spare < reserve {
+            continue;
+        }
+        free -= spare;
+        excess = excess.saturating_sub(group.sample.capacity);
+        ticks.extend(group.ticks);
+        selected += 1;
+    }
+    (ticks, free)
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1600,6 +1666,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// Last bounded whole-block reclamation attempt.
+    reclaimed_at: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -1711,11 +1779,42 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        let mut pool_free = heaps.saturating_sub(taken);
+        let mut needed = asked;
+        if heap_trim_enabled() && f.used >= f.budget {
+            // Dropping isolated pieces of a still occupied heap does not
+            // repay a DXGI budget deficit. Keep reusable textures unless
+            // streaming needs the room or a whole block can be reclaimed.
+            needed = f.reserve();
+            if self.reclaimed_at.is_none_or(|last| frame.saturating_sub(last) >= RECLAIM_INTERVAL) {
+                self.reclaimed_at = Some(frame);
+                pool_free = self.reclaim_blocks(frame, pool_free, needed, f.used.saturating_sub(f.target()));
+            }
         }
+        let mut free = pool_free.saturating_add(going);
+        while free < needed {
+            let Some(bytes) = self.drop_oldest(frame) else { break };
+            free = free.saturating_add(bytes);
+        }
+    }
+
+    fn reclaim_blocks(&mut self, frame: u64, free: u64, reserve: u64, excess: u64) -> u64 {
+        let mut groups = HashMap::new();
+        for (&tick, name) in self.kept.iter().take(RECLAIM_SCAN) {
+            let Some(s) = self.by_name.get(name) else { continue };
+            if s.users != 0 || Arc::strong_count(&s.hosted) != 1 {
+                continue;
+            }
+            let Some(piece) = s.hosted.heap_piece_stats() else { continue };
+            groups.entry(piece.heap).or_insert_with(|| ReclaimHeap::new(piece)).add(tick, piece);
+        }
+        let (ticks, remaining) = reclaim_plan(groups.into_values().collect(), free, reserve, excess);
+        for tick in ticks {
+            // A whole heap may disappear: its freed pieces must not inflate
+            // the predicted space available for future texture allocations.
+            self.drop_at(tick, frame, false);
+        }
+        remaining
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1729,15 +1828,67 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let tick = *self.kept.first_key_value()?.0;
+        self.drop_at(tick, frame, true)
+    }
+
+    fn drop_at(&mut self, tick: u64, frame: u64, going: bool) -> Option<u64> {
+        let name = self.kept.remove(&tick)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        if going {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+#[cfg(test)]
+mod heap_reclaim_tests {
+    use super::*;
+    use crate::texheap::PieceStats;
+
+    fn group(heap: u64, capacity: u64, allocated: u64, count: u64, pieces: &[u64]) -> ReclaimHeap {
+        let sample = PieceStats { heap, capacity, allocated, count, bytes: 1 };
+        let mut group = ReclaimHeap::new(sample);
+        for (i, &bytes) in pieces.iter().enumerate() {
+            group.add(heap * 100 + i as u64, PieceStats { bytes, ..sample });
+        }
+        group
+    }
+
+    #[test]
+    fn only_a_complete_block_can_repay_the_budget() {
+        let partial = group(1, 64, 16, 2, &[8]);
+        let complete = group(2, 64, 16, 2, &[8, 8]);
+        let (ticks, free) = reclaim_plan(vec![partial, complete], 128, 64, 32);
+        assert_eq!(ticks, vec![200, 201]);
+        assert_eq!(free, 80);
+    }
+
+    #[test]
+    fn leaves_the_streaming_reserve_and_rejects_changed_snapshots() {
+        let complete = group(1, 64, 16, 2, &[8, 8]);
+        let (ticks, free) = reclaim_plan(vec![complete], 96, 64, 64);
+        assert!(ticks.is_empty());
+        assert_eq!(free, 96);
+
+        let mut changed = group(2, 64, 16, 2, &[8]);
+        changed.add(201, PieceStats { heap: 2, bytes: 8, capacity: 64, allocated: 24, count: 3 });
+        assert!(!changed.complete());
+    }
+
+    #[test]
+    fn chooses_less_cached_data_first_and_stops_at_deficit() {
+        let a = group(1, 64, 32, 1, &[32]);
+        let b = group(2, 64, 8, 1, &[8]);
+        let (ticks, free) = reclaim_plan(vec![a, b], 256, 64, 64);
+        assert_eq!(ticks, vec![200]);
+        assert_eq!(free, 200);
     }
 }
 
