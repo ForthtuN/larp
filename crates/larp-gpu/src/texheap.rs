@@ -167,7 +167,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let block = block_size(host);
-            let split = select_split(std::env::var("LARP_TEX_POOLS").ok().as_deref());
+            let split = select_split(Some(std::env::var("LARP_TEX_POOLS").as_deref().unwrap_or("split")));
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {

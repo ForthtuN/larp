@@ -1594,7 +1594,7 @@ const RECLAIM_BLOCKS: usize = 4;
 
 fn heap_trim_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_MIP_HEAP_TRIM").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("LARP_MIP_HEAP_TRIM").as_deref().unwrap_or("1") == "1")
 }
 
 struct ReclaimHeap {
