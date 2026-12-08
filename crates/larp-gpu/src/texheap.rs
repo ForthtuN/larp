@@ -65,10 +65,34 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_piece_stats(texture: *mut c_void, out: *mut u64) -> i32;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     #[cfg(test)]
     fn larp_d3d12ma_destroy(heaps: *mut c_void);
+}
+
+/// Read-only snapshot for an allocation made by this allocator. Heap identity
+/// is used only while the corresponding resources are held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PieceStats {
+    pub(crate) heap: u64,
+    pub(crate) bytes: u64,
+    pub(crate) capacity: u64,
+    pub(crate) allocated: u64,
+    pub(crate) count: u64,
+}
+
+pub(crate) fn piece_stats(texture: &ID3D12Resource) -> Option<PieceStats> {
+    let mut out = [0u64; 5];
+    // SAFETY: live resource and five writable integers; the shim holds the
+    // private Allocation while reading its block under the allocator lock.
+    if unsafe { larp_d3d12ma_piece_stats(texture.as_raw(), out.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let [heap, bytes, capacity, allocated, count] = out;
+    (heap != 0 && bytes != 0 && bytes <= allocated && allocated <= capacity && count != 0)
+        .then_some(PieceStats { heap, bytes, capacity, allocated, count })
 }
 
 /// Default top-tier heap size, on every card (16/32/32/64/64 MiB pools).
@@ -543,6 +567,26 @@ mod tests {
     /// pools of one block size: every texture that is not a target nor on
     /// 4 KiB in pool 0 up to a block, a heap of its own above, and pools 3
     /// and 4 never made.
+    #[test]
+    fn shim_piece_stats_describe_the_containing_heap() {
+        let mut shim = Shim::new(BLOCK, false);
+        let desc = texture(512, 512, 1, false);
+        let a = shim.place(&desc, true).expect("first texture");
+        let b = shim.place(&desc, true).expect("second texture");
+        let first = super::piece_stats(&shim.kept[0]).expect("first allocation statistics");
+        let second = super::piece_stats(&shim.kept[1]).expect("second allocation statistics");
+        assert_eq!(first.heap, second.heap);
+        assert_eq!(first.capacity, BLOCK);
+        assert_eq!(first.bytes, a.bytes);
+        assert_eq!(second.bytes, b.bytes);
+        assert_eq!(first.count, 2);
+        assert_eq!(first.allocated, a.bytes + b.bytes);
+        shim.kept.pop();
+        let remaining = super::piece_stats(&shim.kept[0]).expect("remaining allocation statistics");
+        assert_eq!(remaining.count, 1);
+        assert_eq!(remaining.allocated, a.bytes);
+    }
+
     #[test]
     fn shim_without_split_keeps_three_pools_of_a_block() {
         for block in [8 * MIB, BLOCK] {

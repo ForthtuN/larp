@@ -276,3 +276,26 @@ extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
     if (heaps->allocator) heaps->allocator->Release();
     delete heaps;
 }
+
+// A resource keeps its Allocation alive through PIECE. This snapshot
+// takes the allocator's read lock; it does not change residency.
+extern "C" BOOL larp_d3d12ma_piece_stats(ID3D12Resource* texture, UINT64* out) {
+    IUnknown* unknown = nullptr;
+    UINT size = sizeof(unknown);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &unknown)) || !unknown)
+        return FALSE;
+    auto* piece = static_cast<D3D12MA::Allocation*>(unknown);
+    D3D12MA::Statistics stats = {};
+    ID3D12Heap* heap = piece->GetHeap();
+    const bool ok = heap && piece->GetContainingBlockStatistics(&stats);
+    if (ok) {
+        out[0] = reinterpret_cast<UINT_PTR>(heap);
+        out[1] = piece->GetSize();
+        out[2] = stats.BlockBytes;
+        out[3] = stats.AllocationBytes;
+        out[4] = stats.AllocationCount;
+    }
+    // GetPrivateData AddRefs an interface set with SetPrivateDataInterface.
+    unknown->Release();
+    return ok ? TRUE : FALSE;
+}
