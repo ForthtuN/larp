@@ -40,7 +40,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo test --locked -p larp-gpu --lib allocators::
+      - run: cargo test --locked -p larp-gpu --lib allocators
       - run: cargo test --locked -p larp-gpu --lib slfg::tests
       - run: cargo test --locked -p larp-gpu --lib sharpen::tests
       - run: cargo test --locked -p larp-gpu --lib mips::heap_reclaim_tests
