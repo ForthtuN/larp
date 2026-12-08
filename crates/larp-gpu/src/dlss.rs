@@ -1102,6 +1102,7 @@ impl Drop for Feature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
+                RELEASE_FAILED.fetch_add(1, Relaxed);
                 tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
@@ -1130,6 +1131,16 @@ struct Context {
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+static RELEASE_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Feature creation and release attempts, since the start (NGX SR, not FG).
+pub(crate) fn feature_lifetime_counts() -> [u64; 2] {
+    [CREATED.load(Relaxed), RELEASED.load(Relaxed)]
+}
+
+pub(crate) fn feature_release_failures() -> u64 {
+    RELEASE_FAILED.load(Relaxed)
+}
 static FORCED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
 /// resets asked, dispatches with nothing recorded (no host list or

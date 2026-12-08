@@ -181,6 +181,14 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
+// Current local allocations and blocks: allocator budget statistics, no heap walk.
+extern "C" void larp_d3d12ma_counts(Heaps* heaps, UINT64* allocations, UINT64* blocks) {
+    D3D12MA::Budget own = {};
+    heaps->allocator->GetBudget(&own, nullptr);
+    *allocations = own.Stats.AllocationCount;
+    *blocks = own.Stats.BlockCount;
+}
+
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
 // `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
 extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {

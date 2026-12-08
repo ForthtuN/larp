@@ -39,6 +39,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -59,6 +60,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_counts(heaps: *mut c_void, allocations: *mut u64, blocks: *mut u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -74,6 +76,7 @@ unsafe impl Send for Allocator {}
 unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+static CREATED: AtomicU64 = AtomicU64::new(0);
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
@@ -152,6 +155,7 @@ pub(crate) fn texture(
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
         _ => {}
     }
+    CREATED.fetch_add(1, Relaxed);
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
@@ -174,6 +178,16 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// Successful texture creations since start, current allocator allocations and
+/// current allocator blocks. The two sources are not synchronized.
+pub(crate) fn lifetime_counts() -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut allocations, mut blocks) = (0u64, 0u64);
+    // SAFETY: live allocator and valid output pointers.
+    unsafe { larp_d3d12ma_counts(allocator.0, &mut allocations, &mut blocks) };
+    Some([CREATED.load(Relaxed), allocations, blocks])
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the

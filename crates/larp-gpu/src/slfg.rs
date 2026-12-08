@@ -719,6 +719,8 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// Last configuration for which the expensive SDK VRAM estimate was requested.
+    estimate_for: Option<(u32, [u32; 2], u32)>,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }
@@ -730,13 +732,17 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static FG_VRAM_ESTIMATE: AtomicU64 = AtomicU64::new(0);
+static FG_ESTIMATE_CODE: AtomicU32 = AtomicU32::new(u32::MAX);
+static FG_STATE_CODE: AtomicU32 = AtomicU32::new(u32::MAX);
+static FG_STATE_OK: AtomicU64 = AtomicU64::new(0);
+static FG_STATE_FAILED: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], color_format: u32) {
     if !live() {
         return;
     }
@@ -808,13 +814,60 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    // The local inputs remain alive through switch and the estimate query.
+    switch(functions, state, tagged, wanted, size);
     if let Some(f) = inputs {
+        if state.on && tagged {
+            estimate_vram(functions, state, size, color_format, &f);
+        }
         state.kept.push(f.keep);
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+}
+
+/// NVIDIA's estimate is expensive: request it on an active configuration change,
+/// not in the per-present status query. The SDK has one pair of motion/depth
+/// dimensions; use the motion-vector extent and log both input extents.
+fn estimate_vram(
+    functions: &Functions,
+    state: &mut State,
+    size: [u32; 2],
+    color_format: u32,
+    inputs: &crate::dlssfg::ForStreamline,
+) {
+    let key = (state.generated, size, color_format);
+    if state.estimate_for == Some(key) {
+        return;
+    }
+    state.estimate_for = Some(key);
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+    options.flags = abi::DLSSG_REQUEST_VRAM_ESTIMATE;
+    options.num_frames_to_generate = state.generated.clamp(1, 5);
+    options.num_back_buffers = buffers();
+    options.color_width = size[0];
+    options.color_height = size[1];
+    options.color_buffer_format = color_format;
+    options.mvec_depth_width = inputs.vectors_size[0];
+    options.mvec_depth_height = inputs.vectors_size[1];
+    // SAFETY: the tagged resources are live; GetDesc is a plain query.
+    options.mvec_buffer_format = unsafe { inputs.vectors.GetDesc() }.Format.0 as u32;
+    options.depth_buffer_format = unsafe { inputs.depth.GetDesc() }.Format.0 as u32;
+    let mut answer = abi::DlssgState::default();
+    // SAFETY: live viewport and valid options and output structures.
+    let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut answer, &options) });
+    let bytes = if code == 0 { answer.estimated_vram_usage_in_bytes } else { 0 };
+    FG_ESTIMATE_CODE.store(code as u32, Relaxed);
+    FG_VRAM_ESTIMATE.store(bytes, Relaxed);
+    tracing::info!(
+        code, result = abi::result_name(code), bytes, mib = bytes >> 20,
+        generated = options.num_frames_to_generate, buffers = options.num_back_buffers,
+        output = ?size, depth = ?inputs.render, motion_vectors = ?inputs.vectors_size,
+        color_format, depth_format = options.depth_buffer_format, motion_format = options.mvec_buffer_format,
+        "VRAM telemetry: Streamline DLSS-G SDK estimate (0 = unavailable; not actual usage)"
+    );
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -832,9 +885,6 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
-        if code == 0 {
-            FG_VRAM_ESTIMATE.store(s.estimated_vram_usage_in_bytes, Relaxed);
-        }
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -934,13 +984,13 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    FG_STATE_CODE.store(code as u32, Relaxed);
     if code != 0 {
+        FG_STATE_FAILED.fetch_add(1, Relaxed);
         return;
     }
+    FG_STATE_OK.fetch_add(1, Relaxed);
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
-    if state.estimated_vram_usage_in_bytes != 0 {
-        FG_VRAM_ESTIMATE.store(state.estimated_vram_usage_in_bytes, Relaxed);
-    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -959,6 +1009,9 @@ pub(crate) fn resizing() {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_mut() {
+        s.estimate_for = None;
+    }
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1011,13 +1064,17 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}, last SDK VRAM estimate {} MiB (0 = unavailable)",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}, last SDK VRAM estimate {} MiB (0 = unavailable), estimate code {}, state reads OK {}, failed {}, last state code {}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
         FG_VRAM_ESTIMATE.load(Relaxed) >> 20,
+        FG_ESTIMATE_CODE.load(Relaxed) as i32,
+        FG_STATE_OK.load(Relaxed),
+        FG_STATE_FAILED.load(Relaxed),
+        FG_STATE_CODE.load(Relaxed) as i32,
     );
 }
 
