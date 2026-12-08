@@ -37,6 +37,8 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     state: Mutex<State>,
+    // Count completed lifetimes, not submissions or presents.
+    completed_uses: AtomicU64,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -107,6 +109,18 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()])
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    let limit = recycle_limit();
+    let pooled = if limit != 0 && should_recycle(pooled.completed_uses.fetch_add(1, Relaxed).saturating_add(1), limit) {
+        match schedule_recycle(pooled) {
+            Ok(()) => return,
+            Err(p) => {
+                RECYCLE_DEFERRED.fetch_add(1, Relaxed);
+                p
+            }
+        }
+    } else {
+        pooled
+    };
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -115,6 +129,129 @@ fn free(pooled: Arc<Pooled>) {
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+}
+
+/// D3D12 Reset retains the allocator's high-water memory. Periodically
+/// retire an idle allocator instead of putting it back in FREE.
+/// Inspired by the allocator investigation in larpcity/larp#3285.
+/// No extra GPU waits: both callers of free already require all leases back.
+const DEFAULT_RECYCLE_LIFE: u64 = 256;
+const RECYCLE_QUEUE_CAPACITY: usize = 32;
+static RECYCLE_QUEUED: AtomicU64 = AtomicU64::new(0);
+static RECYCLE_RETIRED: AtomicU64 = AtomicU64::new(0);
+static RECYCLE_PREWARMED: AtomicU64 = AtomicU64::new(0);
+static RECYCLE_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static RECYCLE_PREWARM_FAILED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_recycle_limit(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_RECYCLE_LIFE)
+}
+
+fn recycle_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_recycle_limit(std::env::var("LARP_ALLOCATOR_LIFE").ok().as_deref());
+        tracing::info!(limit, "command allocator recycling (LARP_ALLOCATOR_LIFE; 0 disables)");
+        limit
+    })
+}
+
+fn should_recycle(uses: u64, limit: u64) -> bool {
+    limit != 0 && uses >= limit
+}
+
+fn make(kind: usize) -> windows::core::Result<Arc<Pooled>> {
+    let Some(host) = crate::host::host() else {
+        return Err(windows::core::Error::empty());
+    };
+    crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+    // SAFETY: plain object creation, using the same D3D12 device as take.
+    let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+    COUNTS[ALIVE].fetch_add(1, Relaxed);
+    Ok(Arc::new(Pooled { allocator, kind, state: Mutex::default(), completed_uses: AtomicU64::new(0) }))
+}
+
+/// Hand the exclusively idle allocator to a bounded worker. Full or unavailable
+/// queue: retain and reset as upstream does; retry on a subsequent safe return.
+fn schedule_recycle(pooled: Arc<Pooled>) -> Result<(), Arc<Pooled>> {
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    static WORKER: std::sync::OnceLock<Option<SyncSender<Arc<Pooled>>>> = std::sync::OnceLock::new();
+    let sender = WORKER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Arc<Pooled>>(RECYCLE_QUEUE_CAPACITY);
+        std::thread::Builder::new().name("allocator-reclaim".into()).spawn(move || {
+            while let Ok(pooled) = rx.recv() {
+                let kind = pooled.kind;
+                // Lease::drop can still own its Arc briefly. With no leases
+                // and no Taken holder, no new consumer can acquire this object.
+                // Keep the final Release off the submitting thread.
+                while Arc::strong_count(&pooled) != 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                drop(pooled);
+                RECYCLE_RETIRED.fetch_add(1, Relaxed);
+
+                // Prewarm at most one spare per kind, only when none is free.
+                // Never hold FREE while calling the driver. If take() has
+                // replenished the pool in the meantime, drop this spare here.
+                let empty = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].is_empty();
+                if empty {
+                    match make(kind) {
+                        Ok(spare) => {
+                            let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                            if free[kind].is_empty() {
+                                free[kind].push(spare);
+                                RECYCLE_PREWARMED.fetch_add(1, Relaxed);
+                            } else {
+                                drop(free);
+                                drop(spare);
+                            }
+                        }
+                        Err(_) => { RECYCLE_PREWARM_FAILED.fetch_add(1, Relaxed); }
+                    }
+                }
+            }
+        }).ok().map(|_| tx)
+    });
+    let Some(sender) = sender else { return Err(pooled) };
+    match sender.try_send(pooled) {
+        Ok(()) => {
+            RECYCLE_QUEUED.fetch_add(1, Relaxed);
+            Ok(())
+        }
+        Err(TrySendError::Full(p) | TrySendError::Disconnected(p)) => Err(p),
+    }
+}
+
+/// Cumulative counts, not inferred bytes; private driver storage is not measured.
+pub(crate) fn recycle_counts() -> [u64; 7] {
+    [
+        recycle_limit(),
+        RECYCLE_QUEUED.load(Relaxed),
+        RECYCLE_RETIRED.load(Relaxed),
+        RECYCLE_PREWARMED.load(Relaxed),
+        RECYCLE_DEFERRED.load(Relaxed),
+        RECYCLE_PREWARM_FAILED.load(Relaxed),
+        COUNTS[ALIVE].load(Relaxed),
+    ]
+}
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::{parse_recycle_limit, should_recycle};
+    #[test]
+    fn default_and_explicit_disable() {
+        assert_eq!(parse_recycle_limit(None), 256);
+        assert_eq!(parse_recycle_limit(Some("0")), 0);
+        assert_eq!(parse_recycle_limit(Some(" 256 ")), 256);
+        assert_eq!(parse_recycle_limit(Some("invalid")), 256);
+        assert!(!should_recycle(u64::MAX, 0));
+    }
+    #[test]
+    fn exactly_at_limit_and_after_deferred_retirement() {
+        assert!(!should_recycle(255, 256));
+        assert!(should_recycle(256, 256));
+        assert!(should_recycle(257, 256));
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -236,16 +373,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
     let pooled = match kept {
         Some(p) => p,
-        None => {
-            let Some(host) = crate::host::host() else {
-                return Err(windows::core::Error::empty());
-            };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
-        }
+        None => make(kind)?,
     };
     lock(&pooled).taken = taken;
     Ok(pooled)

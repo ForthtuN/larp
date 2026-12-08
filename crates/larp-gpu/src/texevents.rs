@@ -621,6 +621,12 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
+    /// The existing allocation's block, if it is a streamed texture.
+    pub(crate) fn heap_piece_stats(&self) -> Option<crate::texheap::PieceStats> {
+        let (texture, _) = self.made.get()?.as_ref()?;
+        crate::texheap::piece_stats(texture)
+    }
+
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
