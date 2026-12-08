@@ -1434,8 +1434,14 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    let device_roots = roots.entry(raw).or_default();
+    let before = device_roots.len();
+    let kept = device_roots.entry(bytes.to_vec()).or_insert(SharedRoot(made)).0.clone();
+    let count = device_roots.len();
+    if count != before && (count == 1 || count % 64 == 0) {
+        tracing::info!(count, "VRAM telemetry: distinct cached root signatures");
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]
