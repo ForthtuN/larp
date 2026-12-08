@@ -729,6 +729,7 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
+static FG_VRAM_ESTIMATE: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
@@ -831,6 +832,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        if code == 0 {
+            FG_VRAM_ESTIMATE.store(s.estimated_vram_usage_in_bytes, Relaxed);
+        }
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -934,6 +938,9 @@ pub(crate) fn after_present() {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    if state.estimated_vram_usage_in_bytes != 0 {
+        FG_VRAM_ESTIMATE.store(state.estimated_vram_usage_in_bytes, Relaxed);
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1003,13 +1010,14 @@ pub(crate) fn line(frames: f64) {
     if presents == 0 {
         return;
     }
-    tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+    tracing::info!(
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}, last SDK VRAM estimate {} MiB (0 = unavailable)",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
+        FG_VRAM_ESTIMATE.load(Relaxed) >> 20,
     );
 }
 

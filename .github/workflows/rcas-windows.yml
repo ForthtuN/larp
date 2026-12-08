@@ -1,7 +1,7 @@
-name: LarpCity 1.2.4 RCAS and USB haptics mixer Windows
+name: LarpCity 1.2.4 VRAM telemetry Windows
 on:
   push:
-    branches: [rcas-dualsense-v1.2.4]
+    branches: [test-v1.2.4-vram-telemetry]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.2.4-windows-rcas-dualsense-plus
+          name: larp-v1.2.4-windows-vram-telemetry
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
