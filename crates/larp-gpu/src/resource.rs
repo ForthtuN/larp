@@ -2339,9 +2339,9 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 }
 
 // Opt-in experiment for larpcity/larp#3285. Mode 2 audits candidates without
-// changing resources. Mode 1 deliberately starts with single-mip square
-// render-only targets, not screen-sized or UAV resources. The remaining
-// SDK compatibility is checked at use; this is not a production fix.
+// changing resources. Mode 1 covers committed single-slice 2D color
+// render targets, including UAV and mip chains. The current swap-chain
+// size is excluded and SDK compatibility is checked at use.
 use std::sync::atomic::{AtomicU64 as RtAtomicU64, Ordering::Relaxed as RtRelaxed};
 static TYPELESS_CANDIDATES: RtAtomicU64 = RtAtomicU64::new(0);
 static TYPELESS_CONVERTED: RtAtomicU64 = RtAtomicU64::new(0);
@@ -2358,7 +2358,7 @@ pub(crate) fn typeless_rt_mode() -> u8 {
     *MODE.get_or_init(|| {
         let mode = parse_typeless_mode(std::env::var("LARP_COMMITTED_RT_TYPELESS_TEST").ok().as_deref());
         if mode != 0 {
-            tracing::info!(mode, "typeless RT experiment (1 = narrow conversion, 2 = audit only)");
+            tracing::info!(mode, "typeless RT experiment (1 = expanded conversion, 2 = audit only)");
         }
         mode
     })
@@ -2378,14 +2378,13 @@ fn typeless_candidate(desc: &ResourceDesc) -> bool {
         && typeless_rt_family(desc.format).is_some()
 }
 
-fn typeless_narrow(desc: &ResourceDesc, original: u32, casts: &[u32], clear: Option<u32>) -> bool {
+fn typeless_eligible(desc: &ResourceDesc, original: u32, casts: &[u32], clear: Option<u32>) -> bool {
     let Some((_, formats)) = typeless_rt_family(desc.format) else { return false };
     typeless_candidate(desc)
         && desc.format == original
-        && desc.flags == 1 // no UAV, depth, or other resource flags
-        && desc.mip_levels == 1 && desc.depth_or_array_size == 1
-        && desc.width == u64::from(desc.height)
-        && desc.width >= 128 && desc.width.is_power_of_two()
+        && matches!(desc.flags, 1 | 5) // color RT, optionally UAV
+        && desc.depth_or_array_size == 1
+        && desc.width != 0 && desc.height != 0
         && casts.iter().all(|f| formats.contains(f))
         && clear.is_none_or(|f| formats.contains(&f))
 }
@@ -2414,10 +2413,10 @@ pub(crate) fn typeless_rt_view(original: u32, requested: u32, actual: u32, kind:
     }
     // A bit per requested format, split by original format and kind.
     // The four families' legal formats and UNKNOWN all fit within 128.
-    static SEEN: [[RtAtomicU64; 2]; 8] =
-        [const { [const { RtAtomicU64::new(0) }; 2] }; 8];
+    static SEEN: [[RtAtomicU64; 2]; 12] =
+        [const { [const { RtAtomicU64::new(0) }; 2] }; 12];
     let row = match original { 28 => 0, 29 => 1, 87 => 2, 24 => 3, _ => return };
-    let row = row + if kind == "RTV" { 4 } else { 0 };
+    let row = row + match kind { "RTV" => 4, "UAV" => 8, _ => 0 };
     if requested < 128 {
         let mask = 1u64 << (requested % 64);
         if SEEN[row][(requested / 64) as usize].fetch_or(mask, RtRelaxed) & mask == 0 {
@@ -2430,6 +2429,9 @@ pub(crate) fn typeless_rt_view(original: u32, requested: u32, actual: u32, kind:
 /// consumer. An unexpected use fails the test explicitly, with a way back.
 pub(crate) fn typeless_rt_guard(copy: &HostTexture, consumer: &'static str) {
     if let Some(format) = copy.typeless_rt_format() {
+        let desc = unsafe { copy.texture.GetDesc() };
+        tracing::error!(consumer, format, width = desc.Width, height = desc.Height,
+            mips = desc.MipLevels, flags = desc.Flags.0, "typeless RT experiment: SDK/presentation exclusion required");
         crate::host::fail(format_args!(
             "typeless RT experiment: unexpected {consumer} input (original format {format}); restart with LARP_COMMITTED_RT_TYPELESS_TEST=0"
         ));
@@ -2464,28 +2466,31 @@ mod typeless_rt_tests {
     fn typeless_rt_only_the_four_measured_formats() {
         for (f, family) in [(28,27),(29,27),(87,90),(24,23)] {
             assert_eq!(typeless_rt_family(f).unwrap().0, family);
-            assert!(typeless_narrow(&target(f), f, &[], Some(f)));
+            assert!(typeless_eligible(&target(f), f, &[], Some(f)));
         }
         for f in [27,30,91,25,10,40,67] {
             assert!(!typeless_candidate(&target(f)));
         }
     }
     #[test]
-    fn typeless_rt_rejects_screen_uav_multisample_array_mips_and_standins() {
+    fn typeless_rt_expands_rectangular_uav_and_mips() {
         let d = target(28);
+        for good in [
+            ResourceDesc { width: 2560, height: 1440, flags: 5, ..d },
+            ResourceDesc { width: 2048, height: 2048, mip_levels: 12, flags: 5, ..d },
+            ResourceDesc { width: 1024, height: 4096, ..d },
+        ] { assert!(typeless_eligible(&good, 28, &[], Some(28))); }
         for bad in [
-            ResourceDesc { width: 3840, height: 2160, ..d },
-            ResourceDesc { flags: 5, ..d },
             ResourceDesc { flags: 0, ..d },
+            ResourceDesc { flags: 3, ..d },
             ResourceDesc { sample_count: 4, ..d },
             ResourceDesc { depth_or_array_size: 6, ..d },
-            ResourceDesc { mip_levels: 2, ..d },
-            ResourceDesc { width: 1, height: 1, ..d },
-        ] { assert!(!typeless_narrow(&bad, 28, &[], Some(28))); }
-        assert!(!typeless_narrow(&d, 86, &[], Some(28)));
-        assert!(!typeless_narrow(&d, 28, &[10], Some(28)));
-        assert!(!typeless_narrow(&d, 28, &[], Some(10)));
-        assert!(typeless_narrow(&d, 28, &[29], Some(29)));
+            ResourceDesc { width: 0, ..d },
+        ] { assert!(!typeless_eligible(&bad, 28, &[], Some(28))); }
+        assert!(!typeless_eligible(&d, 86, &[], Some(28)));
+        assert!(!typeless_eligible(&d, 28, &[10], Some(28)));
+        assert!(!typeless_eligible(&d, 28, &[], Some(10)));
+        assert!(typeless_eligible(&d, 28, &[29], Some(29)));
     }
 }
 
@@ -2634,17 +2639,19 @@ fn host_texture(
             && typeless_candidate(&d)
         {
             TYPELESS_CANDIDATES.fetch_add(1, RtRelaxed);
-            let narrow = typeless_narrow(&d, desc.format, casts, clear_value.map(|v| v[0]))
-                && !larp_core::NATIVE_OUTPUT.get().is_some_and(|&(w, h)| u64::from(w) == d.width && h == d.height);
-            tracing::info!(?d, ?casts, clear_format = ?clear_value.map(|v| v[0]), narrow,
+            let output = crate::host::typeless_output_size();
+            let presentation_size = output.is_some_and(|(w,h)| u64::from(w) == d.width && h == d.height);
+            let eligible = typeless_eligible(&d, desc.format, casts, clear_value.map(|v| v[0]))
+                && !presentation_size;
+            tracing::info!(?d, ?casts, clear_format = ?clear_value.map(|v| v[0]), eligible, presentation_size,
                 "typeless RT experiment: committed candidate");
-            if mode == 1 && narrow && crate::formatviews::casting().is_some()
+            if mode == 1 && eligible && crate::formatviews::casting().is_some()
                 && let Some((family, legal)) = typeless_rt_family(d.format)
             {
                 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
                 let mut experimental = desc1;
                 experimental.Format = DXGI_FORMAT(family as i32);
-                // Supply all compatible typed family views for this narrow
+                // Supply all compatible typed family views for this
                 // experiment. The ordinary title cast list is still retained
                 // separately for the existing SRV routing semantics.
                 let allowed: Vec<_> = legal.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();

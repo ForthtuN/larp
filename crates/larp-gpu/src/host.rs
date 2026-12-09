@@ -14514,6 +14514,17 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Actual presentation dimensions take precedence over the console's native
+/// output. Used only by the opt-in committed RT experiment.
+pub(crate) fn typeless_output_size() -> Option<(u32,u32)> {
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    if size != 0 {
+        Some(((size >> 32) as u32, size as u32))
+    } else {
+        larp_core::NATIVE_OUTPUT.get().copied()
+    }
+}
+
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
 /// 1, what is kept of its samples) and the share of the picture's pixels

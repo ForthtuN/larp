@@ -3533,7 +3533,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     let requested = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                     let actual = if copy.casts().contains(&requested) { requested } else { original };
                     if desc.is_none() {
-                        desc = Some(null_view_desc());
+                        let mut view = null_view_desc();
+                        view.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MipLevels: u32::from(unsafe { texture.GetDesc() }.MipLevels),
+                                ..Default::default()
+                            },
+                        };
+                        desc = Some(view);
                     }
                     if let Some(d) = desc.as_mut() {
                         // An out-of-family view still goes through the stock
@@ -3594,6 +3601,31 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);
+            if crate::resource::typeless_rt_mode() == 1
+                && let Some(copy) = crate::resource::host_copy_made(resource)
+                && let Some(original) = copy.typeless_rt_format()
+            {
+                let requested = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
+                // Stock fits() normalizes sRGB UAVs and then uses the
+                // resource's own typed format. Preserve that behavior.
+                let actual = crate::resource::SRGB.iter().find(|&&(s, _)| s == original)
+                    .map_or(original, |&(_, linear)| linear);
+                if desc.is_none() {
+                    desc = Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT(actual as i32),
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_UAV::default(),
+                        },
+                    });
+                }
+                if let Some(view) = desc.as_mut()
+                    && (requested == 0 || crate::resource::family(requested) == crate::resource::family(original))
+                {
+                    view.Format = DXGI_FORMAT(actual as i32);
+                    crate::resource::typeless_rt_view(original, requested, actual, "UAV");
+                }
+            }
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)

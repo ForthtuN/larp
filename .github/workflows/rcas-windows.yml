@@ -1,4 +1,4 @@
-name: LarpCity 1.3.0 Typeless RT Windows
+name: LarpCity 1.3.0 expanded Typeless RT Windows
 on:
   push:
     branches: [test-v1.3.0-typeless]
@@ -26,7 +26,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.3.0-windows-typeless
+          name: larp-v1.3.0-windows-typeless-expanded
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
