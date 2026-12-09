@@ -331,7 +331,7 @@ jobs:
           """)
           edit(dlss,"if crate::hostmem::diagnostics_enabled() { RELEASE_FAILED.fetch_add(1, Relaxed); }","if crate::hostmem::diagnostics_enabled() || crate::slfg::diagnostics_enabled() { RELEASE_FAILED.fetch_add(1, Relaxed); }")
           edit(dlss,"        RELEASED.fetch_add(1, Relaxed);\n","        RELEASED.fetch_add(1, Relaxed);\n        diag_sr_memory(\"after SR release attempt\");\n")
-          edit(dlss,"            // SAFETY: \`FfxApiEffectMemoryUsage\`: total, aliasable.\n","            if crate::slfg::diagnostics_enabled() { DIAG_ZERO_MEMORY_QUERIES.fetch_add(1, Relaxed); }\n            // SAFETY: \`FfxApiEffectMemoryUsage\`: total, aliasable.\n")
+          edit(dlss,"            // SAFETY: `FfxApiEffectMemoryUsage`: total, aliasable.\n","            if crate::slfg::diagnostics_enabled() { DIAG_ZERO_MEMORY_QUERIES.fetch_add(1, Relaxed); }\n            // SAFETY: `FfxApiEffectMemoryUsage`: total, aliasable.\n")
           edit(dlss,'''        if let Some(host) = crate::host::host() {
                       host.log_video_memory(when);
                   }
