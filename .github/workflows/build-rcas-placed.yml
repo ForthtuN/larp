@@ -80,6 +80,15 @@ jobs:
                       before = [x[1:] for x in body if x.startswith((" ","-"))]
                       after = [x[1:] for x in body if x.startswith((" ","+"))]
                       found = [i for i in range(len(data)-len(before)+1) if data[i:i+len(before)] == before]
+                      if len(found)>1 and path=="crates/larp-hle/src/settings.rs":
+                          header=h.splitlines()[0]
+                          names=[n for n in ("get","put") if ("unsafe fn "+n+"(") in header]
+                          if len(names)==1:
+                              starts=[i for i,x in enumerate(data) if x.startswith("unsafe fn "+names[0]+"(")]
+                              if len(starts)==1:
+                                  start=starts[0]
+                                  end=next((i for i in range(start+1,len(data)) if re.match(r"^(?:pub(?:\([^)]*\))? )?(?:unsafe )?fn ",data[i])),len(data))
+                                  found=[i for i in found if start<i<end]
                       if len(found)==1:
                           i=found[0]; data[i:i+len(before)]=after
                           continue
