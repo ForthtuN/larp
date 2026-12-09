@@ -162,18 +162,34 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
 /// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
 /// [`now`]).
 static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+/// Lifetime counts for the same tracked resources, whole heaps and heap pieces as BYTES.
+/// D3D12MA's streamed textures are counted separately by its allocator.
+static ADDED: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+static REMOVED: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+/// Extra lifetime counters and INFO reports; stock DEBUG reports remain when off.
+pub(crate) fn diagnostics_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_VRAM_DIAGNOSTICS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(enabled, "VRAM diagnostics (LARP_VRAM_DIAGNOSTICS)");
+        enabled
+    })
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    if diagnostics_enabled() { ADDED[pool as usize][place as usize].fetch_add(1, Ordering::Relaxed); }
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
+    if diagnostics_enabled() { REMOVED[pool][place].fetch_add(1, Ordering::Relaxed); }
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
@@ -380,14 +396,18 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let diagnostics = diagnostics_enabled();
+    if diagnostics {
+        if !tracing::enabled!(tracing::Level::INFO) { return; }
+    } else if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let every = if diagnostics { Duration::from_secs(15) } else { EVERY };
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    if !passed && now < WRITTEN.load(Ordering::Relaxed) + every.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
@@ -430,7 +450,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let message = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -467,4 +487,44 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if !diagnostics_enabled() {
+        tracing::debug!("{message}");
+        return;
+    }
+    tracing::info!("{message}");
+    // Cumulative counters, not per-frame deltas. Reads are not a synchronized
+    // snapshot of concurrent allocation and destruction.
+    let lifetimes = |place: Place| {
+        let i = place as usize;
+        POOLS.iter().filter_map(|&p| {
+            let added = ADDED[p as usize][i].load(Ordering::Relaxed);
+            let removed = REMOVED[p as usize][i].load(Ordering::Relaxed);
+            (added != 0 || removed != 0).then(|| {
+                format!("{} +{} -{} live~{}", p.name(), added, removed, added.saturating_sub(removed))
+            })
+        }).collect::<Vec<_>>().join(", ")
+    };
+    let [made, loaded, making, queued] = crate::pipeline::host_counts();
+    let [containers, container_bytes, translations, translation_bytes] = crate::pipeline::kept();
+    let [critical, elevated, low, priority_errors] = crate::residency::counts();
+    let [sr_created, sr_released] = crate::dlss::feature_lifetime_counts();
+    let sr_release_failed = crate::dlss::feature_release_failures();
+    let [life, queued_allocators, retired, prewarmed, deferred, prewarm_failed, alive] = crate::allocators::recycle_counts();
+    tracing::info!(life, queued = queued_allocators, retired, prewarmed, deferred, prewarm_failed, alive,
+        "VRAM telemetry: command allocator recycling since start");
+    tracing::info!(
+        "VRAM telemetry: tracked allocation lifetimes since start (+added -removed live~): card [{}]; PC [{}]; \
+         pipelines made {made}, loaded {loaded}, making {making}, queued {queued}; \
+         shader containers {containers} ({container_bytes} bytes), translations {translations} ({translation_bytes} bytes); \
+         residency calls critical {critical}, elevated {elevated}, low {low}, errors {priority_errors}; \
+         DLSS SR features created {sr_created}, release attempts {sr_released}, release failures {sr_release_failed}",
+        lifetimes(Place::Card),
+        lifetimes(Place::Pc),
+    );
+    if let Some([created, live, blocks]) = crate::texheap::lifetime_counts() {
+        tracing::info!(
+            created, live, released_approx = created.saturating_sub(live), blocks,
+            "VRAM telemetry: D3D12MA streamed texture allocations since start (released inferred from current allocator count)"
+        );
+    }
 }

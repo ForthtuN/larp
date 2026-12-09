@@ -837,6 +837,18 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static FG_STATE_CODE: AtomicU32 = AtomicU32::new(u32::MAX);
+static FG_STATE_OK: AtomicU64 = AtomicU64::new(0);
+static FG_STATE_FAILED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn diagnostics_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_FG_DIAGNOSTICS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(enabled, "Streamline diagnostics (LARP_FG_DIAGNOSTICS)");
+        enabled
+    })
+}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -1039,6 +1051,14 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    if diagnostics_enabled() {
+        FG_STATE_CODE.store(code as u32, Relaxed);
+        if code == 0 {
+            FG_STATE_OK.fetch_add(1, Relaxed);
+        } else {
+            FG_STATE_FAILED.fetch_add(1, Relaxed);
+        }
+    }
     if code != 0 {
         return;
     }
@@ -1113,7 +1133,7 @@ pub(crate) fn line(frames: f64) {
     if presents == 0 {
         return;
     }
-    tracing::debug!(
+    let message = format!(
         "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
@@ -1121,6 +1141,16 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+    if diagnostics_enabled() {
+        tracing::info!(
+            "{message}, state reads OK {}, failed {}, last state code {}",
+            FG_STATE_OK.load(Relaxed),
+            FG_STATE_FAILED.load(Relaxed),
+            FG_STATE_CODE.load(Relaxed) as i32,
+        );
+    } else {
+        tracing::debug!("{message}");
+    }
 }
 
 #[cfg(test)]

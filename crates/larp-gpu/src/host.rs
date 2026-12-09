@@ -15167,6 +15167,10 @@ impl Meter {
                 larp_core::runinfo::set("card memory", line.trim_start());
                 tracing::info!("{line}");
             }
+            #[cfg(not(feature = "diagnostics"))]
+            if crate::slfg::diagnostics_enabled() {
+                crate::slfg::line(line_frames);
+            }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
