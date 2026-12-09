@@ -2340,8 +2340,8 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 
 // Opt-in experiment for larpcity/larp#3285. Mode 2 audits candidates without
 // changing resources. Mode 1 covers committed single-slice 2D color
-// render targets, including UAV and mip chains. The current swap-chain
-// size is excluded and SDK compatibility is checked at use.
+// render targets, including UAV and mip chains. Before the swap chain exists, no
+// resources are converted; thereafter the current and native sizes are excluded and SDK compatibility is checked at use.
 use std::sync::atomic::{AtomicU64 as RtAtomicU64, Ordering::Relaxed as RtRelaxed};
 static TYPELESS_CANDIDATES: RtAtomicU64 = RtAtomicU64::new(0);
 static TYPELESS_CONVERTED: RtAtomicU64 = RtAtomicU64::new(0);
@@ -2387,6 +2387,17 @@ fn typeless_eligible(desc: &ResourceDesc, original: u32, casts: &[u32], clear: O
         && desc.width != 0 && desc.height != 0
         && casts.iter().all(|f| formats.contains(f))
         && clear.is_none_or(|f| formats.contains(&f))
+}
+
+// Before the first swap chain exists, preserve every title RT: the very
+// first presented HDR texture is created before OUTPUT_SIZE is published.
+fn typeless_presentation_protected(
+    desc: &ResourceDesc,
+    output: Option<(u32, u32)>,
+    native: Option<(u32, u32)>,
+) -> bool {
+    let matches_size = |(w, h)| u64::from(w) == desc.width && h == desc.height;
+    output.is_none_or(matches_size) || native.is_some_and(matches_size)
 }
 
 pub(crate) fn typeless_rt_report() {
@@ -2471,6 +2482,16 @@ mod typeless_rt_tests {
         for f in [27,30,91,25,10,40,67] {
             assert!(!typeless_candidate(&target(f)));
         }
+    }
+    #[test]
+    fn typeless_rt_protects_initial_hdr_target_before_swapchain() {
+        let d = ResourceDesc { width: 3840, height: 2160, flags: 5, ..target(24) };
+        assert!(typeless_presentation_protected(&d, None, None));
+        assert!(typeless_presentation_protected(&d, None, Some((2560, 1440))));
+        assert!(typeless_presentation_protected(&d, Some((3840, 2160)), None));
+        assert!(typeless_presentation_protected(&d, Some((2560, 1440)), Some((3840, 2160))));
+        let internal = ResourceDesc { width: 2560, height: 1440, ..target(28) };
+        assert!(!typeless_presentation_protected(&internal, Some((3840, 2160)), None));
     }
     #[test]
     fn typeless_rt_expands_rectangular_uav_and_mips() {
@@ -2640,10 +2661,12 @@ fn host_texture(
         {
             TYPELESS_CANDIDATES.fetch_add(1, RtRelaxed);
             let output = crate::host::typeless_output_size();
-            let presentation_size = output.is_some_and(|(w,h)| u64::from(w) == d.width && h == d.height);
+            let presentation_size = typeless_presentation_protected(
+                &d, output, larp_core::NATIVE_OUTPUT.get().copied(),
+            );
             let eligible = typeless_eligible(&d, desc.format, casts, clear_value.map(|v| v[0]))
                 && !presentation_size;
-            tracing::info!(?d, ?casts, clear_format = ?clear_value.map(|v| v[0]), eligible, presentation_size,
+            tracing::info!(?d, ?casts, clear_format = ?clear_value.map(|v| v[0]), eligible, presentation_size, ?output,
                 "typeless RT experiment: committed candidate");
             if mode == 1 && eligible && crate::formatviews::casting().is_some()
                 && let Some((family, legal)) = typeless_rt_family(d.format)
