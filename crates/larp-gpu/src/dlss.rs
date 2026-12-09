@@ -1120,12 +1120,13 @@ impl Drop for Feature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                if crate::hostmem::diagnostics_enabled() { RELEASE_FAILED.fetch_add(1, Relaxed); }
+                if crate::hostmem::diagnostics_enabled() || crate::slfg::diagnostics_enabled() { RELEASE_FAILED.fetch_add(1, Relaxed); }
                 tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
         }
         RELEASED.fetch_add(1, Relaxed);
+        diag_sr_memory("after SR release attempt");
     }
 }
 
@@ -1150,6 +1151,27 @@ struct Context {
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static RELEASE_FAILED: AtomicU64 = AtomicU64::new(0);
+static DIAG_ZERO_MEMORY_QUERIES: AtomicU64 = AtomicU64::new(0);
+
+fn diag_sr_memory(when: &str) {
+    if !crate::slfg::diagnostics_enabled() { return; }
+    if let Some([local, shared]) = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups()) {
+        tracing::info!(when, local_bytes=local[1], local_budget_bytes=local[0], shared_bytes=shared[1],
+            "DLSS SR telemetry: process-wide DXGI snapshot (not SDK-exclusive bytes)");
+    }
+}
+
+pub(crate) fn diag_line() {
+    if !crate::slfg::diagnostics_enabled() || NGX.get().is_none() { return; }
+    let created = CREATED.load(Relaxed);
+    let released = RELEASED.load(Relaxed);
+    let failed = RELEASE_FAILED.load(Relaxed);
+    tracing::info!(created, release_attempts=released, release_failed=failed,
+        live_handle_estimate=created.saturating_sub(released.saturating_sub(failed)),
+        zero_memory_replies=DIAG_ZERO_MEMORY_QUERIES.load(Relaxed),
+        "DLSS SR telemetry: cumulative lifetimes and zero-byte FFX memory replies");
+}
+
 
 /// Feature creation and release attempts, since the start (NGX SR, not FG).
 pub(crate) fn feature_lifetime_counts() -> [u64; 2] {
@@ -1390,6 +1412,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if out.is_null() {
                 return FFX_PARAMETER;
             }
+            if crate::slfg::diagnostics_enabled() { DIAG_ZERO_MEMORY_QUERIES.fetch_add(1, Relaxed); }
             // SAFETY: `FfxApiEffectMemoryUsage`: total, aliasable.
             unsafe {
                 out.write_unaligned(0);
@@ -1497,7 +1520,9 @@ fn make_feature(
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
-        if let Some(host) = crate::host::host() {
+        if crate::slfg::diagnostics_enabled() {
+            diag_sr_memory(when);
+        } else if let Some(host) = crate::host::host() {
             host.log_video_memory(when);
         }
     };

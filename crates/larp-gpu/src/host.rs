@@ -15228,6 +15228,8 @@ impl Meter {
             }
             crate::reflex::line();
             if parallel_streamline::configured() { crate::slfg::parallel::line(line_frames); }
+            crate::slfg::diag_line();
+            crate::dlss::diag_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
@@ -17494,12 +17496,20 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                let diag = streamline && crate::slfg::diagnostics_enabled();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], format.0 as u32);
                 }
+                let before = diag.then(|| called.elapsed());
+                let present_start = diag.then(std::time::Instant::now);
                 presented(p.swap_chain.Present(0, present_flags()));
+                let present_time = present_start.map(|t| t.elapsed());
+                let after_start = diag.then(std::time::Instant::now);
                 if streamline {
                     crate::slfg::after_present();
+                }
+                if let (Some(b),Some(p),Some(a)) = (before,present_time,after_start) {
+                    crate::slfg::diag_timing(b,p,a.elapsed());
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

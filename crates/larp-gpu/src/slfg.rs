@@ -830,6 +830,10 @@ struct State {
     stepped_down: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    // Observational fence references only; never holds extra input textures or waits.
+    diag_kept: Vec<Option<(ID3D12Fence, u64)>>,
+    diag_pending: bool,
+    diag_estimate_key: Option<[u32; 13]>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
 }
@@ -844,12 +848,131 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 static FG_STATE_CODE: AtomicU32 = AtomicU32::new(u32::MAX);
 static FG_STATE_OK: AtomicU64 = AtomicU64::new(0);
 static FG_STATE_FAILED: AtomicU64 = AtomicU64::new(0);
+static DIAG_VRAM_WARN: AtomicU64 = AtomicU64::new(0);
+static DIAG_STATE_STATUS: AtomicU32 = AtomicU32::new(0);
+static DIAG_SHOWN: AtomicU32 = AtomicU32::new(0);
+static DIAG_EVICT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DIAG_KEPT_COUNT: AtomicU64 = AtomicU64::new(0);
+static DIAG_TIMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn diag_state(code: i32, state: &abi::DlssgState) {
+    if !diagnostics_enabled() { return; }
+    FG_STATE_CODE.store(code as u32, Relaxed);
+    if code == 0 {
+        FG_STATE_OK.fetch_add(1, Relaxed);
+        DIAG_STATE_STATUS.store(state.status, Relaxed);
+        DIAG_SHOWN.store(state.num_frames_actually_presented, Relaxed);
+    } else {
+        FG_STATE_FAILED.fetch_add(1, Relaxed);
+        if code == abi::RESULT_WARN_OUT_OF_VRAM {
+            DIAG_VRAM_WARN.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn diag_fence(code: i32, state: &abi::DlssgState) -> Option<(ID3D12Fence,u64)> {
+    let value = state.last_present_inputs_processing_completion_fence_value;
+    if code != 0 || state.status != 0 || value == 0 { return None; }
+    // Same SDK-owned borrowed fence contract as the parallel backend.
+    unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }
+        .cloned().map(|f| (f, value))
+}
+
+fn fence_class(completed: u64, required: u64) -> usize {
+    if completed == u64::MAX || required == 0 { 2 }
+    else if completed >= required { 0 } else { 1 }
+}
+
+fn diag_evict(entry: Option<(ID3D12Fence,u64)>) {
+    let class = entry.map_or(2, |(f,value)| {
+        // Non-waiting snapshot; not evidence of actual texture destruction.
+        fence_class(unsafe { f.GetCompletedValue() }, value)
+    });
+    DIAG_EVICT[class].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn diag_timing(before: std::time::Duration, present: std::time::Duration, after: std::time::Duration) {
+    if !diagnostics_enabled() { return; }
+    let p = present.as_micros() as u64;
+    DIAG_TIMES[0].fetch_add(1, Relaxed);
+    DIAG_TIMES[1].fetch_add(before.as_micros() as u64, Relaxed);
+    DIAG_TIMES[2].fetch_add(p, Relaxed);
+    DIAG_TIMES[3].fetch_max(p, Relaxed);
+    DIAG_TIMES[4].fetch_add(after.as_micros() as u64, Relaxed);
+}
+
+// NVIDIA SDK requires actual formats, sizes and buffer count, plus RequestVRAMEstimate.
+// Ask once per configuration while disabled, before switch(). Never use its answer
+// to alter capabilities or options. No extra GetState call on the per-present hot path.
+fn diag_estimate(
+    functions: &Functions, state: &mut State, size: [u32;2], color_format: u32,
+    depth: &ID3D12Resource, vectors: &ID3D12Resource, render: [u32;2], mv: [u32;2],
+    hud: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource>, wanted: u32,
+) {
+    if state.on || !diagnostics_enabled() || wanted == 0 { return; }
+    // Descriptor reads are only done at a valid enable transition.
+    let df = unsafe { depth.GetDesc() }.Format.0 as u32;
+    let vf = unsafe { vectors.GetDesc() }.Format.0 as u32;
+    let hf = hud.map_or(0, |r| unsafe { r.GetDesc() }.Format.0 as u32);
+    let uf = ui.map_or(0, |r| unsafe { r.GetDesc() }.Format.0 as u32);
+    let key = [size[0],size[1],render[0],render[1],mv[0],mv[1],color_format,df,vf,hf,uf,wanted,buffers()];
+    if state.diag_estimate_key == Some(key) { return; }
+    state.diag_estimate_key = Some(key);
+    let Some(get) = functions.dlssg_get_state else { return };
+    let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+    options.flags = 1 << 2; // sl::DLSSGFlags::eRequestVRAMEstimate
+    options.num_frames_to_generate = wanted.clamp(1,5);
+    options.num_back_buffers = buffers();
+    options.color_width = size[0]; options.color_height = size[1];
+    // SDK exposes one shared depth/vector extent. Use the larger active extent
+    // if they differ; this is a planning estimate, not allocated bytes.
+    options.mvec_depth_width = render[0].max(mv[0]);
+    options.mvec_depth_height = render[1].max(mv[1]);
+    options.color_buffer_format = color_format;
+    options.depth_buffer_format = df;
+    options.mvec_buffer_format = vf;
+    options.hud_less_buffer_format = hf;
+    options.ui_buffer_format = uf;
+    let mut estimate = abi::DlssgState::default();
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let code = unsafe { get(&viewport, &mut estimate, &options) };
+    tracing::info!(code, estimated_bytes = estimate.estimated_vram_usage_in_bytes,
+        valid = code == 0 && estimate.estimated_vram_usage_in_bytes != 0,
+        output = ?size, render = ?render, vectors = ?mv, formats = ?[color_format, df, vf, hf, uf],
+        buffers = buffers(), requested_times = wanted+1,
+        "DLSS-G SDK planning estimate (not measured allocation; zero/failed means unavailable)");
+}
+
+pub(crate) fn diag_line() {
+    if !diagnostics_enabled() || !live() { return; }
+    let n = DIAG_TIMES[0].swap(0, Relaxed);
+    let before = DIAG_TIMES[1].swap(0, Relaxed);
+    let present = DIAG_TIMES[2].swap(0, Relaxed);
+    let peak = DIAG_TIMES[3].swap(0, Relaxed);
+    let after = DIAG_TIMES[4].swap(0, Relaxed);
+    let [bytes, added, removed] = crate::hostmem::fg_account();
+    tracing::info!(ok = FG_STATE_OK.load(Relaxed), failed = FG_STATE_FAILED.load(Relaxed),
+        code = FG_STATE_CODE.load(Relaxed) as i32, warning39 = DIAG_VRAM_WARN.load(Relaxed),
+        status_last_ok = DIAG_STATE_STATUS.load(Relaxed), shown_last_ok = DIAG_SHOWN.load(Relaxed),
+        fg_pool_bytes = bytes, fg_pool_added = added, fg_pool_removed = removed,
+        serial_kept = DIAG_KEPT_COUNT.load(Relaxed),
+        serial_evicted_fence_complete = DIAG_EVICT[0].load(Relaxed),
+        serial_evicted_fence_incomplete = DIAG_EVICT[1].load(Relaxed),
+        serial_evicted_fence_unknown = DIAG_EVICT[2].load(Relaxed),
+        "DLSS/FG telemetry: lifetime counters (SDK-owned bytes excluded; serial evictions are not necessarily destruction)");
+    if n != 0 {
+        let mean = |u| u as f64 / n as f64 / 1000.0;
+        tracing::info!(samples=n, tag_ms=mean(before), present_ms=mean(present),
+            present_max_ms=peak as f64/1000.0, state_ms=mean(after),
+            "DLSS/FG telemetry: CPU stage timings");
+    }
+}
 
 pub(crate) fn diagnostics_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let enabled = std::env::var("LARP_FG_DIAGNOSTICS").map_or(true, |v| v.trim() != "0");
-        tracing::info!(enabled, "Streamline diagnostics (LARP_FG_DIAGNOSTICS)");
+        tracing::info!(enabled, "DLSS/FG diagnostics (LARP_FG_DIAGNOSTICS)");
         enabled
     })
 }
@@ -893,7 +1016,7 @@ const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiSca
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], color_format: u32) {
     if !live() {
         return;
     }
@@ -902,6 +1025,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    state.diag_pending = false;
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -964,10 +1088,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    if tagged && let Some(f) = inputs.as_ref() {
+        diag_estimate(functions, state, size, color_format, &f.depth, &f.vectors, f.render, f.vectors_size, None, None, wanted);
+    }
     if let Some(f) = inputs {
         state.kept.push(f.keep);
+        if diagnostics_enabled() {
+            state.diag_kept.push(None);
+            state.diag_pending = true;
+        }
         if state.kept.len() > 4 {
+            if diagnostics_enabled() && !state.diag_kept.is_empty() {
+                diag_evict(state.diag_kept.remove(0));
+            }
             state.kept.remove(0);
+        }
+        if diagnostics_enabled() {
+            DIAG_KEPT_COUNT.store(state.kept.len() as u64, Relaxed);
         }
     }
     switch(functions, state, tagged, wanted, size);
@@ -1092,11 +1229,14 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if diagnostics_enabled() {
-        FG_STATE_CODE.store(code as u32, Relaxed);
-        if code == 0 {
-            FG_STATE_OK.fetch_add(1, Relaxed);
-        } else {
-            FG_STATE_FAILED.fetch_add(1, Relaxed);
+        diag_state(code, &state);
+        if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if s.diag_pending {
+                s.diag_pending = false;
+                if let Some(slot) = s.diag_kept.last_mut() {
+                    *slot = diag_fence(code, &state);
+                }
+            }
         }
     }
     if code != 0 {
@@ -1210,6 +1350,14 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_fence_classification_is_nonblocking() {
+        assert_eq!(fence_class(5, 5), 0);
+        assert_eq!(fence_class(3, 5), 1);
+        assert_eq!(fence_class(u64::MAX, 5), 2);
+        assert_eq!(fence_class(0, 0), 2);
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

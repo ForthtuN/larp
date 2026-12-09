@@ -614,17 +614,24 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                let diag = streamline && crate::slfg::diagnostics_enabled();
+                let tag_start = diag.then(std::time::Instant::now);
                 if streamline {
-                    parallel::before_present(reflex_frame, [width, height], inputs, hudless, ui_color, ui_alpha);
+                    parallel::before_present(reflex_frame, [width, height], format.0 as u32, inputs, hudless, ui_color, ui_alpha);
                 }
+                let tag_time = tag_start.map(|t| t.elapsed());
                 crate::reflex::parallel_present_begin(reflex_frame);
                 let called = std::time::Instant::now();
                 let result = p.swap_chain.Present(0, present_flags());
                 let elapsed = called.elapsed();
                 crate::reflex::parallel_present_end(reflex_frame);
                 presented(result);
+                let state_start = diag.then(std::time::Instant::now);
                 if streamline {
                     parallel::after_present(result.is_ok(), complete(index), elapsed);
+                }
+                if let (Some(tag),Some(state)) = (tag_time,state_start) {
+                    crate::slfg::diag_timing(tag,elapsed,state.elapsed());
                 }
                 attempt.0 = result.is_ok() && streamline;
                 if flown != 0 {

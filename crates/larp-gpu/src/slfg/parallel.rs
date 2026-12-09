@@ -27,7 +27,7 @@ pub(crate) fn wanted() -> bool {
 /// All report messages use this module's target, including when the user
 /// enables it independently of the global log level.
 pub(crate) fn diagnostics_enabled() -> bool {
-    tracing::enabled!(tracing::Level::INFO)
+    super::diagnostics_enabled() && tracing::enabled!(tracing::Level::INFO)
 }
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
@@ -330,6 +330,7 @@ fn reflex_get_state() -> Option<abi::SlReflexGetState> {
 pub(crate) fn before_present(
     frame: u64,
     size: [u32; 2],
+    color_format: u32,
     inputs: Option<crate::dlssfg::parallel::ForStreamline>,
     hudless: Option<TaggedTexture>,
     ui_color: Option<TaggedTexture>,
@@ -460,6 +461,10 @@ pub(crate) fn before_present(
     if report {
         if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     }
+    if tagged && let Some(f) = inputs.as_ref() {
+        diag_estimate(functions, state, size, color_format, &f.depth, &f.vectors, f.render, f.vectors_size,
+            hudless.as_ref().map(|t| &t.texture), ui_color.as_ref().map(|t| &t.texture), wanted);
+    }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
@@ -502,6 +507,7 @@ pub(crate) fn after_present(
     } else {
         -1
     };
+    if on { diag_state(code, &state); }
     if let Some(resources) = pending {
         let value = state.last_present_inputs_processing_completion_fence_value;
         let sdk = if present_ok && code == 0 && state.status == 0 && value != 0

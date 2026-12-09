@@ -182,14 +182,20 @@ pub(crate) fn diagnostics_enabled() -> bool {
     })
 }
 
+pub(crate) fn fg_account() -> [u64;3] {
+    let p = Pool::FrameGen as usize;
+    let i = Place::Card as usize;
+    [BYTES[p][i].load(Ordering::Relaxed), ADDED[p][i].load(Ordering::Relaxed), REMOVED[p][i].load(Ordering::Relaxed)]
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
-    if diagnostics_enabled() { ADDED[pool as usize][place as usize].fetch_add(1, Ordering::Relaxed); }
+    if diagnostics_enabled() || (pool == Pool::FrameGen && crate::slfg::diagnostics_enabled()) { ADDED[pool as usize][place as usize].fetch_add(1, Ordering::Relaxed); }
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
-    if diagnostics_enabled() { REMOVED[pool][place].fetch_add(1, Ordering::Relaxed); }
+    if diagnostics_enabled() || (pool == Pool::FrameGen as usize && crate::slfg::diagnostics_enabled()) { REMOVED[pool][place].fetch_add(1, Ordering::Relaxed); }
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
