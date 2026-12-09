@@ -927,11 +927,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+    crate::resource::typeless_rt_guard_title(d.depth, "FG depth");
+    crate::resource::typeless_rt_guard_title(d.vectors, "FG motion vectors");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    crate::resource::typeless_rt_guard_title(d.depth, "FG depth");
-    crate::resource::typeless_rt_guard_title(d.vectors, "FG motion vectors");
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
@@ -1534,7 +1534,10 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| {
+            let d = plane.0.logical_desc();
+            (d, (d.Width, d.Height, d.Format.0))
+        }).unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {

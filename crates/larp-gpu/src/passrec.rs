@@ -1829,12 +1829,12 @@ fn bytes_per_texel(format: u32) -> Option<u64> {
 /// In the host's present list, with `texture` (the presented picture)
 /// where a copy reads it: every Nth row copied into a read-back slot.
 /// Whether it was.
-pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, frame: u64) -> bool {
+pub(crate) fn rows(list: &ID3D12GraphicsCommandList, shown: &crate::resource::HostTexture, frame: u64) -> bool {
     if !config().is_some_and(|c| c.flash) {
         return false;
     }
-    // SAFETY: a live texture.
-    let d = unsafe { texture.GetDesc() };
+    let texture = &shown.texture;
+    let d = shown.logical_desc();
     let format = d.Format.0 as u32;
     let mut guard = lock(&ROWS);
     let r = guard.get_or_insert_with(Rows::default);

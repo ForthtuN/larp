@@ -14514,11 +14514,9 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Actual presentation dimensions. Do not guess from native output before
-/// the first present: the title can create a different-sized HDR target.
-pub(crate) fn typeless_output_size() -> Option<(u32, u32)> {
-    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
-    (size != 0).then_some(((size >> 32) as u32, size as u32))
+/// Whether a presentation window has been established. No resolution comparisons.
+pub(crate) fn typeless_presentation_ready() -> bool {
+    SHOWN_IN.load(Ordering::Acquire) != 0
 }
 
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
@@ -17186,13 +17184,9 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
-        crate::resource::typeless_rt_guard(shown, "presentation");
-        for plane in over {
-            crate::resource::typeless_rt_guard(plane, "presentation overlay");
-        }
         let texture = &shown.texture;
-        // SAFETY: a live resource.
-        let desc = unsafe { texture.GetDesc() };
+        // Same-family copies and explicit typed plane SRVs preserve the original format.
+        let desc = shown.logical_desc();
         let Some(format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
@@ -17202,8 +17196,7 @@ impl Host {
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
-                // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
+                let of = plane.logical_desc();
                 let Some(viewed) = swap_format(of.Format) else {
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -17381,7 +17374,7 @@ impl Host {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
-                        crate::capture::read_back(&self.device, list, texture)
+                        crate::capture::read_back_presented(&self.device, list, shown)
                     }
                 })
                 .flatten();
@@ -17395,10 +17388,10 @@ impl Host {
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, shown) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
-            let rows = crate::passrec::rows(list, texture, frame);
+            let rows = crate::passrec::rows(list, shown, frame);
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
     ID3D12Resource,
 };
 use windows::core::Interface;
@@ -158,7 +158,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
-    crate::resource::typeless_rt_guard(&host_texture, "FG HUD-less capture");
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -169,7 +168,8 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let desc = host_texture.logical_desc();
+    let Some(copy) = hudless_texture(desc, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -192,8 +192,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        // SAFETY: a live texture.
-        let desc = unsafe { texture.GetDesc() };
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
@@ -211,9 +209,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
-    // SAFETY: a live texture.
-    let desc = unsafe { target.GetDesc() };
+fn hudless_texture(desc: D3D12_RESOURCE_DESC, id: u64) -> Option<ID3D12Resource> {
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.DepthOrArraySize == 1
         && desc.MipLevels == 1

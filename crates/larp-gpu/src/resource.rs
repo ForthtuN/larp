@@ -1339,6 +1339,8 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// Direct SDK use discovered before the host copy was made: keep it typed.
+    sdk_typed: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1699,7 +1701,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, typeless_rt_format)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, typeless_rt_format)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, r.host.sdk_typed.load(Relaxed)) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2133,6 +2135,11 @@ impl HostTexture {
         self.typeless_rt_format
     }
 
+    /// Logical typed metadata for layer-owned views and copies; the actual allocation is unchanged.
+    pub(crate) fn logical_desc(&self) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+        typeless_logical_desc(unsafe { self.texture.GetDesc() }, self.typeless_rt_format)
+    }
+
     /// A view in one of its castable formats was made of it: counted once.
     pub(crate) fn note_cast_view(&self) {
         if !self.cast_viewed.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2340,8 +2347,9 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 
 // Opt-in experiment for larpcity/larp#3285. Mode 2 audits candidates without
 // changing resources. Mode 1 covers committed single-slice 2D color
-// render targets, including UAV and mip chains. Before the swap chain exists, no
-// resources are converted; thereafter the current and native sizes are excluded and SDK compatibility is checked at use.
+// render targets, including UAV and mip chains. Keep startup allocations typed;
+// afterwards use typed views/copies at presentation independently of resolution.
+// Direct SDK uses stay guarded.
 use std::sync::atomic::{AtomicU64 as RtAtomicU64, Ordering::Relaxed as RtRelaxed};
 static TYPELESS_CANDIDATES: RtAtomicU64 = RtAtomicU64::new(0);
 static TYPELESS_CONVERTED: RtAtomicU64 = RtAtomicU64::new(0);
@@ -2389,15 +2397,14 @@ fn typeless_eligible(desc: &ResourceDesc, original: u32, casts: &[u32], clear: O
         && clear.is_none_or(|f| formats.contains(&f))
 }
 
-// Before the first swap chain exists, preserve every title RT: the very
-// first presented HDR texture is created before OUTPUT_SIZE is published.
-fn typeless_presentation_protected(
-    desc: &ResourceDesc,
-    output: Option<(u32, u32)>,
-    native: Option<(u32, u32)>,
-) -> bool {
-    let matches_size = |(w, h)| u64::from(w) == desc.width && h == desc.height;
-    output.is_none_or(matches_size) || native.is_some_and(matches_size)
+fn typeless_logical_desc(
+    mut desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    original: Option<u32>,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    if let Some(format) = original {
+        desc.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32);
+    }
+    desc
 }
 
 pub(crate) fn typeless_rt_report() {
@@ -2450,9 +2457,16 @@ pub(crate) fn typeless_rt_guard(copy: &HostTexture, consumer: &'static str) {
 }
 
 pub(crate) fn typeless_rt_guard_title(this: This, consumer: &'static str) {
-    if typeless_rt_mode() == 1
-        && let Some(copy) = host_copy_made(this)
-    {
+    if typeless_rt_mode() != 1 || this.is_null() { return; }
+    let r = resource(this);
+    // Serialize the semantic exclusion with first-use allocation. If it is
+    // already allocated, retain the guard against an unvalidated SDK use.
+    let copy = {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        r.host.sdk_typed.store(true, RtRelaxed);
+        made.as_ref().map(|(copy, _)| copy.clone())
+    };
+    if let Some(copy) = copy {
         typeless_rt_guard(&copy, consumer);
     }
 }
@@ -2484,14 +2498,21 @@ mod typeless_rt_tests {
         }
     }
     #[test]
-    fn typeless_rt_protects_initial_hdr_target_before_swapchain() {
-        let d = ResourceDesc { width: 3840, height: 2160, flags: 5, ..target(24) };
-        assert!(typeless_presentation_protected(&d, None, None));
-        assert!(typeless_presentation_protected(&d, None, Some((2560, 1440))));
-        assert!(typeless_presentation_protected(&d, Some((3840, 2160)), None));
-        assert!(typeless_presentation_protected(&d, Some((2560, 1440)), Some((3840, 2160))));
-        let internal = ResourceDesc { width: 2560, height: 1440, ..target(28) };
-        assert!(!typeless_presentation_protected(&internal, Some((3840, 2160)), None));
+    fn typeless_rt_presentation_preserves_logical_format_at_any_size() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        for (width, height) in [(640, 480), (1920, 1080), (2560, 1440), (3840, 2160), (5120, 1440)] {
+            for (original, family) in [(28, 27), (29, 27), (87, 90), (24, 23)] {
+                let d = ResourceDesc { width, height, flags: 5, ..target(original) };
+                assert!(typeless_eligible(&d, original, &[], Some(original)));
+                let raw = D3D12_RESOURCE_DESC { Width: width, Height: height,
+                    Format: DXGI_FORMAT(family), ..Default::default() };
+                let logical = typeless_logical_desc(raw, Some(original));
+                assert_eq!((logical.Width, logical.Height, logical.Format.0), (width, height, original as i32));
+                assert_eq!(crate::host::swap_format(logical.Format), crate::host::swap_format(raw.Format));
+                assert_eq!(typeless_logical_desc(raw, None).Format, raw.Format);
+            }
+        }
     }
     #[test]
     fn typeless_rt_expands_rectangular_uav_and_mips() {
@@ -2533,6 +2554,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    sdk_typed: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, Option<u32>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2660,13 +2682,10 @@ fn host_texture(
             && typeless_candidate(&d)
         {
             TYPELESS_CANDIDATES.fetch_add(1, RtRelaxed);
-            let output = crate::host::typeless_output_size();
-            let presentation_size = typeless_presentation_protected(
-                &d, output, larp_core::NATIVE_OUTPUT.get().copied(),
-            );
+            let startup = !crate::host::typeless_presentation_ready();
             let eligible = typeless_eligible(&d, desc.format, casts, clear_value.map(|v| v[0]))
-                && !presentation_size;
-            tracing::info!(?d, ?casts, clear_format = ?clear_value.map(|v| v[0]), eligible, presentation_size, ?output,
+                && !startup && !sdk_typed;
+            tracing::info!(?d, ?casts, clear_format = ?clear_value.map(|v| v[0]), eligible, startup, sdk_typed,
                 "typeless RT experiment: committed candidate");
             if mode == 1 && eligible && crate::formatviews::casting().is_some()
                 && let Some((family, legal)) = typeless_rt_family(d.format)
@@ -2854,6 +2873,7 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
+            sdk_typed: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
@@ -3439,7 +3459,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, true).map(|(t, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a

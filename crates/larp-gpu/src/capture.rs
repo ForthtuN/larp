@@ -332,7 +332,16 @@ pub(crate) fn read_back(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
-    read_back_of(device, list, texture, 0)
+    read_back_of(device, list, texture, 0, None)
+}
+
+/// The original typed format in a presented texture's readback footprint.
+pub(crate) fn read_back_presented(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &crate::resource::HostTexture,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_of(device, list, &texture.texture, 0, Some(texture.logical_desc()))
 }
 
 /// As [`read_back`], of subresource `sub` (the stencil plane of a
@@ -342,12 +351,13 @@ fn read_back_of(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     sub: u32,
+    logical: Option<D3D12_RESOURCE_DESC>,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
     // SAFETY: a live texture; outputs for one subresource.
     unsafe {
-        let desc = texture.GetDesc();
+        let desc = logical.unwrap_or_else(|| texture.GetDesc());
         device.GetCopyableFootprints(
             &desc,
             sub,
@@ -1155,7 +1165,7 @@ fn dump_one(
         let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
             && d.MipLevels == 1
             && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
+            .then(|| read_back_of(&host.device, &list.list, texture, 1, None))
             .flatten();
         crate::barriers::record_textures(&list.list, &back);
         (read, stencil)
@@ -1526,10 +1536,10 @@ fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64)
 pub(crate) fn probe(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
+    shown: &crate::resource::HostTexture,
 ) -> Option<ID3D12Resource> {
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let texture = &shown.texture;
+    let d = shown.logical_desc();
     if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height as u64) {
         return None;
     }
