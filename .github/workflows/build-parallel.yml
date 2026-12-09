@@ -70,6 +70,9 @@ jobs:
                           raise RuntimeError("Unrecognised host conflict:\n"+h)
                   p.write_text("\n".join(lines)+"\n",encoding="utf-8")
               print("Integrated PR file",path,flush=True)
+          # Normalize only the upstream new file EOF blank line flagged by git diff --check.
+          p=pathlib.Path("crates/larp-gpu/src/slfg/parallel.rs")
+          p.write_text(p.read_text(encoding="utf-8").rstrip("\n")+"\n",encoding="utf-8")
           subprocess.run(["git","add","-A"],check=True)
           subprocess.run(["git","diff","--cached","--check"],check=True)
           subprocess.run(["git","commit","-m","Integrate opt-in Parallel Streamline PR #4020","-m","Exact PR head b88d3fefec73a4f5b820e4e863388158acbac964 by Soulize; one host report insertion rebased to preserve custom diagnostics."],check=True)
