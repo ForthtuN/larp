@@ -191,6 +191,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
             if SUPPORTED.swap(false, Ordering::Relaxed) {
                 tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
             }
@@ -205,7 +206,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     }
 }
 
-#[cfg(test)]
+/// Cumulative successful priority calls by tier and errors.
 pub(crate) fn counts() -> [u64; 4] {
     [
         COUNTS[0].load(Ordering::Relaxed),

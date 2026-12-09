@@ -15012,6 +15012,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::placedrt::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -15201,6 +15202,10 @@ impl Meter {
                 // Kept for the summary a crashed run ends with.
                 larp_core::runinfo::set("card memory", line.trim_start());
                 tracing::info!("{line}");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            if crate::slfg::diagnostics_enabled() {
+                crate::slfg::line(line_frames);
             }
             crate::reflex::line();
             crate::cardzones::report();
