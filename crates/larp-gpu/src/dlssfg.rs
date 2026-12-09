@@ -930,6 +930,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
+    crate::resource::typeless_rt_guard_title(d.depth, "FG depth");
+    crate::resource::typeless_rt_guard_title(d.vectors, "FG motion vectors");
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);

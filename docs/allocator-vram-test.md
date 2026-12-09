@@ -9,3 +9,5 @@ A/B: keep the same executable, launcher, DLSS/FG/HDR settings and scene; change 
 
 - LARP_VRAM_DIAGNOSTICS=1 (default): extra allocation lifetime counters and INFO memory lines every 15 seconds. 0 restores stock DEBUG cadence and skips extra counters.
 - LARP_FG_DIAGNOSTICS=1 (default): INFO FG status and return-code counters from the existing SDK status call. 0 disables the additional counters and INFO report. No additional SDK VRAM estimate call; upstream present/tag/switch ordering retained.
+
+- LARP_COMMITTED_RT_TYPELESS_TEST=0 (default): unchanged typed allocation. 1: native NVIDIA only, committed fallback for a deliberately narrow single-mip, single-slice, square power-of-two RT-only subset of the four observed formats. 2: audit committed candidates without converting. The placed/streaming path and existing SDK calls stay unchanged. Creation refusal falls back to typed. Unexpected selected SDK/presentation input aborts the experiment with a clear error; restart with 0. No promise of VRAM savings or visual equivalence; check conversion count, DXGI usage, and frame-time A/B. The narrow scope is not a full implementation for all 173 textures reported in #3285.

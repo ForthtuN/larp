@@ -398,6 +398,14 @@ impl RtvRecord {
         };
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+        if crate::resource::typeless_rt_mode() == 1
+            && let Some(copy) = crate::resource::host_copy_made(self.resource)
+            && let Some(original) = copy.typeless_rt_format()
+        {
+            let requested = words[0];
+            if requested == 0 { words[0] = original; }
+            crate::resource::typeless_rt_view(original, requested, words[0], "RTV");
+        }
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
     }

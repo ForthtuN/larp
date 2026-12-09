@@ -1,7 +1,7 @@
-name: LarpCity 1.3.0 stable custom flags Windows
+name: LarpCity 1.3.0 Typeless RT Windows
 on:
   push:
-    branches: [v1.3.0-stable-custom-flags]
+    branches: [test-v1.3.0-typeless]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.3.0-windows-custom-flags
+          name: larp-v1.3.0-windows-typeless
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
@@ -40,6 +40,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: cargo test --locked -p larp-gpu --lib typeless_rt_tests
       - run: cargo test --locked -p larp-gpu --lib allocators
       - run: cargo test --locked -p larp-gpu --lib slfg::tests
       - run: cargo test --locked -p larp-gpu --lib sharpen::tests

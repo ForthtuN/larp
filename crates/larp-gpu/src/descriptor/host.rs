@@ -3529,6 +3529,21 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                if let Some(original) = copy.typeless_rt_format() {
+                    let requested = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
+                    let actual = if copy.casts().contains(&requested) { requested } else { original };
+                    if desc.is_none() {
+                        desc = Some(null_view_desc());
+                    }
+                    if let Some(d) = desc.as_mut() {
+                        // An out-of-family view still goes through the stock
+                        // fits rejection rather than being reinterpreted.
+                        if requested == 0 || crate::resource::family(requested) == crate::resource::family(original) {
+                            d.Format = DXGI_FORMAT(actual as i32);
+                            crate::resource::typeless_rt_view(original, requested, actual, "SRV");
+                        }
+                    }
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }

@@ -158,6 +158,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
+    crate::resource::typeless_rt_guard(&host_texture, "FG HUD-less capture");
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {

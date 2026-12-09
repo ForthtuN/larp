@@ -1554,7 +1554,9 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     #[cfg(not(feature = "diagnostics"))]
     let _ = aliased;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
-    crate::resource::host_resource(resource)
+    let result = crate::resource::host_resource(resource);
+    crate::resource::typeless_rt_guard_title(resource, "DLSS/FSR SR");
+    result
 }
 
 /// The output's host copy: the title hands its upscaler an output in the
@@ -1570,7 +1572,9 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
         return None;
     }
     crate::list::uses(list, resource, UNORDERED_ACCESS);
-    crate::resource::host_resource(resource)
+    let result = crate::resource::host_resource(resource);
+    crate::resource::typeless_rt_guard_title(resource, "DLSS/FSR output and RCAS");
+    result
 }
 
 /// What the card's time in the feature's making and evaluation goes under

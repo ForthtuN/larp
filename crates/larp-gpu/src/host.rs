@@ -15171,6 +15171,7 @@ impl Meter {
             if crate::slfg::diagnostics_enabled() {
                 crate::slfg::line(line_frames);
             }
+            crate::resource::typeless_rt_report();
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
@@ -17178,6 +17179,10 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        crate::resource::typeless_rt_guard(shown, "presentation");
+        for plane in over {
+            crate::resource::typeless_rt_guard(plane, "presentation overlay");
+        }
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
