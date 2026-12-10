@@ -4461,17 +4461,86 @@ const SPARE_MOST: u64 = 128 << 20;
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// #5496 interval events: count and bytes for new card/PC buffers, denied
+// card admissions and card chunks shed for the budget. The live counters
+// cover pooled list chunks (including chunks held by lists), not oversized
+// scratch buffers held as dedicated uploads.
+const SCRATCH_NEW_CARD: usize = 0;
+const SCRATCH_NEW_PC: usize = 1;
+const SCRATCH_DENIED: usize = 2;
+const SCRATCH_SHED: usize = 3;
+static SCRATCH_BUDGET_EVENTS: [[std::sync::atomic::AtomicU64; 2]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+static SCRATCH_BUDGET_LIVE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2]; // PC, card
+
+fn scratch_budget_note(event: usize, count: u64, bytes: u64) {
+    SCRATCH_BUDGET_EVENTS[event][0].fetch_add(count, Ordering::Relaxed);
+    SCRATCH_BUDGET_EVENTS[event][1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Hysteresis margin below `cardmem::Figures::target()` for placing new
+/// card-mapped list scratch chunks. Keeps active scratch buffers in fast VRAM
+/// while there is headroom below target, while preventing allocate/shed
+/// oscillation right at `target()` with [`give_chunks`].
+const SCRATCH_TARGET_HYSTERESIS: u64 = 64 << 20;
+
+/// Attempts to place a new list scratch buffer in card-mapped memory
+/// (`GPU_UPLOAD` / CVV) when supported and permitted by `reserve`. Commits the
+/// reservation only if `allocate` succeeds, rolling it back automatically on
+/// failure so failed allocations never leave phantom placement pressure.
+fn try_alloc_scratch_on_card<G, R>(
+    card_mapped_supported: bool,
+    reserve: impl FnOnce() -> Option<G>,
+    allocate: impl FnOnce() -> Option<R>,
+    commit: impl FnOnce(G),
+) -> Option<R> {
+    if !card_mapped_supported {
+        return None;
+    }
+    let guard = reserve()?;
+    let res = allocate()?;
+    commit(guard);
+    Some(res)
+}
+
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host supports it and, with #5496 enabled,
+/// the card's memory use stays under target, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    let experiment = crate::cardmem::perf_5496_enabled();
+    let on_card = if experiment {
+        try_alloc_scratch_on_card(
+            host.card_mapped_supported(),
+            || {
+                let guard = crate::cardmem::reserve_under_target(size, SCRATCH_TARGET_HYSTERESIS);
+                if guard.is_none() {
+                    scratch_budget_note(SCRATCH_DENIED, 1, size);
+                }
+                guard
+            },
+            || host.card_mapped_buffer(Pool::Bind, size),
+            crate::cardmem::PlacedGuard::commit,
+        )
+    } else {
+        host.card_mapped_buffer(Pool::Bind, size)
+    };
+    if let Some((buffer, data)) = on_card {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+        if experiment {
+            scratch_budget_note(SCRATCH_NEW_CARD, 1, size);
+        }
         return Some((buffer, data, true));
     }
-    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
+    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| {
+        if experiment {
+            scratch_budget_note(SCRATCH_NEW_PC, 1, size);
+        }
+        (buffer, data, false)
+    })
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -4503,6 +4572,56 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// Removes and returns every kept item matching `pred`, preserving the
+    /// order of remaining entries and updating `self.bytes`.
+    fn drain_where(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<(T, u64)> {
+        if !self.kept.iter().any(|(thing, _)| pred(thing)) {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.kept.len());
+        for (thing, size) in self.kept.drain(..) {
+            if pred(&thing) {
+                self.bytes -= size;
+                removed.push((thing, size));
+            } else {
+                kept.push((thing, size));
+            }
+        }
+        self.kept = kept;
+        removed
+    }
+}
+
+/// Applies [`give_chunks`]'s retention policy to `spare`: when `release_card`
+/// is set, drains any idle card-resident chunks already in `spare` and rejects
+/// incoming card-resident chunks instead of hoarding VRAM while over target.
+/// Returns `(evicted_from_spare, rejected_incoming, kept_count, kept_bytes)`.
+fn return_chunks<T>(
+    spare: &mut Spare<T>,
+    chunks: Vec<(T, u64)>,
+    limit: u64,
+    release_card: bool,
+    is_card: impl Fn(&T) -> bool,
+) -> (Vec<(T, u64)>, Vec<(T, u64)>, u64, u64) {
+    let evicted = if release_card { spare.drain_where(&is_card) } else { Vec::new() };
+    let mut rejected = Vec::new();
+    let (mut kept_count, mut kept_bytes) = (0u64, 0u64);
+    for (chunk, size) in chunks {
+        if release_card && is_card(&chunk) {
+            rejected.push((chunk, size));
+            continue;
+        }
+        match spare.give(chunk, size, limit) {
+            None => {
+                kept_count += 1;
+                kept_bytes += size;
+            }
+            Some(chunk) => rejected.push((chunk, size)),
+        }
+    }
+    (evicted, rejected, kept_count, kept_bytes)
 }
 
 /// Scratch chunks no list holds.
@@ -4523,6 +4642,9 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    if crate::cardmem::perf_5496_enabled() {
+        SCRATCH_BUDGET_LIVE[card as usize].fetch_add(size, Ordering::Relaxed);
+    }
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -4533,30 +4655,76 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// without the pool. With #5496 enabled and card memory use over target, idle card-resident
+/// (`GPU_UPLOAD` / CVV) chunks are shed instead of hoarded in [`SPARE`], while
+/// PC upload-heap chunks remain pooled to avoid allocation churn.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let mut freed = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
+    if !crate::cardmem::perf_5496_enabled() {
+        let mut freed = Vec::new();
+        {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            for (chunk, size) in chunks {
+                match spare.give(chunk, size, SPARE_MOST) {
+                    None => {
+                        ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                        ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                    }
+                    Some(chunk) => {
+                        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                        ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                        freed.push(chunk);
+                    }
                 }
             }
         }
+        drop(freed);
+        return;
     }
+    // Query card memory pressure outside `SPARE`'s lock to preserve lock order.
+    let release_card = crate::cardmem::over_target();
+    let (evicted, rejected) = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let (evicted, rejected, kept_count, kept_bytes) =
+            return_chunks(&mut spare, chunks, SPARE_MOST, release_card, |c| c.card);
+        if kept_count > 0 {
+            ALIVE[3].fetch_add(kept_count, Ordering::Relaxed);
+            ALIVE[4].fetch_add(kept_bytes, Ordering::Relaxed);
+        }
+        if !evicted.is_empty() {
+            let evicted_count = evicted.len() as u64;
+            let evicted_bytes: u64 = evicted.iter().map(|(_, size)| *size).sum();
+            SCRATCH_BUDGET_LIVE[1].fetch_sub(evicted_bytes, Ordering::Relaxed);
+            scratch_budget_note(SCRATCH_SHED, evicted_count, evicted_bytes);
+            ALIVE[3].fetch_sub(evicted_count, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(evicted_bytes, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(evicted_count, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(evicted_bytes, Ordering::Relaxed);
+        }
+        if !rejected.is_empty() {
+            let rejected_count = rejected.len() as u64;
+            let rejected_bytes: u64 = rejected.iter().map(|(_, size)| *size).sum();
+            let (mut card_count, mut card_bytes) = (0, 0);
+            for (chunk, size) in &rejected {
+                if chunk.card {
+                    card_count += 1;
+                    card_bytes += *size;
+                }
+            }
+            SCRATCH_BUDGET_LIVE[1].fetch_sub(card_bytes, Ordering::Relaxed);
+            SCRATCH_BUDGET_LIVE[0].fetch_sub(rejected_bytes - card_bytes, Ordering::Relaxed);
+            if release_card && card_count > 0 {
+                scratch_budget_note(SCRATCH_SHED, card_count, card_bytes);
+            }
+            ALIVE[1].fetch_sub(rejected_count, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(rejected_bytes, Ordering::Relaxed);
+        }
+        (evicted, rejected)
+    };
     // Freed outside the lock.
-    drop(freed);
+    drop((evicted, rejected));
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -15275,6 +15443,18 @@ impl Meter {
                 c(0),
                 c(1) >> 20
             );
+            if crate::cardmem::perf_5496_enabled() {
+                let [card, pc, denied, shed] = SCRATCH_BUDGET_EVENTS.each_ref().map(|event| {
+                    event.each_ref().map(|v| v.swap(0, Ordering::Relaxed))
+                });
+                let [live_pc, live_card] = SCRATCH_BUDGET_LIVE.each_ref().map(|v| v.load(Ordering::Relaxed));
+                tracing::debug!(
+                    "scratch VRAM budget (#5496): live pooled chunks card {} KiB, PC {} KiB; since last line: new card {} / {} KiB, new PC {} / {} KiB, denied card admissions {} / {} KiB, shed card chunks {} / {} KiB",
+                    live_card >> 10, live_pc >> 10,
+                    card[0], card[1] >> 10, pc[0], pc[1] >> 10,
+                    denied[0], denied[1] >> 10, shed[0], shed[1] >> 10,
+                );
+            }
             let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
             tracing::debug!(
                 "  read by the CPU from copies mapped in the card's memory (write-combined, over the bus; each megabyte \
@@ -18407,24 +18587,15 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
-    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
-    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
-    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
-    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
-    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
-    pub(crate) fn card_mapped_buffer_as(
-        &self,
-        pool: Pool,
-        size: u64,
-        uav: bool,
-    ) -> Option<(ID3D12Resource, *mut u8)> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            GpuUpload,
-            Cvv,
-        }
-        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
-        let kind = (*KIND.get_or_init(|| {
+    /// Whether the host supports CPU-mapped card memory (`GPU_UPLOAD` or
+    /// expanded-BAR1 NVAPI CVV). Cached once per process.
+    pub(crate) fn card_mapped_supported(&self) -> bool {
+        self.card_mapped_kind().is_some()
+    }
+
+    fn card_mapped_kind(&self) -> Option<CardMappedKind> {
+        static KIND: OnceLock<Option<CardMappedKind>> = OnceLock::new();
+        *KIND.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -18437,7 +18608,7 @@ impl Host {
             if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
-                Some(Kind::GpuUpload)
+                Some(CardMappedKind::GpuUpload)
             } else if self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
@@ -18450,7 +18621,7 @@ impl Host {
                         "card memory the CPU maps"
                     );
                     crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
-                    Some(Kind::Cvv)
+                    Some(CardMappedKind::Cvv)
                 } else {
                     let mib = total >> 20;
                     tracing::info!(
@@ -18466,7 +18637,21 @@ impl Host {
                 crate::nvapi::note_status("off or unavailable");
                 None
             }
-        }))?;
+        })
+    }
+
+    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
+    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
+    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
+    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
+    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
+    pub(crate) fn card_mapped_buffer_as(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let kind = self.card_mapped_kind()?;
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -18486,7 +18671,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
+                CardMappedKind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -18494,7 +18679,7 @@ impl Host {
                     None,
                     &mut buffer,
                 ),
-                Kind::Cvv => {
+                CardMappedKind::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {
                         Ok(heap) => {
@@ -20092,5 +20277,183 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CardMappedKind {
+    GpuUpload,
+    Cvv,
+}
+
+#[cfg(test)]
+mod scratch_vram_budget_tests {
+    use super::{Spare, return_chunks, try_alloc_scratch_on_card};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FakeChunk {
+        id: u32,
+        card: bool,
+    }
+
+    #[test]
+    fn scratch_placement_skips_reservation_when_unsupported_and_rolls_back_on_failure() {
+        let mut reserved = false;
+        let mut committed = false;
+        assert!(try_alloc_scratch_on_card(
+            false,
+            || {
+                reserved = true;
+                Some(())
+            },
+            || Some(42),
+            |()| committed = true,
+        )
+        .is_none());
+        assert!(!reserved, "non-ReBAR hosts must not charge PLACED_SINCE");
+        assert!(!committed);
+
+        // Reservation rolls back (not committed) when D3D12 allocation fails.
+        struct DropFlag<'a>(&'a mut bool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                *self.0 = true;
+            }
+        }
+        let mut rolled_back = false;
+        let mut was_committed = false;
+        assert!(try_alloc_scratch_on_card(
+            true,
+            || Some(DropFlag(&mut rolled_back)),
+            || None::<u32>,
+            |g| {
+                was_committed = true;
+                std::mem::forget(g);
+            },
+        )
+        .is_none());
+        assert!(rolled_back, "failed card allocation must roll back reservation");
+        assert!(!was_committed);
+
+        // Reservation commits when allocation succeeds.
+        let mut committed_ok = false;
+        assert_eq!(
+            try_alloc_scratch_on_card(true, || Some(7u32), || Some(99u32), |_| committed_ok = true),
+            Some(99)
+        );
+        assert!(committed_ok);
+    }
+
+    #[test]
+    fn give_chunks_retains_card_chunks_when_under_target_and_sheds_them_over_target() {
+        let mut spare = Spare::new();
+        let limit = 12 << 20;
+        let chunk_sz = 4 << 20;
+
+        // Under target: both card and upload chunks are retained up to `limit`.
+        let (evicted, rejected, kept_n, kept_b) = return_chunks(
+            &mut spare,
+            vec![
+                (FakeChunk { id: 1, card: true }, chunk_sz),
+                (FakeChunk { id: 2, card: false }, chunk_sz),
+                (FakeChunk { id: 3, card: true }, chunk_sz),
+            ],
+            limit,
+            false,
+            |c| c.card,
+        );
+        assert!(evicted.is_empty());
+        assert!(rejected.is_empty());
+        assert_eq!((kept_n, kept_b), (3, 12 << 20));
+        assert_eq!(spare.bytes, 12 << 20);
+
+        // Over target: idle card chunks already in `spare` are drained first,
+        // incoming card chunks are rejected, and incoming upload chunks fit into
+        // the space just freed while preserving LIFO order of remaining upload chunks.
+        let (evicted, rejected, kept_n, kept_b) = return_chunks(
+            &mut spare,
+            vec![
+                (FakeChunk { id: 4, card: true }, chunk_sz),
+                (FakeChunk { id: 5, card: false }, chunk_sz),
+            ],
+            limit,
+            true,
+            |c| c.card,
+        );
+        assert_eq!(evicted, vec![(FakeChunk { id: 1, card: true }, chunk_sz), (FakeChunk { id: 3, card: true }, chunk_sz)]);
+        assert_eq!(rejected, vec![(FakeChunk { id: 4, card: true }, chunk_sz)]);
+        assert_eq!((kept_n, kept_b), (1, chunk_sz));
+        assert_eq!(spare.bytes, 8 << 20);
+
+        // LIFO order of surviving PC upload chunks is preserved (id 5 then id 2).
+        assert_eq!(spare.take(chunk_sz), Some(FakeChunk { id: 5, card: false }));
+        assert_eq!(spare.take(chunk_sz), Some(FakeChunk { id: 2, card: false }));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn drain_where_is_a_noop_when_only_upload_chunks_remain() {
+        let mut spare = Spare::new();
+        let chunk_sz = 4 << 20;
+        let _ = return_chunks(
+            &mut spare,
+            vec![(FakeChunk { id: 10, card: false }, chunk_sz)],
+            12 << 20,
+            true,
+            |c| c.card,
+        );
+        let (evicted, rejected, kept_n, kept_b) = return_chunks(
+            &mut spare,
+            vec![(FakeChunk { id: 11, card: false }, chunk_sz)],
+            12 << 20,
+            true,
+            |c| c.card,
+        );
+        assert!(evicted.is_empty());
+        assert!(rejected.is_empty());
+        assert_eq!((kept_n, kept_b), (1, chunk_sz));
+        assert_eq!(spare.bytes, 8 << 20);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and LARP_PERF_5496=1"]
+    fn live_host_scratch_buffer_and_spare_respect_card_budget_on_hardware() {
+        assert!(crate::cardmem::perf_5496_enabled(), "set LARP_PERF_5496=1 before running this test");
+        let host = super::host().expect("D3D12 host");
+        let supported = host.card_mapped_supported();
+
+        // 1. Under normal budget: capture expected decision BEFORE allocating so
+        //    the allocation's own reservation cannot skew the check.
+        crate::cardmem::ask(None);
+        crate::cardmem::refresh_for_test();
+        let expected_card = supported && crate::cardmem::would_fit_target(super::SCRATCH_FIRST, super::SCRATCH_TARGET_HYSTERESIS);
+        let (_, _, card) = super::scratch_buffer(host, super::SCRATCH_FIRST).expect("scratch_buffer failed");
+        assert_eq!(card, expected_card);
+
+        // Seed `SPARE` with a chunk while under target.
+        let chunk = super::take_chunk(host, super::SCRATCH_FIRST).expect("take_chunk failed");
+        super::give_chunks(vec![(chunk, super::SCRATCH_FIRST)]);
+
+        // 2. Force an over-target state via `--card-budget` (1 byte -> target 0)
+        //    and verify both admission spill to PC upload memory and idle card
+        //    spare shedding on live hardware.
+        crate::cardmem::ask(Some(1));
+        crate::cardmem::refresh_for_test();
+        if crate::cardmem::figures().is_some() {
+            assert!(crate::cardmem::over_target(), "1-byte asked budget must report over_target");
+            let (_, _, card_over) = super::scratch_buffer(host, super::SCRATCH_FIRST).expect("upload fallback failed");
+            assert!(!card_over, "over-target scratch_buffer must spill to PC upload memory");
+            let upload_chunk = super::take_chunk(host, super::SCRATCH_FIRST).expect("take_chunk over target failed");
+            super::give_chunks(vec![(upload_chunk, super::SCRATCH_FIRST)]);
+            let spare = super::SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                spare.kept.iter().all(|(c, _)| !c.card),
+                "give_chunks while over_target must shed all idle card-resident chunks from SPARE"
+            );
+        }
+
+        // Restore default budget.
+        crate::cardmem::ask(None);
+        crate::cardmem::refresh_for_test();
     }
 }

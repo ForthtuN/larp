@@ -149,20 +149,43 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Opt in to the entire #5496 scratch VRAM budget experiment.
+pub(crate) fn perf_5496_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_PERF_5496").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(enabled, "scratch VRAM budget experiment (LARP_PERF_5496)");
+        enabled
+    })
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look() -> (Option<Figures>, u64) {
+    with_look(|figures, heaps| (figures, heaps))
+}
+
+/// Keep the snapshot stable while admitting a placement. A reservation must
+/// not use old figures with the counters of a newer snapshot.
+fn with_look<R>(read: impl FnOnce(Option<Figures>, u64) -> R) -> R {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return read(None, 0);
     };
+    let experiment = perf_5496_enabled();
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return read(l.figures, l.heaps);
+    }
+    if experiment {
+        // Reset committed bytes before querying DXGI. In-flight allocations
+        // survive the reset; one committing during the query is charged to
+        // the new interval (conservatively, if DXGI already saw it).
+        PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refresh();
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -177,7 +200,7 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    read(l.figures, l.heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -246,12 +269,156 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
+    if perf_5496_enabled() {
+        return with_look(|figures, _| {
+            let Some(f) = figures else { return true };
+            let mut placed = PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Share the same admission ledger with scratch reservations.
+            placed.admit_committed(f.used, bytes, f.budget / 10 * 8)
+        });
+    }
     let Some(f) = figures() else { return true };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// The experimental ledger separates allocations still in progress from
+/// bytes admitted since the last DXGI snapshot. Always lock LOOK before
+/// PLACEMENTS if both are needed. Neither guard completion nor rollback
+/// acquires LOOK, and no allocation or driver query holds PLACEMENTS.
+struct PlacementState {
+    committed: u64,
+    pending: u64,
+}
+
+impl PlacementState {
+    const fn new() -> Self {
+        Self { committed: 0, pending: 0 }
+    }
+
+    fn total(&self) -> u64 {
+        self.committed.saturating_add(self.pending)
+    }
+
+    fn fits(&self, used: u64, bytes: u64, ceiling: u64) -> bool {
+        used.saturating_add(self.total()).saturating_add(bytes) <= ceiling
+    }
+
+    fn admit_committed(&mut self, used: u64, bytes: u64, ceiling: u64) -> bool {
+        if !self.fits(used, bytes, ceiling) {
+            return false;
+        }
+        self.committed = self.committed.saturating_add(bytes);
+        true
+    }
+
+    fn refresh(&mut self) {
+        self.committed = 0;
+    }
+}
+
+static PLACEMENTS: Mutex<PlacementState> = Mutex::new(PlacementState::new());
+
+/// RAII reservation against the shared placement ledger that rolls back
+/// pending bytes on drop unless [`PlacedGuard::commit`] is called. Prevents failed D3D12
+/// allocations from leaving a phantom reservation or subtracting bytes
+/// belonging to a newer reservation after a [`look`] reset.
+pub(crate) struct PlacedGuard<'a> {
+    placed: &'a Mutex<PlacementState>,
+    bytes: u64,
+}
+
+impl PlacedGuard<'_> {
+    /// Commits the reservation so dropping the guard retains the accounted bytes.
+    pub(crate) fn commit(mut self) {
+        if self.bytes > 0 {
+            let mut placed = self.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            placed.pending -= self.bytes;
+            placed.committed = placed.committed.saturating_add(self.bytes);
+        }
+        self.bytes = 0;
+    }
+}
+
+impl Drop for PlacedGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut placed = self.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            placed.pending -= self.bytes;
+        }
+    }
+}
+
+/// Pure predicate for [`over_target`]: whether `figures` reports usage past
+/// [`Figures::target`]. `false` when no figures are reported.
+fn is_over_target(figures: Option<Figures>) -> bool {
+    figures.is_some_and(|f| f.used > f.target())
+}
+
+/// Pure non-mutating check of whether `bytes` fits within
+/// `figures.target() - margin` given the placement ledger.
+#[cfg(test)]
+fn fits_target(figures: Option<Figures>, placed: &PlacementState, bytes: u64, margin: u64) -> bool {
+    let Some(f) = figures else { return true };
+    let ceiling = f.target().saturating_sub(margin);
+    placed.fits(f.used, bytes, ceiling)
+}
+
+/// Attempts to reserve `bytes` in the placement ledger within
+/// `figures.target() - margin`. Returns `Some(PlacedGuard)` if admitted (which
+/// automatically rolls back on drop unless committed), or `None` if denied.
+fn reserve_under_target_in<'a>(
+    figures: Option<Figures>,
+    placed: &'a Mutex<PlacementState>,
+    bytes: u64,
+    margin: u64,
+) -> Option<PlacedGuard<'a>> {
+    let Some(f) = figures else {
+        return Some(PlacedGuard { placed, bytes: 0 });
+    };
+    let ceiling = f.target().saturating_sub(margin);
+    let mut state = placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.fits(f.used, bytes, ceiling) {
+        return None;
+    }
+    state.pending = state.pending.checked_add(bytes)?;
+    Some(PlacedGuard { placed, bytes })
+}
+
+/// Reserves `bytes` for a transient card-resident buffer (`crate::host` list
+/// scratch chunks) if card memory use stays within [`Figures::target`] with
+/// `margin` bytes of hysteresis below it. Unlike [`may_place`] (80% of budget),
+/// this keeps hot per-draw scratch buffers in card memory whenever VRAM has
+/// headroom below target, only spilling to PC upload memory near/over target.
+/// Call [`PlacedGuard::commit`] once the allocation succeeds; dropping the
+/// guard rolls back the reservation on allocation failure.
+pub(crate) fn reserve_under_target(bytes: u64, margin: u64) -> Option<PlacedGuard<'static>> {
+    with_look(|figures, _| reserve_under_target_in(figures, &PLACEMENTS, bytes, margin))
+}
+
+/// Non-mutating check of whether `bytes` would currently be admitted by
+/// [`reserve_under_target`].
+#[cfg(test)]
+pub(crate) fn would_fit_target(bytes: u64, margin: u64) -> bool {
+    with_look(|figures, _| {
+        let placed = PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fits_target(figures, &placed, bytes, margin)
+    })
+}
+
+/// Forces the next [`figures`] call to re-query DXGI and [`ASKED`].
+#[cfg(test)]
+pub(crate) fn refresh_for_test() {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).at = None;
+}
+
+/// Whether the card's memory use is currently past [`Figures::target`].
+/// `false` when the system reports no figures.
+pub(crate) fn over_target() -> bool {
+    is_over_target(figures())
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -281,7 +448,7 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
+/// Legacy path: the bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
@@ -358,4 +525,115 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn sample(budget_mb: u64, used_mb: u64) -> Figures {
+        Figures { budget: budget_mb * MIB, system: budget_mb * MIB, used: used_mb * MIB }
+    }
+
+    fn total(placed: &Mutex<PlacementState>) -> u64 {
+        placed.lock().unwrap().total()
+    }
+
+    #[test]
+    fn reserve_under_target_admits_commits_denies_and_rolls_back() {
+        let placed = Mutex::new(PlacementState::new());
+        // No figures reported: admitted without charging `placed`.
+        let g = reserve_under_target_in(None, &placed, 4 * MIB, 64 * MIB).expect("admitted without figures");
+        assert_eq!(total(&placed), 0);
+        g.commit();
+        assert_eq!(total(&placed), 0);
+
+        // Budget 8192 MiB -> target 7680 MiB -> ceiling with 64 MiB margin = 7616 MiB.
+        let f = sample(8192, 7600);
+        assert_eq!(f.target(), 7680 * MIB);
+
+        // 12 MiB fits (7600 + 12 = 7612 <= 7616); committed reservation persists.
+        let g1 = reserve_under_target_in(Some(f), &placed, 12 * MIB, 64 * MIB).expect("fits below ceiling");
+        assert_eq!(total(&placed), 12 * MIB);
+        g1.commit();
+        assert_eq!(total(&placed), 12 * MIB);
+
+        // Exact boundary: +4 MiB -> 7600 + 16 = 7616 == ceiling -> admitted.
+        let g2 = reserve_under_target_in(Some(f), &placed, 4 * MIB, 64 * MIB).expect("fits at exact ceiling");
+        assert_eq!(total(&placed), 16 * MIB);
+
+        // 1 byte over ceiling while g2 is reserved -> denied, placed unchanged.
+        assert!(reserve_under_target_in(Some(f), &placed, 1, 64 * MIB).is_none());
+        assert_eq!(total(&placed), 16 * MIB);
+
+        // Dropping g2 without commit rolls back its 4 MiB (failed allocation path).
+        drop(g2);
+        assert_eq!(total(&placed), 12 * MIB);
+        assert!(fits_target(Some(f), &placed.lock().unwrap(), 4 * MIB, 64 * MIB));
+    }
+
+    #[test]
+    fn refresh_preserves_pending_and_rollback_cannot_erase_newer_reservations() {
+        let placed = Mutex::new(PlacementState::new());
+        let f = sample(8192, 7600);
+        reserve_under_target_in(Some(f), &placed, 4 * MIB, 64 * MIB).unwrap().commit();
+        let old = reserve_under_target_in(Some(f), &placed, 8 * MIB, 64 * MIB).unwrap();
+        let old_success = reserve_under_target_in(Some(f), &placed, 4 * MIB, 64 * MIB).unwrap();
+
+        placed.lock().unwrap().refresh();
+        assert_eq!(total(&placed), 12 * MIB);
+        let newer = reserve_under_target_in(Some(f), &placed, 4 * MIB, 64 * MIB).unwrap();
+        assert!(reserve_under_target_in(Some(f), &placed, 1, 64 * MIB).is_none());
+        newer.commit();
+        drop(old);
+        assert_eq!(total(&placed), 8 * MIB);
+
+        // A successful allocation crossing the refresh is charged until the
+        // next refresh. Failure of an older allocation cannot erase it.
+        old_success.commit();
+        assert_eq!(placed.lock().unwrap().committed, 8 * MIB);
+        assert_eq!(placed.lock().unwrap().pending, 0);
+        placed.lock().unwrap().refresh();
+        assert_eq!(total(&placed), 0);
+    }
+
+    #[test]
+    fn reserve_under_target_handles_saturating_arithmetic() {
+        let placed = Mutex::new(PlacementState::new());
+        let f = sample(1024, 512);
+        // Margin larger than target -> ceiling saturates to 0 -> denied.
+        assert!(reserve_under_target_in(Some(f), &placed, 4 * MIB, u64::MAX).is_none());
+        assert_eq!(total(&placed), 0);
+        // Huge allocation bytes -> saturating add never wraps to pass check.
+        assert!(reserve_under_target_in(Some(f), &placed, u64::MAX, 64 * MIB).is_none());
+        assert_eq!(total(&placed), 0);
+    }
+
+    #[test]
+    fn scratch_and_copy_admissions_share_the_same_budget() {
+        let placed = Mutex::new(PlacementState::new());
+        let f = sample(8192, 6500);
+        let pending = reserve_under_target_in(Some(f), &placed, 40 * MIB, 64 * MIB).unwrap();
+        let copy_ceiling = f.budget / 10 * 8;
+        {
+            let mut state = placed.lock().unwrap();
+            assert!(state.admit_committed(f.used, 12 * MIB, copy_ceiling));
+            assert!(!state.admit_committed(f.used, 2 * MIB, copy_ceiling));
+        }
+        drop(pending);
+        assert_eq!(total(&placed), 12 * MIB);
+        assert!(placed.lock().unwrap().admit_committed(f.used, 2 * MIB, copy_ceiling));
+    }
+
+    #[test]
+    fn is_over_target_checks_strictly_past_target() {
+        assert!(!is_over_target(None));
+        let budget = 8192 * MIB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        assert!(!is_over_target(Some(Figures { budget, system: budget, used: target - 1 })));
+        assert!(!is_over_target(Some(Figures { budget, system: budget, used: target })));
+        assert!(is_over_target(Some(Figures { budget, system: budget, used: target + 1 })));
+    }
 }
