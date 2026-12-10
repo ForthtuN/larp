@@ -1,13 +1,13 @@
-name: LarpCity rc3-test1 Heap V2.3
+name: LarpCity rc3-test1 Heap V2.4
 on:
   push:
-    branches: [v1.3.1-rc3-test1-rcas-placed-parallel-heap-v2.3]
+    branches: [v1.3.1-rc3-test1-rcas-placed-parallel-heap-v2.4]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   release:
-    name: Windows release - Heap V2.3
+    name: Windows release - Heap V2.4
     runs-on: windows-2022
     env:
       RUSTUP_TOOLCHAIN: 1.98.1
@@ -28,7 +28,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.3.1-rc3-test1-windows-rcas-placed-parallel-heap-v2.3
+          name: larp-v1.3.1-rc3-test1-windows-rcas-placed-parallel-heap-v2.4
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
@@ -45,6 +45,8 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal
       - run: cargo test --locked -p larp-gpu --lib texevents
       - run: cargo test --locked -p larp-gpu --lib pipeline::make::tests
+      - run: cargo test --locked -p larp-gpu --lib pipeline::manifest::tests
+      - run: cargo test --locked -p larp-gpu --lib compact_gate_tests
       - run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
       - run: cargo test --locked -p larp-gpu --lib heaps::tests
       - run: cargo test --locked -p larp-gpu --lib texheap::tests -- --test-threads=1
