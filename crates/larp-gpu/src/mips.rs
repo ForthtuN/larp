@@ -1587,13 +1587,40 @@ struct Stored {
 }
 
 // Only inspect a bounded number of old cache entries periodically and only
-// when over budget. Normal deferred retirement remains authoritative.
+// under memory pressure. Normal deferred retirement remains authoritative.
 const RECLAIM_SCAN: usize = 256;
 const RECLAIM_INTERVAL: u64 = 30;
 const RECLAIM_BLOCKS: usize = 4;
 
 fn heap_trim_enabled() -> bool {
     crate::texheap::heap_fix_enabled()
+}
+
+// Independent of the legacy experiment (which also changes allocator pools).
+// A/B this policy against the normal trim; remove the switch or promote it
+// only after measuring cache hits, frame times and actual budget excursions.
+fn cache_trim_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_TEXHEAP_CACHE_TRIM").ok().is_some_and(|v| v.trim() == "1");
+        tracing::info!(enabled, "kept texture cache trim experiment (LARP_TEXHEAP_CACHE_TRIM)");
+        enabled
+    })
+}
+
+// Return the required streaming slack and whether whole-block reclamation is
+// appropriate. While below the hard budget, isolated cache evictions cannot
+// reliably repay a target deficit: their heaps remain allocated. The opt-in
+// policy preserves the existing reserve and tries complete blocks instead.
+// At or above the hard budget the previous policy (including the old flag)
+// still applies, as it does below the target.
+fn trim_pressure(f: crate::cardmem::Figures, legacy: bool, cache: bool) -> (u64, bool) {
+    let target = f.target();
+    let reserve = f.reserve();
+    let reclaim = (legacy && f.used >= f.budget)
+        || (cache && f.used > target && f.used < f.budget);
+    let needed = if reclaim { reserve } else { f.used.saturating_add(reserve).saturating_sub(target) };
+    (needed, reclaim)
 }
 
 struct ReclaimHeap {
@@ -1779,12 +1806,10 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut pool_free = heaps.saturating_sub(taken);
-        let mut needed = asked;
-        if heap_trim_enabled() && f.used >= f.budget {
-            // Dropping isolated pieces of a still occupied heap does not
-            // repay a DXGI budget deficit. Keep reusable textures unless
-            // streaming needs the room or a whole block can be reclaimed.
-            needed = f.reserve();
+        let (needed, reclaim) = trim_pressure(f, heap_trim_enabled(), cache_trim_enabled());
+        // Below the hard budget don't scan blocks if even the existing
+        // reserve is missing: the planner cannot safely release any then.
+        if reclaim && (f.used >= f.budget || pool_free >= needed) {
             if self.reclaimed_at.is_none_or(|last| frame.saturating_sub(last) >= RECLAIM_INTERVAL) {
                 self.reclaimed_at = Some(frame);
                 pool_free = self.reclaim_blocks(frame, pool_free, needed, f.used.saturating_sub(f.target()));
@@ -1850,6 +1875,38 @@ impl Store {
 mod heap_reclaim_tests {
     use super::*;
     use crate::texheap::PieceStats;
+
+    #[test]
+    fn cache_trim_only_relaxes_target_pressure_below_the_hard_budget() {
+        const MB: u64 = 1 << 20;
+        let mut f = crate::cardmem::Figures { budget: 14_400 * MB, system: 14_400 * MB, used: 0 };
+        let target = f.target();
+        let reserve = f.reserve();
+        for used in [0, target - reserve, target, target + 1, target + 450 * MB, f.budget - 1, f.budget, f.budget + 128 * MB] {
+            f.used = used;
+            let asked = used.saturating_add(reserve).saturating_sub(target);
+            assert_eq!(trim_pressure(f, false, false), (asked, false));
+            let expected = if used > target && used < f.budget { (reserve, true) } else { (asked, false) };
+            assert_eq!(trim_pressure(f, false, true), expected);
+            let legacy = if used >= f.budget { (reserve, true) } else { (asked, false) };
+            assert_eq!(trim_pressure(f, true, false), legacy);
+            assert_eq!(trim_pressure(f, true, true), if used >= f.budget { legacy } else { expected });
+        }
+    }
+
+    #[test]
+    fn cache_trim_retains_reusable_textures_when_streaming_reserve_is_already_available() {
+        const MB: u64 = 1 << 20;
+        let f = crate::cardmem::Figures { budget: 14_400 * MB, system: 14_400 * MB, used: 13_950 * MB };
+        let free = 1_000 * MB;
+        let (old_needed, _) = trim_pressure(f, false, false);
+        let (new_needed, reclaim) = trim_pressure(f, false, true);
+        assert_eq!(old_needed.saturating_sub(free), 350 * MB);
+        assert_eq!(new_needed.saturating_sub(free), 0);
+        assert!(reclaim);
+        // A genuine streaming reserve shortage still requires eviction.
+        assert_eq!(new_needed.saturating_sub(800 * MB), 100 * MB);
+    }
 
     fn group(heap: u64, capacity: u64, allocated: u64, count: u64, pieces: &[u64]) -> ReclaimHeap {
         let sample = PieceStats { heap, capacity, allocated, count, bytes: 1 };
