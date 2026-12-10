@@ -1,13 +1,13 @@
-name: LarpCity rc3-test1 Heap V2.4
+name: LarpCity rc3-test1 Heap V2.5
 on:
   push:
-    branches: [v1.3.1-rc3-test1-rcas-placed-parallel-heap-v2.4]
+    branches: [v1.3.1-rc3-test1-rcas-placed-parallel-heap-v2.5]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   release:
-    name: Windows release - Heap V2.4
+    name: Windows release - Heap V2.5
     runs-on: windows-2022
     env:
       RUSTUP_TOOLCHAIN: 1.98.1
@@ -28,7 +28,7 @@ jobs:
           Get-FileHash target/release/larp.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: larp-v1.3.1-rc3-test1-windows-rcas-placed-parallel-heap-v2.4
+          name: larp-v1.3.1-rc3-test1-windows-rcas-placed-parallel-heap-v2.5
           path: target/release/larp.exe
           if-no-files-found: error
           retention-days: 7
@@ -51,6 +51,7 @@ jobs:
       - run: cargo test --locked -p larp-gpu --lib heaps::tests
       - run: cargo test --locked -p larp-gpu --lib texheap::tests -- --test-threads=1
       - run: cargo test --locked -p larp-gpu --lib mips::heap_reclaim_tests
+      - run: cargo test --locked -p larp-gpu --lib mips::kept_cap_tests
       - run: cargo test --locked -p larp-gpu --lib placedrt::tests
       - run: cargo test --locked -p larp-gpu --lib sharpen::tests
       - run: cargo test --locked -p larp-gpu --lib slfg::tests

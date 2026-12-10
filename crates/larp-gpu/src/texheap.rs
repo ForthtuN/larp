@@ -293,6 +293,7 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
+        crate::mips::note_trim_shortage();
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -305,6 +306,7 @@ pub(crate) fn texture(
     }
     // 3: a heap of its own, made past the budget's target.
     if how & 1 != 0 {
+        crate::mips::note_trim_shortage();
         crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
     }
     if how & 2 != 0 {

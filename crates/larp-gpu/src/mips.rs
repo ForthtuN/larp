@@ -1608,19 +1608,62 @@ fn cache_trim_enabled() -> bool {
     })
 }
 
+// A target miss is not a failed placement. At moderate pressure, spare
+// physical budget and already-reserved free pieces can coexist with a
+// constantly emptied cache. Give the isolated-eviction reserve a small,
+// bounded credit, but never use that credit to release whole blocks.
+// The credit is NOT an allocation allowance: may_grow and the allocator's
+// mandatory fallback are unchanged. Any fallback/failure restores V2.4's
+// reserve at the next trim look and keeps it for a short run of title frames.
+const TRIM_HEADROOM_FLOOR: u64 = 256 << 20;
+const TRIM_MAX_CREDIT: u64 = 256 << 20;
+const TRIM_SHORTAGE_FRAMES: u64 = 120;
+static TRIM_SHORTAGE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_trim_shortage() {
+    TRIM_SHORTAGE_UNTIL.fetch_max(crate::frame::current().saturating_add(TRIM_SHORTAGE_FRAMES), Relaxed);
+}
+
+fn trim_shortage_active(frame: u64, until: u64) -> bool {
+    frame < until
+}
+
+fn trim_shortage(frame: u64) -> bool {
+    trim_shortage_active(frame, TRIM_SHORTAGE_UNTIL.load(Relaxed))
+}
+
 // Return the required streaming slack and whether whole-block reclamation is
-// appropriate. While below the hard budget, isolated cache evictions cannot
-// reliably repay a target deficit: their heaps remain allocated. The opt-in
-// policy preserves the existing reserve and tries complete blocks instead.
-// At or above the hard budget the previous policy (including the old flag)
-// still applies, as it does below the target.
-fn trim_pressure(f: crate::cardmem::Figures, legacy: bool, cache: bool) -> (u64, bool) {
+// appropriate. At or above the hard budget, and with the experiment off,
+// the previous policy (including the old flag) is exactly unchanged.
+fn trim_pressure(f: crate::cardmem::Figures, legacy: bool, cache: bool, shortage: bool) -> (u64, bool) {
     let target = f.target();
     let reserve = f.reserve();
     let reclaim = (legacy && f.used >= f.budget)
         || (cache && f.used > target && f.used < f.budget);
-    let needed = if reclaim { reserve } else { f.used.saturating_add(reserve).saturating_sub(target) };
+    let mut needed = if reclaim { reserve } else { f.used.saturating_add(reserve).saturating_sub(target) };
+    if cache && f.used < f.budget && !shortage {
+        let headroom = f.budget - f.used;
+        let credit = (headroom.saturating_sub(TRIM_HEADROOM_FLOOR) / 2)
+            .min(TRIM_MAX_CREDIT).min(reserve / 2);
+        // Cap the existing request, rather than subtracting credit from a
+        // small request far below the target. No step at the target.
+        needed = needed.min(reserve.saturating_sub(credit));
+    }
     (needed, reclaim)
+}
+
+// Snapshot for the existing periodic memory line, not a new per-frame log
+// or allocator query. This is the current policy, not a count of evictions.
+pub(crate) fn cache_trim_status(f: crate::cardmem::Figures) -> String {
+    if !cache_trim_enabled() {
+        return String::new();
+    }
+    let shortage = trim_shortage(crate::frame::current());
+    let (needed, reclaim) = trim_pressure(f, heap_trim_enabled(), true, shortage);
+    format!(
+        "; cache trim: isolated reserve {} MB (full reserve {} MB), shortage cooldown {}, whole-block reclaim {}",
+        needed >> 20, f.reserve() >> 20, shortage, reclaim
+    )
 }
 
 struct ReclaimHeap {
@@ -1806,13 +1849,14 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut pool_free = heaps.saturating_sub(taken);
-        let (needed, reclaim) = trim_pressure(f, heap_trim_enabled(), cache_trim_enabled());
+        let (needed, reclaim) = trim_pressure(f, heap_trim_enabled(), cache_trim_enabled(), trim_shortage(frame));
+        let reclaim_reserve = f.reserve();
         // Below the hard budget don't scan blocks if even the existing
         // reserve is missing: the planner cannot safely release any then.
-        if reclaim && (f.used >= f.budget || pool_free >= needed) {
+        if reclaim && (f.used >= f.budget || pool_free >= reclaim_reserve) {
             if self.reclaimed_at.is_none_or(|last| frame.saturating_sub(last) >= RECLAIM_INTERVAL) {
                 self.reclaimed_at = Some(frame);
-                pool_free = self.reclaim_blocks(frame, pool_free, needed, f.used.saturating_sub(f.target()));
+                pool_free = self.reclaim_blocks(frame, pool_free, reclaim_reserve, f.used.saturating_sub(f.target()));
             }
         }
         let mut free = pool_free.saturating_add(going);
@@ -1877,7 +1921,7 @@ mod heap_reclaim_tests {
     use crate::texheap::PieceStats;
 
     #[test]
-    fn cache_trim_only_relaxes_target_pressure_below_the_hard_budget() {
+    fn cache_trim_off_and_shortage_fallback_preserve_previous_policy() {
         const MB: u64 = 1 << 20;
         let mut f = crate::cardmem::Figures { budget: 14_400 * MB, system: 14_400 * MB, used: 0 };
         let target = f.target();
@@ -1885,12 +1929,17 @@ mod heap_reclaim_tests {
         for used in [0, target - reserve, target, target + 1, target + 450 * MB, f.budget - 1, f.budget, f.budget + 128 * MB] {
             f.used = used;
             let asked = used.saturating_add(reserve).saturating_sub(target);
-            assert_eq!(trim_pressure(f, false, false), (asked, false));
+            assert_eq!(trim_pressure(f, false, false, false), (asked, false));
+            assert_eq!(trim_pressure(f, false, false, true), (asked, false));
             let expected = if used > target && used < f.budget { (reserve, true) } else { (asked, false) };
-            assert_eq!(trim_pressure(f, false, true), expected);
+            assert_eq!(trim_pressure(f, false, true, true), expected);
             let legacy = if used >= f.budget { (reserve, true) } else { (asked, false) };
-            assert_eq!(trim_pressure(f, true, false), legacy);
-            assert_eq!(trim_pressure(f, true, true), if used >= f.budget { legacy } else { expected });
+            assert_eq!(trim_pressure(f, true, false, false), legacy);
+            assert_eq!(trim_pressure(f, true, true, true), if used >= f.budget { legacy } else { expected });
+            if used >= f.budget {
+                assert_eq!(trim_pressure(f, false, true, false), (asked, false));
+                assert_eq!(trim_pressure(f, true, true, false), legacy);
+            }
         }
     }
 
@@ -1899,13 +1948,45 @@ mod heap_reclaim_tests {
         const MB: u64 = 1 << 20;
         let f = crate::cardmem::Figures { budget: 14_400 * MB, system: 14_400 * MB, used: 13_950 * MB };
         let free = 1_000 * MB;
-        let (old_needed, _) = trim_pressure(f, false, false);
-        let (new_needed, reclaim) = trim_pressure(f, false, true);
+        let (old_needed, _) = trim_pressure(f, false, false, false);
+        let (v24_needed, _) = trim_pressure(f, false, true, true);
+        let (new_needed, reclaim) = trim_pressure(f, false, true, false);
         assert_eq!(old_needed.saturating_sub(free), 350 * MB);
         assert_eq!(new_needed.saturating_sub(free), 0);
         assert!(reclaim);
+        assert_eq!(v24_needed, 900 * MB);
+        assert_eq!(new_needed, 803 * MB);
         // A genuine streaming reserve shortage still requires eviction.
-        assert_eq!(new_needed.saturating_sub(800 * MB), 100 * MB);
+        assert_eq!(new_needed.saturating_sub(800 * MB), 3 * MB);
+    }
+
+    #[test]
+    fn moderate_pressure_credit_is_bounded_and_restores_full_reserve_near_budget() {
+        const MB: u64 = 1 << 20;
+        let mut f = crate::cardmem::Figures { budget: 13_264 * MB, system: 13_264 * MB, used: 12_624 * MB };
+        let reserve = f.reserve();
+        let (needed, reclaim) = trim_pressure(f, false, true, false);
+        assert_eq!(needed, reserve - 192 * MB);
+        assert!(reclaim);
+        assert_eq!(trim_pressure(f, false, true, true), (reserve, true));
+        f.used = f.budget - 256 * MB;
+        assert_eq!(trim_pressure(f, false, true, false), (reserve, true));
+        f.used = f.target();
+        let (at, _) = trim_pressure(f, false, true, false);
+        f.used += 1;
+        let (above, _) = trim_pressure(f, false, true, false);
+        assert!(at.abs_diff(above) <= 1);
+        assert!(reserve - above <= TRIM_MAX_CREDIT);
+        f.used = 0;
+        assert_eq!(trim_pressure(f, false, true, false), (0, false));
+    }
+
+    #[test]
+    fn shortage_cooldown_does_not_activate_at_start_and_expires() {
+        assert!(!trim_shortage_active(0, 0));
+        assert!(trim_shortage_active(100, 220));
+        assert!(trim_shortage_active(219, 220));
+        assert!(!trim_shortage_active(220, 220));
     }
 
     fn group(heap: u64, capacity: u64, allocated: u64, count: u64, pieces: &[u64]) -> ReclaimHeap {
@@ -2966,7 +3047,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        trim_pressure(f, heap_trim_enabled(), cache_trim_enabled(), trim_shortage(crate::frame::current())).0 >> 20
                     )
                 });
                 format!(
