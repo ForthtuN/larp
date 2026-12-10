@@ -1957,6 +1957,138 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+// Relocation is optional work. Avoid adding it to a streaming burst or a
+// recent presentation hitch; never use this gate for already submitted copies.
+const COMPACT_STREAM_COOLDOWN_MS: u64 = 150;
+const COMPACT_HITCH_COOLDOWN_MS: u64 = 300;
+const COMPACT_STREAM_OPS: usize = 8;
+const COMPACT_STREAM_BYTES: u64 = 8 << 20;
+const COMPACT_STREAM_US: u64 = 2_000;
+static COMPACT_QUIET_AFTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Streaming bursts, slow title presents, gated submissions, longest drain,
+// largest estimated upload, longest title present interval (per log window).
+static COMPACT_GATE_STATS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[derive(Default)]
+struct CompactStreamingWork {
+    measured: bool,
+    ops: usize,
+    upload_bytes: u64,
+}
+
+impl CompactStreamingWork {
+    fn count(&mut self, ops: usize) {
+        if self.measured {
+            self.ops = self.ops.saturating_add(ops);
+        }
+    }
+
+    fn upload(&mut self, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        if self.measured {
+            let f = &footprint.Footprint;
+            // Padded footprint upper estimate (compressed formats use fewer
+            // rows). Only a scheduling hint: no resource or upload is changed.
+            let bytes = u64::from(f.RowPitch)
+                .saturating_mul(u64::from(f.Height))
+                .saturating_mul(u64::from(f.Depth));
+            self.upload_bytes = self.upload_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn busy(&self, elapsed_us: u64) -> bool {
+        self.ops >= COMPACT_STREAM_OPS
+            || self.upload_bytes >= COMPACT_STREAM_BYTES
+            || elapsed_us >= COMPACT_STREAM_US
+    }
+}
+
+fn compact_defer_until(deadline: &std::sync::atomic::AtomicU64, now_ms: u64, cooldown_ms: u64) {
+    deadline.fetch_max(now_ms.saturating_add(cooldown_ms), Ordering::Relaxed);
+}
+
+fn compact_deadline_passed(deadline: &std::sync::atomic::AtomicU64, now_ms: u64) -> bool {
+    now_ms >= deadline.load(Ordering::Relaxed)
+}
+
+fn compact_stream_allows_plan(work: &CompactStreamingWork, elapsed_us: u64, now: u64) -> bool {
+    if work.busy(elapsed_us) {
+        COMPACT_GATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        COMPACT_GATE_STATS[3].fetch_max(elapsed_us, Ordering::Relaxed);
+        COMPACT_GATE_STATS[4].fetch_max(work.upload_bytes, Ordering::Relaxed);
+        compact_defer_until(&COMPACT_QUIET_AFTER_MS, now, COMPACT_STREAM_COOLDOWN_MS);
+    }
+    if !compact_deadline_passed(&COMPACT_QUIET_AFTER_MS, now) {
+        COMPACT_GATE_STATS[2].fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        true
+    }
+}
+
+// Compare the title's own presents against its recent rate, not an absolute
+// FPS floor (a stable slow renderer can still compact when streaming is quiet).
+fn compact_present_sample(baseline_us: u64, interval_us: u64) -> (u64, bool) {
+    if interval_us == 0 {
+        return (baseline_us, false);
+    }
+    if baseline_us == 0 {
+        return (interval_us, false);
+    }
+    let hitch = interval_us > baseline_us.saturating_add((baseline_us / 2).max(15_000));
+    // Clip outliers so a very long stall cannot hide the next hitch.
+    let sample = interval_us.min(baseline_us.saturating_mul(2));
+    let next = baseline_us - baseline_us / 8 + sample / 8;
+    (next, hitch)
+}
+
+#[cfg(test)]
+mod compact_gate_tests {
+    use super::*;
+
+    #[test]
+    fn compact_gate_detects_streaming_bursts_without_rejecting_small_drains() {
+        let mut work = CompactStreamingWork { measured: true, ..Default::default() };
+        work.count(COMPACT_STREAM_OPS - 1);
+        assert!(!work.busy(COMPACT_STREAM_US - 1));
+        assert!(work.busy(COMPACT_STREAM_US));
+        work.count(1);
+        assert!(work.busy(0));
+        work.ops = 0;
+        work.upload_bytes = COMPACT_STREAM_BYTES;
+        assert!(work.busy(0));
+    }
+
+    #[test]
+    fn compact_gate_uses_relative_title_pacing_and_recovers() {
+        let (mut baseline, hitch) = compact_present_sample(0, 50_000);
+        assert!(!hitch);
+        for _ in 0..10 {
+            (baseline, _) = compact_present_sample(baseline, 50_000);
+            assert!(!compact_present_sample(baseline, 50_000).1);
+        }
+        let (next, hitch) = compact_present_sample(baseline, 300_000);
+        assert!(hitch);
+        assert!(next < 60_000);
+        assert!(compact_present_sample(next, 100_000).1);
+        assert!(!compact_present_sample(next, 50_000).1);
+        assert_eq!(compact_present_sample(0, 0), (0, false));
+    }
+
+    #[test]
+    fn compact_gate_cooldown_expires_and_never_shortens_an_existing_hold() {
+        let deadline = std::sync::atomic::AtomicU64::new(0);
+        assert!(compact_deadline_passed(&deadline, 0));
+        compact_defer_until(&deadline, 100, COMPACT_HITCH_COOLDOWN_MS);
+        compact_defer_until(&deadline, 110, COMPACT_STREAM_COOLDOWN_MS);
+        assert!(!compact_deadline_passed(&deadline, 399));
+        assert!(compact_deadline_passed(&deadline, 400));
+        compact_defer_until(&deadline, 450, COMPACT_STREAM_COOLDOWN_MS);
+        assert!(!compact_deadline_passed(&deadline, 599));
+        assert!(compact_deadline_passed(&deadline, 600));
+    }
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -8657,13 +8789,22 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let measure = crate::texevents::texheap_compact_enabled();
+        let began = measure.then(std::time::Instant::now);
+        let mut work = CompactStreamingWork { measured: measure, ..Default::default() };
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, &mut work);
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            work.count(drained.uploads.len().saturating_add(drained.mirrors.len()).saturating_add(drained.unbind.len()));
+            self.texture_drain(number, drained, &mut work);
         }
-        self.texheap_compact(number);
+        if let Some(began) = began {
+            let elapsed_us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            if compact_stream_allows_plan(&work, elapsed_us, now_ms()) {
+                self.texheap_compact(number);
+            }
+        }
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -8751,7 +8892,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, work: &mut CompactStreamingWork) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -8798,6 +8939,7 @@ impl Host {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
+                            work.upload(&footprint);
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(&texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8858,7 +9000,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, work: &mut CompactStreamingWork) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -8867,6 +9009,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        work.count(ops.len());
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -8913,6 +9056,7 @@ impl Host {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             for &(subresource, footprint) in copies {
+                                work.upload(&footprint);
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8935,6 +9079,7 @@ impl Host {
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
+                            work.count(subresources.len());
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -14907,6 +15052,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    compact_baseline_us: u64,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -14924,6 +15070,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            compact_baseline_us: 0,
             caption: None,
             plots: Plots::new(),
         }
@@ -14964,7 +15111,20 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
-        self.frame_at(hwnd, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        if crate::texevents::texheap_compact_enabled()
+            && let Some(before) = self.presented
+        {
+            let interval_us = now.saturating_duration_since(before).as_micros().min(u128::from(u64::MAX)) as u64;
+            let (baseline, hitch) = compact_present_sample(self.compact_baseline_us, interval_us);
+            self.compact_baseline_us = baseline;
+            if hitch {
+                COMPACT_GATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                COMPACT_GATE_STATS[5].fetch_max(interval_us, Ordering::Relaxed);
+                compact_defer_until(&COMPACT_QUIET_AFTER_MS, now_ms(), COMPACT_HITCH_COOLDOWN_MS);
+            }
+        }
+        self.frame_at(hwnd, now);
     }
 
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
@@ -15166,6 +15326,16 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            let [stream_bursts, slow_presents, gated_submissions, max_drain_us, max_upload_estimate, max_hitch_us] =
+                COMPACT_GATE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            if stream_bursts != 0 || slow_presents != 0 || gated_submissions != 0 {
+                tracing::info!(
+                    stream_bursts, slow_presents, gated_submissions,
+                    max_drain_us, max_upload_estimate, max_hitch_us,
+                    baseline_us = self.compact_baseline_us,
+                    "texheap compact: streaming/pacing gate"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
