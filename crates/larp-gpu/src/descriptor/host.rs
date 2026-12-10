@@ -3795,7 +3795,7 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !fits(&texture, Some(&mut desc.Format), false, &[]) || !in_texture(&texture, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -3803,9 +3803,9 @@ fn make_event_found(
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
-    crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone()), hosted))
+    unsafe { host.device.CreateShaderResourceView(&texture, Some(&desc), at) };
+    crate::shows::wrote(at, Some(&texture), "as a view of a placed texture");
+    Some((Some(texture), hosted))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

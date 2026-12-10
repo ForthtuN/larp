@@ -2297,7 +2297,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 }
             });
             add(OBJECTS_MADE, 1);
-            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+            AtHandle::Loaded(texture, hosted.rest().0 as u32)
         }
         None => {
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
@@ -2491,7 +2491,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let began = std::time::Instant::now();
     let read = crate::host::host()
         .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+        .and_then(|(host, texture)| host.read_now(&texture, &plan.parts, plan.total));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));

@@ -8663,6 +8663,7 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        self.texheap_compact(number);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -8677,7 +8678,7 @@ impl Host {
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
+                && crate::descriptor::unmake_shown(handle, &texture)
             {
                 crate::slotfree::nulled(
                     handle,
@@ -8688,6 +8689,66 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+    }
+
+    /// Runs incremental `texheap` compaction: retires/swaps completed GPU
+    /// copies first, then records up to a small byte/count budget of new
+    /// `CopyResource` evacuations out of the sparsest non-RT 64 MiB heap.
+    fn texheap_compact(&self, number: u64) {
+        crate::texevents::finish_compaction(finished());
+        let copies = crate::texevents::plan_compaction(number);
+        if copies.is_empty() {
+            return;
+        }
+        self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+        let Some((lease, list)) = self.small_list() else {
+            crate::texevents::abort_compaction(copies);
+            return;
+        };
+        let read = crate::texevents::shader_read();
+        let to_src: Vec<D3D12_RESOURCE_BARRIER> = copies
+            .iter()
+            .map(|c| transition(&c.old_tex, read, D3D12_RESOURCE_STATE_COPY_SOURCE))
+            .collect();
+        let mut to_read = Vec::with_capacity(copies.len() * 2);
+        for c in &copies {
+            to_read.push(transition(&c.old_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, read));
+            to_read.push(transition(&c.new_tex, D3D12_RESOURCE_STATE_COPY_DEST, read));
+        }
+        crate::cardzones::layer(&list, true, "layer: texheap compact");
+        // SAFETY: command list is fresh; both `old_tex` and `new_tex` remain alive
+        // at least until `commit_compaction` / `finish_compaction`.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                if !to_src.is_empty() {
+                    list.ResourceBarrier(&to_src);
+                }
+                for c in &copies {
+                    list.CopyResource(&c.new_tex, &c.old_tex);
+                }
+                if !to_read.is_empty() {
+                    list.ResourceBarrier(&to_read);
+                }
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(error = %e, "texheap compact: failed to submit relocation copy batch (said once)");
+            });
+            crate::texevents::abort_compaction(copies);
+            return;
+        }
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        crate::texevents::commit_compaction(number, copies);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -8712,7 +8773,7 @@ impl Host {
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
+            let textures: Vec<(&crate::texevents::Hosted, ID3D12Resource)> = drained
                 .uploads
                 .iter()
                 .map(|u| &*u.hosted)
@@ -8739,7 +8800,7 @@ impl Host {
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
                             let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(texture),
+                                pResource: std::mem::transmute_copy(&texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                             };
@@ -8768,6 +8829,7 @@ impl Host {
             }
             for (h, _) in &textures {
                 h.set_sent(number);
+                h.note_written();
             }
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
@@ -8915,6 +8977,7 @@ impl Host {
         }
         for s in &seen {
             s.hosted.drained();
+            s.hosted.note_written();
         }
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
@@ -15033,6 +15096,8 @@ impl Meter {
         crate::hostmem::second();
         crate::placedrt::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::pipeline::trim_cold();
+        crate::heaps::trim_empty();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();

@@ -93,9 +93,10 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -425,14 +426,27 @@ const MIP_HANDLE: usize = 3;
 /// description. Placing a texture in a heap in the title's call took 3.5
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
+struct MadeTexture {
+    resource: ID3D12Resource,
+    bytes: u64,
+    heap_id: u64,
+    pool: u8,
+}
+
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture and its placement metadata once made (`None` outside: not
+    /// asked yet; `Some(None)`: host had no memory for it). Replaced in-place
+    /// when `texheap` compaction finishes a copy.
+    made: RwLock<Option<Option<MadeTexture>>>,
+    /// Bumped whenever a drain queues an upload or copy into this texture so an
+    /// in-flight compaction aborts cleanly if content changed mid-copy.
+    write_gen: AtomicU64,
+    /// True while a compaction copy for this texture is in flight on GPU.
+    relocating: AtomicBool,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -466,6 +480,13 @@ pub(crate) struct Hosted {
 unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
+
+static LIVE_HOSTED: Mutex<Vec<Weak<Hosted>>> = Mutex::new(Vec::new());
+
+fn register_live(h: &Arc<Hosted>) -> Arc<Hosted> {
+    LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(h));
+    h.clone()
+}
 
 /// Host textures of the registry alive, and their bytes; made and retired
 /// by event kind (and those of mip handles), since the start.
@@ -512,7 +533,9 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: RwLock::new(None),
+            write_gen: AtomicU64::new(0),
+            relocating: AtomicBool::new(false),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -528,7 +551,8 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let h = Arc::new(Hosted::make(shape, MIP_HANDLE)?);
+        Some(register_live(&h))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -538,7 +562,8 @@ impl Hosted {
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        Some(Arc::new(hosted))
+        let h = Arc::new(hosted);
+        Some(register_live(&h))
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -568,68 +593,100 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
+    /// Marks this texture as having new GPU upload/copy work queued or sent.
+    pub(crate) fn note_written(&self) {
+        self.write_gen.fetch_add(1, Relaxed);
+    }
+
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+    pub(crate) fn texture(&self, by: Maker) -> Option<ID3D12Resource> {
+        {
+            let guard = self.made.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(opt) = guard.as_ref() {
+                return opt.as_ref().map(|m| m.resource.clone());
+            }
+        }
+        let mut guard = self.made.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(opt) = guard.as_ref() {
+            return opt.as_ref().map(|m| m.resource.clone());
+        }
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let Some(host) = crate::host::host() else {
+            *guard = Some(None);
+            return None;
+        };
+        let Some(placed) = crate::resource::placed_host_texture(&self.title) else {
+            NOT_MADE.fetch_add(1, Relaxed);
+            *guard = Some(None);
+            return None;
+        };
+        let texture = placed.resource;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        let res = texture.clone();
+        *guard = Some(Some(MadeTexture {
+            resource: texture,
+            bytes,
+            heap_id: placed.heap_id,
+            pool: placed.pool,
+        }));
+        Some(res)
     }
 
     /// The texture if it was made.
-    pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+    pub(crate) fn made(&self) -> Option<ID3D12Resource> {
+        self.made
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .as_ref()
+            .map(|m| m.resource.clone())
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .as_ref()
+            .map(|m| m.bytes)
     }
 
     /// The existing allocation's block, if it is a streamed texture.
     pub(crate) fn heap_piece_stats(&self) -> Option<crate::texheap::PieceStats> {
-        let (texture, _) = self.made.get()?.as_ref()?;
-        crate::texheap::piece_stats(texture)
+        let texture = self.made()?;
+        crate::texheap::piece_stats(&texture)
     }
 
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        matches!(self.made.read().unwrap_or_else(|e| e.into_inner()).as_ref(), Some(None))
     }
 
     /// An entry of the registry holds it from now on.
@@ -671,15 +728,15 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some(Some(m)) = self.made.get_mut().unwrap_or_else(|e| e.into_inner()).take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
-        let by = &ALIVE_BY[size_class(bytes)];
+        ALIVE[1].fetch_sub(m.bytes, Relaxed);
+        let by = &ALIVE_BY[size_class(m.bytes)];
         by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
+        by[1].fetch_sub(m.bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
-        crate::host::retire(texture);
+        crate::host::retire(m.resource);
     }
 }
 
@@ -1359,7 +1416,10 @@ pub(crate) fn placed(view: &View) {
         Some(h) => h,
         // (Described here; made by the first that needs it, [`Hosted`].)
         None => match Hosted::make(&shape, kind) {
-            Some(h) => Arc::new(h),
+            Some(h) => {
+                let h = Arc::new(h);
+                register_live(&h)
+            }
             None => {
                 add(REFUSED, 1);
                 with_registry(|r| r.unplace(address));
@@ -4912,5 +4972,590 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+// ============================================================================
+// Incremental texheap compaction (`LARP_TEXHEAP_COMPACT`, default 1)
+// ============================================================================
+
+const COMPACT_MIN_FREE_BYTES: u64 = 192 << 20;
+const COMPACT_POOL_MIN_FREE_BYTES: u64 = 96 << 20;
+const COMPACT_POOL_HIGH_FREE_BYTES: u64 = 160 << 20;
+const COMPACT_VICTIM_MAX_LIVE_BYTES: u64 = 24 << 20;
+const COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK: u64 = 32 << 20;
+const COMPACT_BATCH_MAX_BYTES: u64 = 4 << 20;
+const COMPACT_BATCH_MAX_COUNT: usize = 8;
+const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 64;
+const COMPACT_SUBMISSION_STRIDE: u64 = 4;
+const COMPACT_MAX_IN_FLIGHT_ITEMS: usize = 128;
+const COMPACT_MAX_IN_FLIGHT_BYTES: u64 = 16 << 20;
+const COMPACT_BACKOFF_SECS: u64 = 30;
+const COMPACT_LOG_INTERVAL_SECS: u64 = 10;
+
+/// Controls whether incremental `texheap` compaction is active (`LARP_TEXHEAP_COMPACT`, default `1`).
+pub(crate) fn texheap_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = !crate::texheap::heap_fix_enabled() && !matches!(
+            std::env::var("LARP_TEXHEAP_COMPACT")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "off")
+        );
+        tracing::info!(
+            enabled,
+            "placed textures: incremental sparse-heap compaction (LARP_TEXHEAP_COMPACT)"
+        );
+        enabled
+    })
+}
+
+/// One GPU `CopyResource` queued by [`Host::texheap_compact`] for a relocation candidate.
+pub(crate) struct RelocationCopy {
+    pub(crate) hosted: Arc<Hosted>,
+    pub(crate) old_tex: ID3D12Resource,
+    pub(crate) new_tex: ID3D12Resource,
+    new_bytes: u64,
+    new_heap_id: u64,
+    new_pool: u8,
+    write_gen: u64,
+}
+
+struct PendingRelocation {
+    hosted: Arc<Hosted>,
+    old_tex: ID3D12Resource,
+    new_tex: ID3D12Resource,
+    new_bytes: u64,
+    new_heap_id: u64,
+    new_pool: u8,
+    copy_sub: u64,
+    write_gen: u64,
+}
+
+#[derive(Default)]
+struct CompactState {
+    active_victim: Option<(u8, u64)>,
+    backoff: HashMap<u64, Instant>,
+    pending: VecDeque<PendingRelocation>,
+    last_plan_sub: u64,
+    last_log: Option<Instant>,
+    last_logged_moved: u64,
+    total_moved: u64,
+    total_moved_bytes: u64,
+    total_aborted: u64,
+    heaps_emptied: u64,
+}
+
+static COMPACT: Mutex<Option<CompactState>> = Mutex::new(None);
+
+fn with_compact<R>(f: impl FnOnce(&mut CompactState) -> R) -> R {
+    let mut g = COMPACT.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(CompactState::default))
+}
+
+/// Maximum live occupancy allowed in a victim heap for the given pool free slack.
+fn pool_victim_max_live(pool_free_bytes: u64) -> u64 {
+    if pool_free_bytes >= COMPACT_POOL_HIGH_FREE_BYTES {
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK
+    } else if pool_free_bytes >= COMPACT_POOL_MIN_FREE_BYTES {
+        COMPACT_VICTIM_MAX_LIVE_BYTES
+    } else {
+        0
+    }
+}
+
+/// Pure victim selection logic for sparse 64 MiB `texheap` heaps (`pool`, `heap_id`, `live_bytes`, `has_unmovable`).
+fn select_victim_heap(
+    heaps: &[(u8, u64, u64, bool)],
+    active: Option<(u8, u64)>,
+    max_live_by_pool: [u64; 3],
+) -> Option<(u8, u64)> {
+    let eligible = |&(pool, _heap_id, live_bytes, has_unmovable): &(u8, u64, u64, bool)| -> bool {
+        let p = usize::from(pool);
+        p != 1
+            && p < max_live_by_pool.len()
+            && max_live_by_pool[p] > 0
+            && !has_unmovable
+            && live_bytes > 0
+            && live_bytes <= max_live_by_pool[p]
+    };
+    if let Some((ap, ah)) = active
+        && heaps.iter().any(|h| h.0 == ap && h.1 == ah && eligible(h))
+    {
+        return Some((ap, ah));
+    }
+    heaps
+        .iter()
+        .filter(|h| eligible(h))
+        .min_by_key(|&&(_, _, live_bytes, _)| live_bytes)
+        .map(|&(pool, heap_id, _, _)| (pool, heap_id))
+}
+
+fn desc_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count)
+        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count)
+}
+
+/// Stage 2: swaps `Hosted` entries whose relocation GPU copies finished on or before `finished_sub`,
+/// updates staged/descriptor slots, and retires replaced resources cleanly.
+pub(crate) fn finish_compaction(finished_sub: u64) {
+    if !texheap_compact_enabled() {
+        return;
+    }
+    let ready: Vec<PendingRelocation> = with_compact(|c| {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.pending.len() {
+            if c.pending[i].copy_sub <= finished_sub {
+                if let Some(item) = c.pending.swap_remove_front(i) {
+                    out.push(item);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    });
+    if ready.is_empty() {
+        return;
+    }
+
+    let mut moved = 0u64;
+    let mut moved_bytes = 0u64;
+    let mut aborted = 0u64;
+
+    for item in ready {
+        item.hosted.relocating.store(false, Relaxed);
+        if item.hosted.write_gen.load(Relaxed) != item.write_gen || item.hosted.queued.load(Relaxed) != 0 {
+            crate::host::retire(item.new_tex);
+            aborted += 1;
+            continue;
+        }
+
+        let swapped_old_bytes = {
+            let mut guard = item.hosted.made.write().unwrap_or_else(|e| e.into_inner());
+            let still_matches = item.hosted.write_gen.load(Relaxed) == item.write_gen
+                && item.hosted.queued.load(Relaxed) == 0
+                && matches!(
+                    guard.as_ref().and_then(|o| o.as_ref()),
+                    Some(cur) if windows::core::Interface::as_raw(&cur.resource) == windows::core::Interface::as_raw(&item.old_tex)
+                );
+            if still_matches && let Some(Some(cur)) = guard.as_mut() {
+                let prev = (cur.bytes, cur.heap_id, cur.pool);
+                cur.resource = item.new_tex.clone();
+                cur.bytes = item.new_bytes;
+                cur.heap_id = item.new_heap_id;
+                cur.pool = item.new_pool;
+                Some((prev, cur.heap_id, cur.pool))
+            } else {
+                None
+            }
+        };
+
+        let Some(((old_bytes, old_heap_id, old_pool), cur_heap_id, cur_pool)) = swapped_old_bytes else {
+            crate::host::retire(item.new_tex);
+            aborted += 1;
+            continue;
+        };
+
+        let (addrs, slots, unsafe_lingering) = with_registry(|r| {
+            let lingering = r.lingering.values().any(|(_, h)| Arc::ptr_eq(h, &item.hosted));
+            let addrs: Vec<u64> = r
+                .entries
+                .iter()
+                .filter(|(_, e)| Arc::ptr_eq(&e.hosted, &item.hosted))
+                .map(|(&addr, _)| addr)
+                .collect();
+            let mut slot_set = HashSet::new();
+            for &addr in &addrs {
+                if let Some(bound) = r.by_address.get(&addr) {
+                    for (slot, h) in bound {
+                        if Arc::ptr_eq(h, &item.hosted) {
+                            slot_set.insert(*slot);
+                        }
+                    }
+                }
+            }
+            let slots: Vec<u64> = slot_set.into_iter().collect();
+            (addrs, slots, lingering)
+        });
+
+        if unsafe_lingering {
+            let reverted = {
+                let mut guard = item.hosted.made.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(Some(cur)) = guard.as_mut()
+                    && cur.heap_id == cur_heap_id
+                    && cur.pool == cur_pool
+                    && windows::core::Interface::as_raw(&cur.resource) == windows::core::Interface::as_raw(&item.new_tex)
+                {
+                    cur.resource = item.old_tex.clone();
+                    cur.bytes = old_bytes;
+                    cur.heap_id = old_heap_id;
+                    cur.pool = old_pool;
+                    true
+                } else {
+                    false
+                }
+            };
+            if reverted {
+                crate::host::retire(item.new_tex);
+            } else {
+                crate::host::retire(item.old_tex);
+            }
+            aborted += 1;
+            continue;
+        }
+
+        if old_bytes != item.new_bytes {
+            if item.new_bytes > old_bytes {
+                ALIVE[1].fetch_add(item.new_bytes - old_bytes, Relaxed);
+            } else {
+                ALIVE[1].fetch_sub(old_bytes - item.new_bytes, Relaxed);
+            }
+            let old_cls = &ALIVE_BY[size_class(old_bytes)];
+            old_cls[0].fetch_sub(1, Relaxed);
+            old_cls[1].fetch_sub(old_bytes, Relaxed);
+            let new_cls = &ALIVE_BY[size_class(item.new_bytes)];
+            new_cls[0].fetch_add(1, Relaxed);
+            new_cls[1].fetch_add(item.new_bytes, Relaxed);
+        }
+
+        for addr in addrs {
+            crate::descriptor::stage::changed(addr, addr + 1);
+        }
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        crate::host::retire(item.old_tex);
+        moved += 1;
+        moved_bytes += item.new_bytes;
+    }
+
+    with_compact(|c| {
+        c.total_moved += moved;
+        c.total_moved_bytes += moved_bytes;
+        c.total_aborted += aborted;
+    });
+}
+
+/// Stage 1: inspects sparse non-RT `texheap` heaps and allocates up to [`COMPACT_BATCH_MAX_COUNT`] /
+/// [`COMPACT_BATCH_MAX_BYTES`] destination textures inside denser existing heaps.
+pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
+    if !texheap_compact_enabled() {
+        return Vec::new();
+    }
+    let Some([all, taken]) = crate::texheap::bytes() else { return Vec::new() };
+    if all.saturating_sub(taken) < COMPACT_MIN_FREE_BYTES {
+        return Vec::new();
+    }
+    let Some(pool_stats) = crate::texheap::pool_stats() else { return Vec::new() };
+    let max_live_by_pool: [u64; 3] = std::array::from_fn(|i| {
+        if i == 1 || pool_stats[i].blocks < 2 {
+            return 0;
+        }
+        pool_victim_max_live(pool_stats[i].block_bytes.saturating_sub(pool_stats[i].alloc_bytes))
+    });
+    if !max_live_by_pool.iter().any(|&m| m > 0) {
+        return Vec::new();
+    }
+
+    let (active_victim, backoff_heaps) = with_compact(|c| {
+        let in_flight_bytes: u64 = c.pending.iter().map(|p| p.new_bytes).sum();
+        if number < c.last_plan_sub.saturating_add(COMPACT_SUBMISSION_STRIDE)
+            || c.pending.len() >= COMPACT_MAX_IN_FLIGHT_ITEMS
+            || in_flight_bytes >= COMPACT_MAX_IN_FLIGHT_BYTES
+        {
+            return (None, None);
+        }
+        c.last_plan_sub = number;
+        let now = Instant::now();
+        c.backoff.retain(|_, &mut until| until > now);
+        (Some(c.active_victim), Some(c.backoff.keys().copied().collect::<HashSet<u64>>()))
+    });
+    let (Some(active_victim), Some(backoff_heaps)) = (active_victim, backoff_heaps) else {
+        return Vec::new();
+    };
+
+    let lingering_ptrs: HashSet<usize> = with_registry(|r| {
+        r.lingering
+            .values()
+            .map(|(_, h)| Arc::as_ptr(h) as usize)
+            .collect()
+    });
+
+    struct LiveEntry {
+        hosted: Arc<Hosted>,
+        old_tex: ID3D12Resource,
+        bytes: u64,
+        heap_id: u64,
+        pool: u8,
+        permanent_pin: bool,
+        skip_now: bool,
+    }
+
+    let entries: Vec<LiveEntry> = {
+        let mut guard = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen_ptrs = HashSet::new();
+        let mut out = Vec::new();
+        guard.retain(|weak| {
+            let Some(hosted) = weak.upgrade() else { return false };
+            let ptr = Arc::as_ptr(&hosted) as usize;
+            if !seen_ptrs.insert(ptr) {
+                return false;
+            }
+            let meta = hosted
+                .made
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|o| o.as_ref())
+                .map(|m| (m.resource.clone(), m.bytes, m.heap_id, m.pool));
+            if let Some((old_tex, bytes, heap_id, pool)) = meta
+                && heap_id != 0
+                && pool != 0xFF
+            {
+                let permanent_pin = hosted.rest != SHADER_READ;
+                let skip_now = !hosted.ready()
+                    || hosted.queued.load(Relaxed) != 0
+                    || lingering_ptrs.contains(&ptr);
+                out.push(LiveEntry {
+                    hosted,
+                    old_tex,
+                    bytes,
+                    heap_id,
+                    pool,
+                    permanent_pin,
+                    skip_now,
+                });
+            }
+            true
+        });
+        out
+    };
+
+    struct HeapGroup {
+        pool: u8,
+        live_bytes: u64,
+        has_unmovable: bool,
+        movable_count: usize,
+        entries: Vec<LiveEntry>,
+    }
+    let mut by_heap: HashMap<u64, HeapGroup> = HashMap::new();
+    for entry in entries {
+        let g = by_heap.entry(entry.heap_id).or_insert_with(|| HeapGroup {
+            pool: entry.pool,
+            live_bytes: 0,
+            has_unmovable: false,
+            movable_count: 0,
+            entries: Vec::new(),
+        });
+        g.live_bytes += entry.bytes;
+        g.has_unmovable |= entry.permanent_pin;
+        if backoff_heaps.contains(&entry.heap_id) {
+            g.has_unmovable = true;
+        }
+        if !entry.skip_now && !entry.hosted.relocating.load(Relaxed) {
+            g.movable_count += 1;
+        }
+        g.entries.push(entry);
+    }
+
+    let summary: Vec<(u8, u64, u64, bool)> = by_heap
+        .iter()
+        .map(|(&heap_id, g)| (g.pool, heap_id, g.live_bytes, g.has_unmovable || g.movable_count == 0))
+        .collect();
+    let victim = select_victim_heap(&summary, active_victim, max_live_by_pool);
+    let emptied_prev = active_victim.is_some_and(|(_, ah)| !by_heap.contains_key(&ah));
+
+    let Some((victim_pool, victim_heap)) = victim else {
+        with_compact(|c| {
+            c.active_victim = None;
+            if emptied_prev {
+                c.heaps_emptied += 1;
+            }
+        });
+        return Vec::new();
+    };
+
+    with_compact(|c| {
+        if emptied_prev && active_victim != Some((victim_pool, victim_heap)) {
+            c.heaps_emptied += 1;
+        }
+        c.active_victim = Some((victim_pool, victim_heap));
+    });
+
+    let Some(group) = by_heap.remove(&victim_heap) else { return Vec::new() };
+    let Some(host) = crate::host::host() else { return Vec::new() };
+    let max_batch_count = if victim_pool == 2 {
+        COMPACT_BATCH_MAX_COUNT_SMALL
+    } else {
+        COMPACT_BATCH_MAX_COUNT
+    };
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0u64;
+    let mut hit_backoff = false;
+
+    for entry in group.entries {
+        if entry.skip_now || entry.hosted.relocating.load(Relaxed) {
+            continue;
+        }
+        if batch.len() >= max_batch_count
+            || (!batch.is_empty() && batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES)
+        {
+            break;
+        }
+        let Some(placed) = crate::resource::relocate_placed_texture(&entry.hosted.title, victim_heap) else {
+            hit_backoff = true;
+            break;
+        };
+        // SAFETY: plain queries on live resources and device.
+        let (old_desc, new_desc, new_bytes) = unsafe {
+            let old_desc = entry.old_tex.GetDesc();
+            let new_desc = placed.resource.GetDesc();
+            let new_bytes = host.device.GetResourceAllocationInfo(0, &[new_desc]).SizeInBytes;
+            (old_desc, new_desc, new_bytes)
+        };
+        if !desc_compatible(&old_desc, &new_desc) {
+            crate::host::retire(placed.resource);
+            hit_backoff = true;
+            break;
+        }
+        entry.hosted.relocating.store(true, Relaxed);
+        let write_gen = entry.hosted.write_gen.load(Relaxed);
+        batch_bytes += entry.bytes;
+        batch.push(RelocationCopy {
+            hosted: entry.hosted,
+            old_tex: entry.old_tex,
+            new_tex: placed.resource,
+            new_bytes,
+            new_heap_id: placed.heap_id,
+            new_pool: placed.pool,
+            write_gen,
+        });
+    }
+
+    if hit_backoff {
+        with_compact(|c| {
+            c.backoff.insert(victim_heap, Instant::now() + Duration::from_secs(COMPACT_BACKOFF_SECS));
+            if c.active_victim == Some((victim_pool, victim_heap)) {
+                c.active_victim = None;
+            }
+        });
+    }
+
+    with_compact(|c| {
+        let should_log = (c.total_moved > c.last_logged_moved
+            && c.last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS)))
+            || (emptied_prev && c.total_moved > 0);
+        if should_log {
+            c.last_log = Some(Instant::now());
+            c.last_logged_moved = c.total_moved;
+            let mb = |b: u64| b >> 20;
+            tracing::info!(
+                moved = c.total_moved,
+                moved_mb = mb(c.total_moved_bytes),
+                aborted = c.total_aborted,
+                heaps_emptied = c.heaps_emptied,
+                pool0_blocks = pool_stats[0].blocks,
+                pool0_free_mb = mb(pool_stats[0].block_bytes.saturating_sub(pool_stats[0].alloc_bytes)),
+                pool2_blocks = pool_stats[2].blocks,
+                pool2_free_mb = mb(pool_stats[2].block_bytes.saturating_sub(pool_stats[2].alloc_bytes)),
+                texheap_all_mb = mb(all),
+                texheap_free_mb = mb(all.saturating_sub(taken)),
+                "texheap compact: incremental sparse-heap evacuation"
+            );
+        }
+    });
+
+    batch
+}
+
+pub(crate) fn commit_compaction(number: u64, copies: Vec<RelocationCopy>) {
+    with_compact(|c| {
+        for item in copies {
+            c.pending.push_back(PendingRelocation {
+                hosted: item.hosted,
+                old_tex: item.old_tex,
+                new_tex: item.new_tex,
+                new_bytes: item.new_bytes,
+                new_heap_id: item.new_heap_id,
+                new_pool: item.new_pool,
+                copy_sub: number,
+                write_gen: item.write_gen,
+            });
+        }
+    });
+}
+
+pub(crate) fn abort_compaction(copies: Vec<RelocationCopy>) {
+    for item in copies {
+        item.hosted.relocating.store(false, Relaxed);
+        crate::host::retire(item.new_tex);
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::{
+        COMPACT_POOL_HIGH_FREE_BYTES, COMPACT_POOL_MIN_FREE_BYTES, COMPACT_VICTIM_MAX_LIVE_BYTES,
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live, select_victim_heap,
+    };
+
+    #[test]
+    fn pool_victim_max_live_scales_up_under_high_pool_slack() {
+        assert_eq!(pool_victim_max_live(0), 0);
+        assert_eq!(pool_victim_max_live(COMPACT_POOL_MIN_FREE_BYTES - 1), 0);
+        assert_eq!(pool_victim_max_live(COMPACT_POOL_MIN_FREE_BYTES), COMPACT_VICTIM_MAX_LIVE_BYTES);
+        assert_eq!(
+            pool_victim_max_live(COMPACT_POOL_HIGH_FREE_BYTES - 1),
+            COMPACT_VICTIM_MAX_LIVE_BYTES
+        );
+        assert_eq!(
+            pool_victim_max_live(COMPACT_POOL_HIGH_FREE_BYTES),
+            COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK
+        );
+    }
+
+    #[test]
+    fn select_victim_heap_picks_sparsest_and_respects_eligibility_and_sticky_active() {
+        let mb = |m: u64| m << 20;
+        let heaps = vec![
+            (1, 0x100, mb(4), false),  // RT/DS pool 1 -> always excluded
+            (0, 0x200, mb(2), true),   // unmovable -> excluded
+            (0, 0x300, mb(36), false), // over high-slack 32 MB threshold -> excluded
+            (0, 0x400, mb(12), false), // eligible under 24 MB
+            (2, 0x500, mb(28), false), // eligible in pool 2 only under high slack (32 MB)
+        ];
+
+        // Standard 24 MB limit for pool 0 & pool 2 excludes pool 2's 28 MB heap.
+        assert_eq!(
+            select_victim_heap(&heaps, None, [mb(24), 0, mb(24)]),
+            Some((0, 0x400))
+        );
+
+        // High-slack 32 MB limit in pool 2 admits 0x500, while pool 0's 0x400 is still smaller.
+        assert_eq!(
+            select_victim_heap(&heaps, None, [mb(24), 0, mb(32)]),
+            Some((0, 0x400))
+        );
+
+        // Sticky active selects 0x500 when pool 2 is under high slack (32 MB).
+        assert_eq!(
+            select_victim_heap(&heaps, Some((2, 0x500)), [mb(24), 0, mb(32)]),
+            Some((2, 0x500))
+        );
+
+        // Falls back to pool 0 if pool 2 drops below 160 MB free (max_live reverts to 24 MB).
+        assert_eq!(
+            select_victim_heap(&heaps, Some((2, 0x500)), [mb(24), 0, mb(24)]),
+            Some((0, 0x400))
+        );
+
+        // Returns None when no pool meets eligibility.
+        assert_eq!(select_victim_heap(&heaps, None, [0, 0, 0]), None);
     }
 }

@@ -124,11 +124,12 @@ impl Free {
         }
     }
 
-    /// The first free piece at least `len` long: its offset and length.
+    /// The tightest free piece at least `len` long (best fit): its offset and length.
     fn fit(&self, len: u64) -> Option<(u64, u64)> {
         self.pieces
             .iter()
-            .find(|&(_, &n)| n >= len)
+            .filter(|&(_, &n)| n >= len)
+            .min_by_key(|&(_, &n)| n)
             .map(|(&at, &n)| (at, n))
     }
 
@@ -292,13 +293,15 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    let over_target = kind == Kind::Card as usize
+        && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (over_target || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None
@@ -310,6 +313,40 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+/// Releases any completely empty card-buffer heaps (even the spare) while VRAM
+/// use is above the layer's target.
+pub(crate) fn trim_empty() {
+    if !crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        return;
+    }
+    let released: Vec<Heap> = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        let mut out = Vec::new();
+        for slot in &mut pool.heaps {
+            if slot.as_ref().is_some_and(Heap::empty)
+                && let Some(h) = slot.take()
+            {
+                out.push(h);
+            }
+        }
+        out
+    };
+    if !released.is_empty() {
+        let count = released.len() as u64;
+        for _ in 0..count {
+            crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+        }
+        COUNT[3].fetch_add(count, Ordering::Relaxed);
+        drop(released);
+        tracing::info!(
+            released = count,
+            freed_mb = (count * HEAP) >> 20,
+            "heaps: released empty card buffer heaps under VRAM pressure"
+        );
     }
 }
 
@@ -561,5 +598,15 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn best_fit_picks_tightest_hole_over_earlier_larger_hole() {
+        let free = Free {
+            pieces: BTreeMap::from([(0, 10 * STEP), (20 * STEP, 4 * STEP), (40 * STEP, 20 * STEP)]),
+            bytes: 34 * STEP,
+        };
+        let (at, n) = free.fit(3 * STEP).expect("room");
+        assert_eq!((at, n), (20 * STEP, 4 * STEP));
     }
 }

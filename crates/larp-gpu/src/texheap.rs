@@ -65,8 +65,28 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        heap_id: *mut u64,
+        pool: *mut u32,
     ) -> HRESULT;
     fn larp_d3d12ma_piece_stats(texture: *mut c_void, out: *mut u64) -> i32;
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        avoid_heap: u64,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        heap_id: *mut u64,
+        pool: *mut u32,
+    ) -> HRESULT;
+    fn larp_d3d12ma_compact_pool_stats(
+        heaps: *mut c_void,
+        blocks: *mut u64,
+        block_bytes: *mut u64,
+        alloc_bytes: *mut u64,
+        alloc_counts: *mut u64,
+    );
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_counts(heaps: *mut c_void, allocations: *mut u64, blocks: *mut u64);
@@ -97,7 +117,25 @@ pub(crate) fn piece_stats(texture: &ID3D12Resource) -> Option<PieceStats> {
         .then_some(PieceStats { heap, bytes, capacity, allocated, count })
 }
 
-/// Default top-tier heap size, on every card (16/32/32/64/64 MiB pools).
+/// A host texture placed in [`BLOCK`] heaps, together with the D3D12 heap identity and pool index.
+pub(crate) struct PlacedTexture {
+    pub(crate) resource: ID3D12Resource,
+    pub(crate) heap_id: u64,
+    pub(crate) pool: u8,
+}
+
+/// Per-pool occupancy summary from D3D12MA (`[0]` non-RT, `[1]` RT/DS, `[2]` 4 KiB small).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PoolStat {
+    pub(crate) blocks: u64,
+    pub(crate) block_bytes: u64,
+    pub(crate) alloc_bytes: u64,
+    #[allow(dead_code)]
+    pub(crate) alloc_count: u64,
+}
+
+/// The size of a heap of the pools': textures of up to this are cut from
+/// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 /// Top-tier heap size with `LARP_TEX_BLOCK_MB=auto` on <= 8 GiB DXGI local
 /// budget cards (8/16/16/32/32 MiB pools). Opt-in: not yet measured on a
@@ -226,10 +264,11 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<PlacedTexture> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let (mut heap_id, mut pool) = (0u64, 0xFFu32);
     let grow = crate::cardmem::may_grow(block_size(host));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
@@ -244,6 +283,8 @@ pub(crate) fn texture(
             &mut bytes,
             &mut how,
             &mut saved,
+            &mut heap_id,
+            &mut pool,
         )
     };
     if made.is_err() || texture.is_null() {
@@ -272,7 +313,71 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some(PlacedTexture {
+        resource: unsafe { ID3D12Resource::from_raw(texture) },
+        heap_id,
+        pool: pool.min(0xFF) as u8,
+    })
+}
+
+/// Places a relocation target texture strictly into existing pool heaps while excluding `avoid_heap`.
+pub(crate) fn relocate(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    avoid_heap: u64,
+) -> Option<PlacedTexture> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut heap_id, mut pool) = (0u64, 0u64, 0xFFu32);
+    // SAFETY: the allocator and the device are live; `desc` and out pointers are valid.
+    let made = unsafe {
+        larp_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            state.0,
+            avoid_heap,
+            &mut texture,
+            &mut bytes,
+            &mut heap_id,
+            &mut pool,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    // SAFETY: a reference returned by `larp_d3d12ma_relocate`.
+    Some(PlacedTexture {
+        resource: unsafe { ID3D12Resource::from_raw(texture) },
+        heap_id,
+        pool: pool.min(0xFF) as u8,
+    })
+}
+
+/// Per-pool statistics for pools `[0]` (non-RT), `[1]` (RT/DS), and `[2]` (4 KiB small).
+pub(crate) fn pool_stats() -> Option<[PoolStat; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut blocks = [0u64; 3];
+    let mut block_bytes = [0u64; 3];
+    let mut alloc_bytes = [0u64; 3];
+    let mut alloc_counts = [0u64; 3];
+    // SAFETY: the allocator is live and arrays hold 3 elements each.
+    unsafe {
+        larp_d3d12ma_compact_pool_stats(
+            allocator.0,
+            blocks.as_mut_ptr(),
+            block_bytes.as_mut_ptr(),
+            alloc_bytes.as_mut_ptr(),
+            alloc_counts.as_mut_ptr(),
+        );
+    }
+    Some(std::array::from_fn(|i| PoolStat {
+        blocks: blocks[i],
+        block_bytes: block_bytes[i],
+        alloc_bytes: alloc_bytes[i],
+        alloc_count: alloc_counts[i],
+    }))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -473,6 +578,8 @@ mod tests {
                     &mut bytes,
                     &mut how,
                     &mut saved,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 )
             };
             if made.is_err() {
