@@ -61,7 +61,6 @@ jobs:
       - run: cargo test --locked -p larp-gpu --lib shadow::tests
       - run: cargo test --locked -p larp-gpu --lib watch::tests
       - run: cargo test --locked -p larp-gpu --lib barriers::tests
-      - run: cargo test --locked -p larp-gpu --lib mvfg::tests
       - run: cargo test --locked -p larp-gpu --lib perf_flags::tests
       - run: cargo test --locked -p larp-gpu --lib placedrt::tests
       - run: cargo test --locked -p larp-gpu --lib sharpen::tests

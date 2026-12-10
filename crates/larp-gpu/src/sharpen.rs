@@ -686,8 +686,8 @@ pub(crate) fn record_prepared(list: &HostList, state: &mut crate::draw::State, p
     }
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
-    static FIRST_RECORDED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
-    if !FIRST_RECORDED[mode.index()].swap(true, Relaxed) {
+    static FIRST_RECORDED: [AtomicBool; 8] = [const { AtomicBool::new(false) }; 8];
+    if !FIRST_RECORDED[mode.index() + 4 * usize::from(zero_copy)].swap(true, Relaxed) {
         tracing::info!(name, hdr, width, height, strength, zero_copy, "sharpening: mode recorded after DLSS");
     }
 }

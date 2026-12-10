@@ -15448,7 +15448,7 @@ impl Meter {
                     event.each_ref().map(|v| v.swap(0, Ordering::Relaxed))
                 });
                 let [live_pc, live_card] = SCRATCH_BUDGET_LIVE.each_ref().map(|v| v.load(Ordering::Relaxed));
-                tracing::debug!(
+                tracing::info!(
                     "scratch VRAM budget (#5496): live pooled chunks card {} KiB, PC {} KiB; since last line: new card {} / {} KiB, new PC {} / {} KiB, denied card admissions {} / {} KiB, shed card chunks {} / {} KiB",
                     live_card >> 10, live_pc >> 10,
                     card[0], card[1] >> 10, pc[0], pc[1] >> 10,
