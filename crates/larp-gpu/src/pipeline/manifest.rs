@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 17] = [
+const RUNTIME_ONLY: [&str; 20] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -66,6 +66,11 @@ const RUNTIME_ONLY: [&str; 17] = [
     "LARP_WARM_MANIFEST",
     "LARP_TEXHEAP_COMPACT",
     "LARP_TEXHEAP_CACHE_TRIM",
+    "LARP_PERF_5496",
+    "LARP_PERF_5498",
+    // PR 5499 changes only the layer's directly-created runtime shaders,
+    // not the translated title shaders or their persistent blob names.
+    "LARP_PERF_5499",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -634,7 +639,15 @@ mod tests {
     fn changing_runtime_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_TEXHEAP_COMPACT", "0"), ("LARP_TEXHEAP_CACHE_TRIM", "1")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_TEXHEAP_COMPACT", "0"),
+            ("LARP_TEXHEAP_CACHE_TRIM", "1"),
+            ("LARP_PERF_5496", "0"),
+            ("LARP_PERF_5498", "1"),
+            ("LARP_PERF_5499", "1"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
