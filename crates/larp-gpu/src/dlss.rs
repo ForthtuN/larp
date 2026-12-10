@@ -1755,6 +1755,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let optimize = crate::perf_flags::pr_5499();
+        let prepared = if optimize { crate::sharpen::prepare(out, hdr, upscale, true) } else { None };
+        let dlss_out = prepared.as_ref().map_or(out, |p| p.dlss_output(out));
+        if let Some(p) = &prepared {
+            p.keep_on(list);
+        }
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -1772,7 +1779,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1800,7 +1807,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some(prepared) = prepared {
+                crate::sharpen::record_prepared(list, state, prepared);
+            } else if !optimize {
+                crate::sharpen::record(list, state, out, hdr);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -1822,6 +1833,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            if let Some(p) = &prepared {
+                p.evaluation_failed();
+            }
             once_failed("evaluating", result);
         }
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);

@@ -410,6 +410,23 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
+/// Keep the title output in UAV but order any previous UAV access before
+/// the direct sharpening write. No copy or global synchronization.
+pub(crate) fn uav_to_compute_uav(texture: &ID3D12Resource, sub: [u32; 6]) -> Texture {
+    uav_to_compute_uav_raw(texture.as_raw(), sub)
+}
+
+fn uav_to_compute_uav_raw(resource: *mut core::ffi::c_void, sub: [u32; 6]) -> Texture {
+    Texture {
+        sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+        resource,
+        sub,
+        flags: 0,
+    }
+}
+
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
@@ -1657,5 +1674,13 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn sharpening_output_barrier_stays_in_uav() {
+        let barrier = uav_to_compute_uav_raw(std::ptr::null_mut(), [0; 6]);
+        assert_eq!(barrier.sync, [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(barrier.access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(barrier.layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]);
     }
 }
