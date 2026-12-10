@@ -502,6 +502,24 @@ impl LiveHosted {
             }
         }
     }
+
+    // The prune cursor may swap a newer entry into a visited slot. Discovery
+    // is opportunistic, so a missed slot is retried on a later pass; absence
+    // from a sample never proves that an allocation or heap has disappeared.
+    fn sample(&self, cursor: &mut usize, limit: usize) -> Vec<Weak<Hosted>> {
+        let len = self.entries.len();
+        if len == 0 {
+            *cursor = 0;
+            return Vec::new();
+        }
+        let start = *cursor % len;
+        let count = limit.min(len);
+        let out = (0..count)
+            .map(|offset| self.entries[(start + offset) % len].clone())
+            .collect();
+        *cursor = (start + count) % len;
+        out
+    }
 }
 
 static LIVE_HOSTED: Mutex<LiveHosted> = Mutex::new(LiveHosted {
@@ -5016,6 +5034,13 @@ const COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK: u64 = 32 << 20;
 const COMPACT_BATCH_MAX_BYTES: u64 = 4 << 20;
 const COMPACT_BATCH_MAX_COUNT: usize = 8;
 const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 12;
+// Discovery and destination creation both run on the submission path. Bound
+// their work independently of the size of the live registry.
+const COMPACT_DISCOVERY_CHUNK: usize = 128;
+const COMPACT_VICTIM_MAX_MEMBERS: usize = 128;
+const COMPACT_DISCOVERY_MAX_PROBES: usize = 4;
+const COMPACT_DISCOVERY_MAX_STEPS: u32 = 64;
+const COMPACT_MAX_RELOCATE_ATTEMPTS: usize = 4;
 const COMPACT_SUBMISSION_STRIDE: u64 = 4;
 // Real-time gate, before querying DXGI/D3D12MA or walking the live registry.
 const COMPACT_MIN_PLAN_MS: u64 = 250;
@@ -5050,6 +5075,16 @@ fn compact_publication(copy_sub: u64, finished: u64, last_started: u64, age_ms: 
     } else if finished >= last_started {
         CompactPublication::Publish
     } else if age_ms >= COMPACT_PUBLISH_TIMEOUT_MS {
+        CompactPublication::Discard
+    } else {
+        CompactPublication::Defer
+    }
+}
+
+// Only called after a copy has finished. A contended CPU registry must not
+// block the render thread or retain a second resource indefinitely.
+fn compact_registry_retry(age_ms: u64) -> CompactPublication {
+    if age_ms >= COMPACT_PUBLISH_TIMEOUT_MS {
         CompactPublication::Discard
     } else {
         CompactPublication::Defer
@@ -5136,7 +5171,7 @@ struct PendingRelocation {
 
 #[derive(Default)]
 struct CompactState {
-    active_victim: Option<(u8, u64)>,
+    discovery: CompactDiscovery,
     backoff: HashMap<u64, Instant>,
     pending: VecDeque<PendingRelocation>,
     last_plan_sub: u64,
@@ -5146,9 +5181,239 @@ struct CompactState {
     total_moved_bytes: u64,
     total_aborted: u64,
     publication_timeouts: u64,
+    publication_deferrals: u64,
     placement_rejections: u64,
-    heaps_emptied: u64,
-    timing: [CompactTiming; 3],
+    victims_exhausted: u64,
+    timing: [CompactTiming; 5],
+}
+
+#[derive(Default)]
+struct CompactDiscovery {
+    cursor: usize,
+    scan_remaining: usize,
+    probe_offset: usize,
+    victim: Option<CachedVictim>,
+}
+
+struct CachedVictim {
+    pool: u8,
+    heap: u64,
+    // Keep only weak references across plans. A retired texture must not
+    // remain alive merely because discovery once inspected it.
+    members: HashMap<usize, Weak<Hosted>>,
+    complete: bool,
+    steps: u32,
+}
+
+impl CachedVictim {
+    fn new(pool: u8, heap: u64) -> Self {
+        Self { pool, heap, members: HashMap::new(), complete: false, steps: 0 }
+    }
+
+    fn add(&mut self, weak: &Weak<Hosted>) -> bool {
+        let key = weak.as_ptr() as usize;
+        if self.members.contains_key(&key) {
+            return true;
+        }
+        if self.members.len() >= COMPACT_VICTIM_MAX_MEMBERS {
+            return false;
+        }
+        self.members.insert(key, weak.clone());
+        true
+    }
+}
+
+struct CompactLiveEntry {
+    hosted: Arc<Hosted>,
+    bytes: u64,
+    heap_id: u64,
+    pool: u8,
+}
+
+impl CompactLiveEntry {
+    fn pinned(&self) -> bool {
+        self.hosted.rest != SHADER_READ || self.bytes > COMPACT_BATCH_MAX_BYTES
+    }
+
+    fn ready(&self) -> bool {
+        self.hosted.ready() && self.hosted.queued.load(Relaxed) == 0
+            && !self.hosted.relocating.load(Relaxed)
+    }
+
+    fn current_texture(&self) -> Option<ID3D12Resource> {
+        let guard = match self.hosted.made.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        guard.as_ref().and_then(|o| o.as_ref())
+            .filter(|m| m.heap_id == self.heap_id && m.pool == self.pool && m.bytes == self.bytes)
+            .map(|m| m.resource.clone())
+    }
+}
+
+// Err means the streaming worker held the metadata lock. Keep cached weak
+// members in that case, and never count their bytes as validated.
+fn compact_live_entry(weak: &Weak<Hosted>) -> Result<Option<CompactLiveEntry>, ()> {
+    let Some(hosted) = weak.upgrade() else { return Ok(None) };
+    let meta = {
+        let guard = match hosted.made.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        };
+        guard.as_ref().and_then(|o| o.as_ref()).map(|m| (m.bytes, m.heap_id, m.pool))
+    };
+    Ok(meta.filter(|&(bytes, heap, pool)| bytes != 0 && heap != 0 && (pool == 0 || pool == 2))
+        .map(|(bytes, heap_id, pool)| CompactLiveEntry { hosted, bytes, heap_id, pool }))
+}
+
+fn compact_occupancy_matches(expected_live: u64, expected_count: usize, actual_live: u64, actual_count: u64) -> bool {
+    expected_count != 0 && expected_live == actual_live && expected_count as u64 == actual_count
+}
+
+fn compact_probe(entry: &CompactLiveEntry) -> Option<crate::texheap::PieceStats> {
+    let texture = entry.current_texture()?;
+    let stats = crate::texheap::piece_stats(&texture)?;
+    (stats.heap == entry.heap_id && stats.bytes == entry.bytes && stats.capacity == crate::texheap::BLOCK)
+        .then_some(stats)
+}
+
+fn compact_sparse(stats: &crate::texheap::PieceStats, max_live: u64) -> bool {
+    stats.allocated <= max_live && stats.count <= COMPACT_VICTIM_MAX_MEMBERS as u64
+}
+
+// The scan can discover a heap from a single member, but cannot authorize a
+// relocation until *all* its live allocations are accounted for. A native
+// occupancy check, repeated by the allocator at placement, closes the gap
+// between an opportunistic weak scan and real allocator state.
+fn compact_discover(
+    discovery: &mut CompactDiscovery,
+    backoff: &HashSet<u64>,
+    max_live_by_pool: [u64; 3],
+    skipped_busy: &mut u64,
+) -> (Option<Vec<CompactLiveEntry>>, bool) {
+    if discovery.victim.as_ref().is_some_and(|v| {
+        v.steps >= COMPACT_DISCOVERY_MAX_STEPS || backoff.contains(&v.heap)
+            || max_live_by_pool[usize::from(v.pool)] == 0
+    }) {
+        discovery.victim = None;
+    }
+
+    if discovery.victim.as_ref().is_none_or(|v| !v.complete) {
+        let (sample, len) = {
+            let mut live = match LIVE_HOSTED.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    discovery.scan_remaining = discovery.scan_remaining.max(1);
+                    return (None, false);
+                }
+            };
+            live.prune_some(4);
+            let len = live.entries.len();
+            (live.sample(&mut discovery.cursor, COMPACT_DISCOVERY_CHUNK), len)
+        };
+        // This is a scheduling hint only: swap-removal and concurrent
+        // streaming mean a revolution is not a complete snapshot.
+        if discovery.scan_remaining == 0 {
+            discovery.scan_remaining = len;
+            discovery.probe_offset = discovery.probe_offset.wrapping_add(1);
+        }
+        discovery.scan_remaining = discovery.scan_remaining.min(len).saturating_sub(sample.len());
+        let mut scanned = Vec::new();
+        for (i, weak) in sample.iter().enumerate() {
+            match compact_live_entry(weak) {
+                Ok(Some(entry)) => scanned.push((i, entry)),
+                Ok(None) => {}
+                Err(()) => *skipped_busy += 1,
+            }
+        }
+
+        if discovery.victim.is_none() {
+            let mut probed = HashSet::new();
+            // Shift the first probe on subsequent passes, while advancing a
+            // whole chunk each time. No expensive dense-heap probe can make
+            // the cursor crawl by only a few registry entries.
+            let first = discovery.probe_offset % scanned.len().max(1);
+            for offset in 0..scanned.len() {
+                let (_, entry) = &scanned[(first + offset) % scanned.len()];
+                let max_live = max_live_by_pool[usize::from(entry.pool)];
+                if max_live == 0 || entry.pinned() || !entry.ready() || backoff.contains(&entry.heap_id)
+                    || probed.contains(&entry.heap_id)
+                {
+                    continue;
+                }
+                if probed.len() == COMPACT_DISCOVERY_MAX_PROBES {
+                    break;
+                }
+                probed.insert(entry.heap_id);
+                if compact_probe(entry).is_some_and(|stats| compact_sparse(&stats, max_live)) {
+                    discovery.victim = Some(CachedVictim::new(entry.pool, entry.heap_id));
+                    break;
+                }
+            }
+        }
+
+        if let Some(victim) = discovery.victim.as_mut() {
+            for (i, entry) in &scanned {
+                if (entry.pool, entry.heap_id) == (victim.pool, victim.heap)
+                    && (entry.pinned() || !victim.add(&sample[*i]))
+                {
+                    discovery.victim = None;
+                    return (None, false);
+                }
+            }
+        }
+    }
+
+    let Some(victim) = discovery.victim.as_mut() else { return (None, false) };
+    victim.steps += 1;
+    let mut entries = Vec::with_capacity(victim.members.len());
+    let mut busy = false;
+    let (pool, heap) = (victim.pool, victim.heap);
+    victim.members.retain(|_, weak| match compact_live_entry(weak) {
+        Ok(Some(entry)) if (entry.pool, entry.heap_id) == (pool, heap) => {
+            entries.push(entry);
+            true
+        }
+        Err(()) => {
+            busy = true;
+            *skipped_busy += 1;
+            true
+        }
+        _ => false,
+    });
+    if victim.members.is_empty() {
+        discovery.victim = None;
+        // All cached members departed; that does not prove the heap was
+        // destroyed (the allocator may now contain other allocations).
+        return (None, true);
+    }
+    let expected_live = entries.iter().map(|e| e.bytes).sum::<u64>();
+    let max_live = max_live_by_pool[usize::from(pool)];
+    if expected_live > max_live || entries.iter().any(CompactLiveEntry::pinned) {
+        discovery.victim = None;
+        return (None, false);
+    }
+    if busy {
+        victim.complete = false;
+        return (None, false);
+    }
+
+    let Some(stats) = entries.first().and_then(compact_probe) else {
+        victim.complete = false;
+        return (None, false);
+    };
+    if !compact_sparse(&stats, max_live) {
+        discovery.victim = None;
+        return (None, false);
+    }
+    victim.complete = compact_occupancy_matches(expected_live, entries.len(), stats.allocated, stats.count);
+    if !victim.complete || !entries.iter().any(CompactLiveEntry::ready) {
+        return (None, false);
+    }
+    (Some(entries), false)
 }
 
 #[derive(Default)]
@@ -5173,7 +5438,7 @@ fn record_compact_time(stage: usize, elapsed: Duration, pressure: bool) {
         t.max_us = t.max_us.max(us);
         if now.duration_since(since) >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS) {
             tracing::info!(
-                stage = ["plan", "finish", "submit"][stage],
+                stage = ["plan", "finish", "submit", "finish_registry", "finish_descriptors"][stage],
                 calls = t.calls,
                 pressure_checks = t.pressure_checks,
                 avg_us = t.sum_us / t.calls.max(1),
@@ -5220,33 +5485,6 @@ fn pool_victim_max_live(pool_free_bytes: u64) -> u64 {
     } else {
         0
     }
-}
-
-/// Pure victim selection logic for sparse 64 MiB `texheap` heaps (`pool`, `heap_id`, `live_bytes`, `has_unmovable`).
-fn select_victim_heap(
-    heaps: &[(u8, u64, u64, bool)],
-    active: Option<(u8, u64)>,
-    max_live_by_pool: [u64; 3],
-) -> Option<(u8, u64)> {
-    let eligible = |&(pool, _heap_id, live_bytes, has_unmovable): &(u8, u64, u64, bool)| -> bool {
-        let p = usize::from(pool);
-        p != 1
-            && p < max_live_by_pool.len()
-            && max_live_by_pool[p] > 0
-            && !has_unmovable
-            && live_bytes > 0
-            && live_bytes <= max_live_by_pool[p]
-    };
-    if let Some((ap, ah)) = active
-        && heaps.iter().any(|h| h.0 == ap && h.1 == ah && eligible(h))
-    {
-        return Some((ap, ah));
-    }
-    heaps
-        .iter()
-        .filter(|h| eligible(h))
-        .min_by_key(|&&(_, _, live_bytes, _)| live_bytes)
-        .map(|&(pool, heap_id, _, _)| (pool, heap_id))
 }
 
 fn desc_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
@@ -5332,6 +5570,42 @@ pub(crate) fn finish_compaction() {
     }
 
     let began = Instant::now();
+    // The copy is complete and all older GPU readers are done, but the
+    // registry may be busy with streaming. Never wait for its mutex on this
+    // optional path. Requeue unchanged copies or discard after the deadline.
+    let mut registry = match REGISTRY.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let expired = with_compact(|c| {
+                let mut expired = Vec::new();
+                for item in ready {
+                    if compact_registry_retry(now.saturating_sub(item.queued_at_ms)) == CompactPublication::Discard {
+                        expired.push(item);
+                    } else {
+                        c.pending.push_back(item);
+                    }
+                }
+                c.publication_deferrals += 1;
+                c.total_aborted += expired.len() as u64;
+                c.publication_timeouts += expired.len() as u64;
+                COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
+                expired
+            });
+            if !expired.is_empty() {
+                let count = expired.len();
+                for item in expired {
+                    item.hosted.relocating.store(false, Relaxed);
+                    crate::host::retire(item.new_tex);
+                }
+                compact_extend_cooldown(Duration::ZERO, true);
+                tracing::info!(count, "texheap compact: discarded completed copies; registry busy");
+            }
+            record_compact_time(1, began.elapsed(), false);
+            return;
+        }
+    };
+    let registry_began = Instant::now();
     let mut moved = 0u64;
     let mut moved_bytes = 0u64;
     let mut aborted = 0u64;
@@ -5346,7 +5620,8 @@ pub(crate) fn finish_compaction() {
         .map(|item| (Arc::as_ptr(&item.hosted) as usize, CompactBindings::default()))
         .collect();
     let mut old_sizes = Vec::with_capacity(ready.len());
-    with_registry(|r| {
+    {
+        let r = registry.get_or_insert_with(Registry::default);
         for (_, h) in r.lingering.values() {
             if let Some(b) = lookups.get_mut(&(Arc::as_ptr(h) as usize)) {
                 b.lingering = true;
@@ -5373,7 +5648,10 @@ pub(crate) fn finish_compaction() {
             };
             old_sizes.push(old_bytes);
         }
-    });
+    }
+    drop(registry);
+    let registry_elapsed = registry_began.elapsed();
+    let descriptors_began = Instant::now();
 
     for (item, old_bytes) in ready.into_iter().zip(old_sizes) {
         let Some(old_bytes) = old_bytes else {
@@ -5419,6 +5697,8 @@ pub(crate) fn finish_compaction() {
     let elapsed = began.elapsed();
     compact_extend_cooldown(elapsed, false);
     record_compact_time(1, elapsed, false);
+    record_compact_time(3, registry_elapsed, false);
+    record_compact_time(4, descriptors_began.elapsed(), false);
 }
 
 /// Stage 1: inspects sparse non-RT `texheap` heaps and allocates up to [`COMPACT_BATCH_MAX_COUNT`] /
@@ -5438,7 +5718,8 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
         return Vec::new();
     }
     let batch = plan_compaction_under_pressure(number);
-    permit.empty_under_pressure = batch.is_empty();
+    permit.empty_under_pressure = batch.is_empty()
+        && !with_compact(|c| c.discovery.victim.is_some() || c.discovery.scan_remaining != 0);
     batch
 }
 
@@ -5458,166 +5739,61 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         return Vec::new();
     }
 
-    let (active_victim, backoff_heaps) = with_compact(|c| {
+    let planning = with_compact(|c| {
         // One batch at a time; don't refill the heap we are still evacuating.
         if !compact_can_plan(number, c.last_plan_sub, c.pending.len()) {
-            return (None, None);
+            return None;
         }
         c.last_plan_sub = number;
         let now = Instant::now();
         c.backoff.retain(|_, &mut until| until > now);
-        (Some(c.active_victim), Some(c.backoff.keys().copied().collect::<HashSet<u64>>()))
+        Some((std::mem::take(&mut c.discovery), c.backoff.keys().copied().collect::<HashSet<u64>>()))
     });
-    let (Some(active_victim), Some(backoff_heaps)) = (active_victim, backoff_heaps) else {
+    let Some((mut discovery, backoff_heaps)) = planning else {
         return Vec::new();
     };
-
-    let lingering_ptrs: HashSet<usize> = with_registry(|r| {
-        r.lingering
-            .values()
-            .map(|(_, h)| Arc::as_ptr(h) as usize)
-            .collect()
-    });
-
-    struct LiveEntry {
-        hosted: Arc<Hosted>,
-        bytes: u64,
-        heap_id: u64,
-        pool: u8,
-        permanent_pin: bool,
-        skip_now: bool,
-    }
-
     let mut skipped_busy = 0u64;
-    let entries: Vec<LiveEntry> = {
-        // Only one planner can hold a snapshot. Let streaming workers register
-        // new textures while we inspect it rather than holding their mutex
-        // across every resource read and hash insertion.
-        let mut snapshot = {
-            let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
-            live.prune_cursor = 0;
-            std::mem::take(&mut live.entries)
-        };
-        let mut seen_ptrs = HashSet::new();
-        let mut out = Vec::new();
-        snapshot.retain(|weak| {
-            let Some(hosted) = weak.upgrade() else { return false };
-            let ptr = Arc::as_ptr(&hosted) as usize;
-            if !seen_ptrs.insert(ptr) {
-                return false;
-            }
-            // Never wait on a streaming worker. Actual occupancy is
-            // independently validated for the selected source.
-            let meta = match hosted.made.try_read() {
-                Ok(g) => g.as_ref().and_then(|o| o.as_ref()).map(|m| (m.bytes, m.heap_id, m.pool)),
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner()
-                    .as_ref().and_then(|o| o.as_ref()).map(|m| (m.bytes, m.heap_id, m.pool)),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    skipped_busy += 1;
-                    return true;
-                }
-            };
-            if let Some((bytes, heap_id, pool)) = meta
-                && heap_id != 0
-                && pool != 0xFF
-            {
-                let permanent_pin = hosted.rest != SHADER_READ || bytes > COMPACT_BATCH_MAX_BYTES;
-                let skip_now = !hosted.ready()
-                    || hosted.queued.load(Relaxed) != 0
-                    || lingering_ptrs.contains(&ptr);
-                out.push(LiveEntry {
-                    hosted,
-                    bytes,
-                    heap_id,
-                    pool,
-                    permanent_pin,
-                    skip_now,
-                });
-            }
-            true
-        });
-        {
-            let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
-            snapshot.append(&mut live.entries);
-            live.entries = snapshot;
-            live.prune_cursor = 0;
-        }
-        out
-    };
-
-    struct HeapGroup {
-        pool: u8,
-        live_bytes: u64,
-        has_unmovable: bool,
-        movable_count: usize,
-        entries: Vec<LiveEntry>,
-    }
-    let mut by_heap: HashMap<u64, HeapGroup> = HashMap::new();
-    for entry in entries {
-        let g = by_heap.entry(entry.heap_id).or_insert_with(|| HeapGroup {
-            pool: entry.pool,
-            live_bytes: 0,
-            has_unmovable: false,
-            movable_count: 0,
-            entries: Vec::new(),
-        });
-        g.live_bytes += entry.bytes;
-        g.has_unmovable |= entry.permanent_pin;
-        if backoff_heaps.contains(&entry.heap_id) {
-            g.has_unmovable = true;
-        }
-        if !entry.skip_now && !entry.hosted.relocating.load(Relaxed) {
-            g.movable_count += 1;
-        }
-        g.entries.push(entry);
-    }
-
-    let summary: Vec<(u8, u64, u64, bool)> = by_heap
-        .iter()
-        .map(|(&heap_id, g)| (g.pool, heap_id, g.live_bytes, g.has_unmovable || g.movable_count == 0))
-        .collect();
-    let victim = select_victim_heap(&summary, active_victim, max_live_by_pool);
-    // A missed metadata lock cannot prove an earlier heap became empty.
-    let emptied_prev = skipped_busy == 0 && active_victim.is_some_and(|(_, ah)| !by_heap.contains_key(&ah));
-
-    let Some((victim_pool, victim_heap)) = victim else {
-        with_compact(|c| {
-            c.active_victim = None;
-            if emptied_prev {
-                c.heaps_emptied += 1;
-            }
-        });
-        return Vec::new();
-    };
-
+    let (entries, exhausted) = compact_discover(&mut discovery, &backoff_heaps, max_live_by_pool, &mut skipped_busy);
+    let victim = discovery.victim.as_ref().map(|v| (v.pool, v.heap));
     with_compact(|c| {
-        if emptied_prev && active_victim != Some((victim_pool, victim_heap)) {
-            c.heaps_emptied += 1;
-        }
-        c.active_victim = Some((victim_pool, victim_heap));
+        c.discovery = discovery;
+        c.victims_exhausted += u64::from(exhausted);
     });
-
-    let Some(group) = by_heap.remove(&victim_heap) else { return Vec::new() };
+    let (Some((victim_pool, victim_heap)), Some(entries)) = (victim, entries) else { return Vec::new() };
+    // Keep the existing lingering-slot restriction. Only check this registry
+    // when discovery has proved a victim eligible, not for each weak sample.
+    let lingering_ptrs: HashSet<usize> = {
+        let registry = match REGISTRY.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
+        registry.as_ref().map(|r| {
+            r.lingering.values().map(|(_, h)| Arc::as_ptr(h) as usize).collect()
+        }).unwrap_or_default()
+    };
     let Some(host) = crate::host::host() else { return Vec::new() };
     let max_batch_count = if victim_pool == 2 {
         COMPACT_BATCH_MAX_COUNT_SMALL
     } else {
         COMPACT_BATCH_MAX_COUNT
     };
-    let expected_live = group.live_bytes;
-    let expected_count = group.entries.len() as u64;
+    let expected_live = entries.iter().map(|e| e.bytes).sum::<u64>();
+    let expected_count = entries.len() as u64;
     let mut batch = Vec::new();
     let mut batch_bytes = 0u64;
     let mut hit_backoff = false;
+    let mut attempts = 0usize;
 
-    for entry in group.entries {
-        if entry.skip_now || entry.hosted.relocating.load(Relaxed) {
+    for entry in &entries {
+        if !entry.ready() || lingering_ptrs.contains(&(Arc::as_ptr(&entry.hosted) as usize)) {
             continue;
         }
-        if batch.len() >= max_batch_count
-            || batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES
-        {
+        if batch.len() >= max_batch_count || attempts >= COMPACT_MAX_RELOCATE_ATTEMPTS {
             break;
+        }
+        if batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES {
+            continue;
         }
         // Only clone a COM resource for a selected, still matching victim entry.
         // Revalidate the snapshot before allocating its destination.
@@ -5625,17 +5801,8 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         if !entry.hosted.ready() || entry.hosted.queued.load(Relaxed) != 0 {
             continue;
         }
-        let old_tex = {
-            let guard = match entry.hosted.made.try_read() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => continue,
-            };
-            guard.as_ref().and_then(|o| o.as_ref())
-                .filter(|m| m.heap_id == victim_heap && m.pool == victim_pool && m.bytes == entry.bytes)
-                .map(|m| m.resource.clone())
-        };
-        let Some(old_tex) = old_tex else { continue };
+        let Some(old_tex) = entry.current_texture() else { continue };
+        attempts += 1;
         let Some(placed) = crate::texheap::relocate(
             host, &old_tex, victim_heap, victim_pool, entry.bytes, expected_live, expected_count,
         ) else {
@@ -5661,7 +5828,7 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         }
         batch_bytes += entry.bytes;
         batch.push(RelocationCopy {
-            hosted: entry.hosted,
+            hosted: entry.hosted.clone(),
             old_tex,
             new_tex: placed.resource,
             new_bytes,
@@ -5675,16 +5842,21 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         with_compact(|c| {
             c.placement_rejections += 1;
             c.backoff.insert(victim_heap, Instant::now() + Duration::from_secs(COMPACT_BACKOFF_SECS));
-            if c.active_victim == Some((victim_pool, victim_heap)) {
-                c.active_victim = None;
+            if c.discovery.victim.as_ref().is_some_and(|v| (v.pool, v.heap) == (victim_pool, victim_heap)) {
+                c.discovery.victim = None;
+            }
+        });
+    } else if !batch.is_empty() {
+        with_compact(|c| {
+            if let Some(v) = c.discovery.victim.as_mut() {
+                v.steps = 0;
             }
         });
     }
 
     with_compact(|c| {
-        let should_log = ((c.total_moved > c.last_logged_moved || hit_backoff)
-            && c.last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS)))
-            || (emptied_prev && c.total_moved > 0);
+        let should_log = (c.total_moved > c.last_logged_moved || hit_backoff)
+            && c.last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS));
         if should_log {
             c.last_log = Some(Instant::now());
             c.last_logged_moved = c.total_moved;
@@ -5694,9 +5866,10 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
                 moved_mb = mb(c.total_moved_bytes),
                 aborted = c.total_aborted,
                 publication_timeouts = c.publication_timeouts,
+                publication_deferrals = c.publication_deferrals,
                 placement_rejections = c.placement_rejections,
                 skipped_busy_metadata = skipped_busy,
-                heaps_emptied = c.heaps_emptied,
+                victims_exhausted = c.victims_exhausted,
                 pool0_blocks = pool_stats[0].blocks,
                 pool0_block_mb = mb(pool_stats[0].block_bytes),
                 pool0_free_mb = mb(pool_stats[0].block_bytes.saturating_sub(pool_stats[0].alloc_bytes)),
@@ -5743,9 +5916,10 @@ pub(crate) fn abort_compaction(copies: Vec<RelocationCopy>) {
 mod compact_tests {
     use super::{
         COMPACT_POOL_HIGH_FREE_BYTES, COMPACT_POOL_MIN_FREE_BYTES, COMPACT_VICTIM_MAX_LIVE_BYTES,
-        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live, select_victim_heap,
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live,
         compact_under_pressure, compact_plan_delay_ms, COMPACT_MIN_PLAN_MS,
         compact_claim_slot, compact_can_plan, COMPACT_PLAN_BUSY, LiveHosted,
+        compact_occupancy_matches, compact_sparse, CachedVictim, COMPACT_VICTIM_MAX_MEMBERS,
     };
     use std::sync::{Weak, atomic::{AtomicU64, Ordering::Relaxed}};
 
@@ -5758,6 +5932,14 @@ mod compact_tests {
         assert_eq!(compact_publication(100, 102, 102, 100), Publish);
         assert_eq!(compact_publication(100, 100, 102, COMPACT_PUBLISH_TIMEOUT_MS), Discard);
         assert_eq!(compact_publication(100, 102, 102, COMPACT_PUBLISH_TIMEOUT_MS), Publish);
+    }
+
+    #[test]
+    fn busy_registry_defers_completed_copies_without_unbounded_retention() {
+        use super::{compact_registry_retry, CompactPublication::*, COMPACT_PUBLISH_TIMEOUT_MS};
+        assert_eq!(compact_registry_retry(0), Defer);
+        assert_eq!(compact_registry_retry(COMPACT_PUBLISH_TIMEOUT_MS - 1), Defer);
+        assert_eq!(compact_registry_retry(COMPACT_PUBLISH_TIMEOUT_MS), Discard);
     }
 
     #[test]
@@ -5797,6 +5979,40 @@ mod compact_tests {
     }
 
     #[test]
+    fn weak_discovery_samples_only_a_bounded_chunk_and_wraps() {
+        let mut live = LiveHosted {
+            entries: (0..8).map(|_| Weak::new()).collect(),
+            prune_cursor: 0,
+        };
+        let mut cursor = 7;
+        assert_eq!(live.sample(&mut cursor, 3).len(), 3);
+        assert_eq!(cursor, 2);
+        assert_eq!(live.entries.len(), 8);
+        assert_eq!(live.sample(&mut cursor, 100).len(), 8);
+        assert_eq!(cursor, 2);
+        live.prune_some(8);
+        assert!(live.sample(&mut cursor, 3).is_empty());
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn cached_victim_deduplicates_and_bounds_weak_members() {
+        let mut victim = CachedVictim::new(0, 123);
+        let weak = Weak::new();
+        assert!(victim.add(&weak));
+        assert!(victim.add(&weak));
+        assert_eq!(victim.members.len(), 1);
+        // Distinct synthetic keys avoid needing a live D3D12 device just to
+        // exercise the capacity guard. Production keys are weak Arc pointers.
+        victim.members.clear();
+        for key in 0..COMPACT_VICTIM_MAX_MEMBERS {
+            victim.members.insert(key, Weak::new());
+        }
+        assert!(!victim.add(&weak));
+        assert_eq!(victim.members.len(), COMPACT_VICTIM_MAX_MEMBERS);
+    }
+
+    #[test]
     fn compaction_requires_real_pressure_and_backs_off_when_expensive() {
         assert!(!compact_under_pressure(100, 0));
         assert!(!compact_under_pressure(999, 1000));
@@ -5827,41 +6043,21 @@ mod compact_tests {
     }
 
     #[test]
-    fn select_victim_heap_picks_sparsest_and_respects_eligibility_and_sticky_active() {
-        let mb = |m: u64| m << 20;
-        let heaps = vec![
-            (1, 0x100, mb(4), false),  // RT/DS pool 1 -> always excluded
-            (0, 0x200, mb(2), true),   // unmovable -> excluded
-            (0, 0x300, mb(36), false), // over high-slack 32 MB threshold -> excluded
-            (0, 0x400, mb(12), false), // eligible under 24 MB
-            (2, 0x500, mb(28), false), // eligible in pool 2 only under high slack (32 MB)
-        ];
-
-        // Standard 24 MB limit for pool 0 & pool 2 excludes pool 2's 28 MB heap.
-        assert_eq!(
-            select_victim_heap(&heaps, None, [mb(24), 0, mb(24)]),
-            Some((0, 0x400))
-        );
-
-        // High-slack 32 MB limit in pool 2 admits 0x500, while pool 0's 0x400 is still smaller.
-        assert_eq!(
-            select_victim_heap(&heaps, None, [mb(24), 0, mb(32)]),
-            Some((0, 0x400))
-        );
-
-        // Sticky active selects 0x500 when pool 2 is under high slack (32 MB).
-        assert_eq!(
-            select_victim_heap(&heaps, Some((2, 0x500)), [mb(24), 0, mb(32)]),
-            Some((2, 0x500))
-        );
-
-        // Falls back to pool 0 if pool 2 drops below 160 MB free (max_live reverts to 24 MB).
-        assert_eq!(
-            select_victim_heap(&heaps, Some((2, 0x500)), [mb(24), 0, mb(24)]),
-            Some((0, 0x400))
-        );
-
-        // Returns None when no pool meets eligibility.
-        assert_eq!(select_victim_heap(&heaps, None, [0, 0, 0]), None);
+    fn partial_or_stale_discovery_cannot_authorize_relocation() {
+        assert!(compact_occupancy_matches(4096, 1, 4096, 1));
+        assert!(!compact_occupancy_matches(0, 0, 0, 0));
+        assert!(!compact_occupancy_matches(4096, 1, 8192, 2));
+        assert!(!compact_occupancy_matches(8192, 2, 8192, 1));
+        assert!(!compact_occupancy_matches(8192, 1, 4096, 1));
+        let mut stats = crate::texheap::PieceStats {
+            heap: 1, bytes: 4096, capacity: 64 << 20, allocated: 8 << 20, count: 32,
+        };
+        assert!(compact_sparse(&stats, 24 << 20));
+        assert!(!compact_sparse(&stats, 0));
+        stats.allocated = 25 << 20;
+        assert!(!compact_sparse(&stats, 24 << 20));
+        stats.allocated = 8 << 20;
+        stats.count = COMPACT_VICTIM_MAX_MEMBERS as u64 + 1;
+        assert!(!compact_sparse(&stats, 24 << 20));
     }
 }
