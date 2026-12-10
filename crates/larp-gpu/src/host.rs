@@ -5226,7 +5226,11 @@ pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 /// Whole-PR #5498 opt-in, fixed for the process lifetime.
 pub(crate) fn perf_5498() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PERF_5498").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_PERF_5498").is_some_and(|v| v == "1");
+        tracing::info!(on, "perf: #5498 CPU optimizations (LARP_PERF_5498)");
+        on
+    })
 }
 
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
