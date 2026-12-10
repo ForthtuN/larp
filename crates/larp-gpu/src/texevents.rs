@@ -5015,10 +5015,11 @@ const COMPACT_VICTIM_MAX_LIVE_BYTES: u64 = 24 << 20;
 const COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK: u64 = 32 << 20;
 const COMPACT_BATCH_MAX_BYTES: u64 = 4 << 20;
 const COMPACT_BATCH_MAX_COUNT: usize = 8;
-const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 16;
+const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 12;
 const COMPACT_SUBMISSION_STRIDE: u64 = 4;
 // Real-time gate, before querying DXGI/D3D12MA or walking the live registry.
 const COMPACT_MIN_PLAN_MS: u64 = 250;
+const COMPACT_EMPTY_PLAN_MS: u64 = 2000;
 const COMPACT_PLAN_BUSY: u64 = u64::MAX;
 const COMPACT_COST_MULTIPLIER: u64 = 50;
 static COMPACT_NEXT_PLAN_MS: AtomicU64 = AtomicU64::new(0);
@@ -5030,12 +5031,17 @@ fn compact_claim_slot(next_plan: &AtomicU64, now: u64) -> bool {
         && next_plan.compare_exchange(next, COMPACT_PLAN_BUSY, Relaxed, Relaxed).is_ok()
 }
 
+fn compact_can_plan(number: u64, last_plan_sub: u64, pending_count: usize) -> bool {
+    pending_count == 0 && number >= last_plan_sub.saturating_add(COMPACT_SUBMISSION_STRIDE)
+}
+
 fn compact_under_pressure(used: u64, target: u64) -> bool {
     target != 0 && used >= target
 }
 
-fn compact_plan_delay_ms(elapsed_ms: u64) -> u64 {
-    COMPACT_MIN_PLAN_MS.max(elapsed_ms.saturating_mul(COMPACT_COST_MULTIPLIER))
+fn compact_plan_delay_ms(elapsed_ms: u64, empty_under_pressure: bool) -> u64 {
+    let minimum = if empty_under_pressure { COMPACT_EMPTY_PLAN_MS } else { COMPACT_MIN_PLAN_MS };
+    minimum.max(elapsed_ms.saturating_mul(COMPACT_COST_MULTIPLIER))
 }
 
 // The submission path must never wait for another planner. The sentinel also
@@ -5043,13 +5049,14 @@ fn compact_plan_delay_ms(elapsed_ms: u64) -> u64 {
 struct PlanPermit {
     began: Instant,
     pressure: bool,
+    empty_under_pressure: bool,
 }
 impl PlanPermit {
     fn claim(now: u64) -> Option<Self> {
         if !compact_claim_slot(&COMPACT_NEXT_PLAN_MS, now) {
             return None;
         }
-        Some(Self { began: Instant::now(), pressure: false })
+        Some(Self { began: Instant::now(), pressure: false, empty_under_pressure: false })
     }
 }
 impl Drop for PlanPermit {
@@ -5057,14 +5064,12 @@ impl Drop for PlanPermit {
         let elapsed = self.began.elapsed();
         let ms = elapsed.as_micros().div_ceil(1000).min(u64::MAX as u128) as u64;
         COMPACT_NEXT_PLAN_MS.store(
-            crate::host::now_ms().saturating_add(compact_plan_delay_ms(ms)).min(COMPACT_PLAN_BUSY - 1),
+            crate::host::now_ms().saturating_add(compact_plan_delay_ms(ms, self.empty_under_pressure)).min(COMPACT_PLAN_BUSY - 1),
             Relaxed,
         );
         record_compact_time(0, elapsed, self.pressure);
     }
 }
-const COMPACT_MAX_IN_FLIGHT_ITEMS: usize = 128;
-const COMPACT_MAX_IN_FLIGHT_BYTES: u64 = 16 << 20;
 const COMPACT_BACKOFF_SECS: u64 = 30;
 const COMPACT_LOG_INTERVAL_SECS: u64 = 10;
 
@@ -5220,6 +5225,37 @@ fn desc_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count)
 }
 
+#[derive(Default)]
+struct CompactBindings {
+    lingering: bool,
+    addrs: Vec<u64>,
+    slots: HashSet<u64>,
+}
+
+// Called with REGISTRY held. All refusal paths precede mutation; no rollback
+// can publish a replacement which has already been rejected.
+fn try_finish_relocation(item: &PendingRelocation) -> Option<u64> {
+    let mut guard = match item.hosted.made.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let cur = guard.as_mut()?.as_mut()?;
+    if item.hosted.write_gen.load(Relaxed) != item.write_gen
+        || item.hosted.queued.load(Relaxed) != 0
+        || !item.hosted.relocating.load(Relaxed)
+        || windows::core::Interface::as_raw(&cur.resource) != windows::core::Interface::as_raw(&item.old_tex)
+    {
+        return None;
+    }
+    let old_bytes = cur.bytes;
+    cur.resource = item.new_tex.clone();
+    cur.bytes = item.new_bytes;
+    cur.heap_id = item.new_heap_id;
+    cur.pool = item.new_pool;
+    Some(old_bytes)
+}
+
 /// Stage 2: swaps `Hosted` entries whose relocation GPU copies finished on or before `finished_sub`,
 /// updates staged/descriptor slots, and retires replaced resources cleanly.
 pub(crate) fn finish_compaction(finished_sub: u64) {
@@ -5250,87 +5286,54 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
     let mut moved_bytes = 0u64;
     let mut aborted = 0u64;
 
-    for item in ready {
-        item.hosted.relocating.store(false, Relaxed);
-        if item.hosted.write_gen.load(Relaxed) != item.write_gen || item.hosted.queued.load(Relaxed) != 0 {
-            crate::host::retire(item.new_tex);
-            aborted += 1;
-            continue;
-        }
-
-        let swapped_old_bytes = {
-            let mut guard = item.hosted.made.write().unwrap_or_else(|e| e.into_inner());
-            let still_matches = item.hosted.write_gen.load(Relaxed) == item.write_gen
-                && item.hosted.queued.load(Relaxed) == 0
-                && matches!(
-                    guard.as_ref().and_then(|o| o.as_ref()),
-                    Some(cur) if windows::core::Interface::as_raw(&cur.resource) == windows::core::Interface::as_raw(&item.old_tex)
-                );
-            if still_matches && let Some(Some(cur)) = guard.as_mut() {
-                let prev = (cur.bytes, cur.heap_id, cur.pool);
-                cur.resource = item.new_tex.clone();
-                cur.bytes = item.new_bytes;
-                cur.heap_id = item.new_heap_id;
-                cur.pool = item.new_pool;
-                Some((prev, cur.heap_id, cur.pool))
-            } else {
-                None
+    // The host serializes texture_send, including this finish stage and all
+    // planning/submission/commit work, with its submitted mutex.
+    // Registry readers decide which resource a descriptor names under this lock.
+    // Build the reverse lookup once, and never publish a resource which we
+    // already know has a lingering slot. Never wait for a made write lock
+    // while holding the registry; a busy texture can simply be retried later.
+    let mut lookups: HashMap<usize, CompactBindings> = ready.iter()
+        .map(|item| (Arc::as_ptr(&item.hosted) as usize, CompactBindings::default()))
+        .collect();
+    let mut old_sizes = Vec::with_capacity(ready.len());
+    with_registry(|r| {
+        for (_, h) in r.lingering.values() {
+            if let Some(b) = lookups.get_mut(&(Arc::as_ptr(h) as usize)) {
+                b.lingering = true;
             }
-        };
-
-        let Some(((old_bytes, old_heap_id, old_pool), cur_heap_id, cur_pool)) = swapped_old_bytes else {
-            crate::host::retire(item.new_tex);
-            aborted += 1;
-            continue;
-        };
-
-        let (addrs, slots, unsafe_lingering) = with_registry(|r| {
-            let lingering = r.lingering.values().any(|(_, h)| Arc::ptr_eq(h, &item.hosted));
-            let addrs: Vec<u64> = r
-                .entries
-                .iter()
-                .filter(|(_, e)| Arc::ptr_eq(&e.hosted, &item.hosted))
-                .map(|(&addr, _)| addr)
-                .collect();
-            let mut slot_set = HashSet::new();
-            for &addr in &addrs {
+        }
+        for (&addr, entry) in &r.entries {
+            if let Some(b) = lookups.get_mut(&(Arc::as_ptr(&entry.hosted) as usize)) {
+                b.addrs.push(addr);
                 if let Some(bound) = r.by_address.get(&addr) {
                     for (slot, h) in bound {
-                        if Arc::ptr_eq(h, &item.hosted) {
-                            slot_set.insert(*slot);
+                        if Arc::ptr_eq(h, &entry.hosted) {
+                            b.slots.insert(*slot);
                         }
                     }
                 }
             }
-            let slots: Vec<u64> = slot_set.into_iter().collect();
-            (addrs, slots, lingering)
-        });
-
-        if unsafe_lingering {
-            let reverted = {
-                let mut guard = item.hosted.made.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(Some(cur)) = guard.as_mut()
-                    && cur.heap_id == cur_heap_id
-                    && cur.pool == cur_pool
-                    && windows::core::Interface::as_raw(&cur.resource) == windows::core::Interface::as_raw(&item.new_tex)
-                {
-                    cur.resource = item.old_tex.clone();
-                    cur.bytes = old_bytes;
-                    cur.heap_id = old_heap_id;
-                    cur.pool = old_pool;
-                    true
-                } else {
-                    false
-                }
-            };
-            if reverted {
-                crate::host::retire(item.new_tex);
+        }
+        for item in &ready {
+            let key = Arc::as_ptr(&item.hosted) as usize;
+            let old_bytes = if lookups.get(&key).is_some_and(|b| !b.lingering) {
+                try_finish_relocation(item)
             } else {
-                crate::host::retire(item.old_tex);
-            }
+                None
+            };
+            old_sizes.push(old_bytes);
+        }
+    });
+
+    for (item, old_bytes) in ready.into_iter().zip(old_sizes) {
+        let Some(old_bytes) = old_bytes else {
+            item.hosted.relocating.store(false, Relaxed);
+            crate::host::retire(item.new_tex);
             aborted += 1;
             continue;
-        }
+        };
+        let key = Arc::as_ptr(&item.hosted) as usize;
+        let bindings = lookups.remove(&key).unwrap_or_default();
 
         if old_bytes != item.new_bytes {
             if item.new_bytes > old_bytes {
@@ -5346,13 +5349,14 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
             new_cls[1].fetch_add(item.new_bytes, Relaxed);
         }
 
-        for addr in addrs {
+        for addr in bindings.addrs {
             crate::descriptor::stage::changed(addr, addr + 1);
         }
-        for slot in slots {
+        for slot in bindings.slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
         crate::host::retire(item.old_tex);
+        item.hosted.relocating.store(false, Relaxed);
         moved += 1;
         moved_bytes += item.new_bytes;
     }
@@ -5368,7 +5372,7 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
 /// Stage 1: inspects sparse non-RT `texheap` heaps and allocates up to [`COMPACT_BATCH_MAX_COUNT`] /
 /// [`COMPACT_BATCH_MAX_BYTES`] destination textures inside denser existing heaps.
 pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
-    if !texheap_compact_enabled() {
+    if !texheap_compact_enabled() || COMPACT_PENDING_COUNT.load(Relaxed) != 0 {
         return Vec::new();
     }
     let Some(mut permit) = PlanPermit::claim(crate::host::now_ms()) else { return Vec::new() };
@@ -5377,7 +5381,9 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
         return Vec::new();
     }
     permit.pressure = true;
-    plan_compaction_under_pressure(number)
+    let batch = plan_compaction_under_pressure(number);
+    permit.empty_under_pressure = batch.is_empty();
+    batch
 }
 
 fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
@@ -5397,11 +5403,8 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
     }
 
     let (active_victim, backoff_heaps) = with_compact(|c| {
-        let in_flight_bytes: u64 = c.pending.iter().map(|p| p.new_bytes).sum();
-        if number < c.last_plan_sub.saturating_add(COMPACT_SUBMISSION_STRIDE)
-            || c.pending.len() >= COMPACT_MAX_IN_FLIGHT_ITEMS
-            || in_flight_bytes >= COMPACT_MAX_IN_FLIGHT_BYTES
-        {
+        // One batch at a time; don't refill the heap we are still evacuating.
+        if !compact_can_plan(number, c.last_plan_sub, c.pending.len()) {
             return (None, None);
         }
         c.last_plan_sub = number;
@@ -5422,7 +5425,6 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
 
     struct LiveEntry {
         hosted: Arc<Hosted>,
-        old_tex: ID3D12Resource,
         bytes: u64,
         heap_id: u64,
         pool: u8,
@@ -5433,7 +5435,7 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
     let entries: Vec<LiveEntry> = {
         // Only one planner can hold a snapshot. Let streaming workers register
         // new textures while we inspect it rather than holding their mutex
-        // across every resource read, COM clone and hash insertion.
+        // across every resource read and hash insertion.
         let mut snapshot = {
             let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
             live.prune_cursor = 0;
@@ -5453,8 +5455,8 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .and_then(|o| o.as_ref())
-                .map(|m| (m.resource.clone(), m.bytes, m.heap_id, m.pool));
-            if let Some((old_tex, bytes, heap_id, pool)) = meta
+                .map(|m| (m.bytes, m.heap_id, m.pool));
+            if let Some((bytes, heap_id, pool)) = meta
                 && heap_id != 0
                 && pool != 0xFF
             {
@@ -5464,7 +5466,6 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
                     || lingering_ptrs.contains(&ptr);
                 out.push(LiveEntry {
                     hosted,
-                    old_tex,
                     bytes,
                     heap_id,
                     pool,
@@ -5554,13 +5555,30 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         {
             break;
         }
+        // Only clone a COM resource for a selected, still matching victim entry.
+        // Revalidate the snapshot before allocating its destination.
+        let write_gen = entry.hosted.write_gen.load(Relaxed);
+        if !entry.hosted.ready() || entry.hosted.queued.load(Relaxed) != 0 {
+            continue;
+        }
+        let old_tex = {
+            let guard = match entry.hosted.made.try_read() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            guard.as_ref().and_then(|o| o.as_ref())
+                .filter(|m| m.heap_id == victim_heap && m.pool == victim_pool && m.bytes == entry.bytes)
+                .map(|m| m.resource.clone())
+        };
+        let Some(old_tex) = old_tex else { continue };
         let Some(placed) = crate::resource::relocate_placed_texture(&entry.hosted.title, victim_heap) else {
             hit_backoff = true;
             break;
         };
         // SAFETY: plain queries on live resources and device.
         let (old_desc, new_desc, new_bytes) = unsafe {
-            let old_desc = entry.old_tex.GetDesc();
+            let old_desc = old_tex.GetDesc();
             let new_desc = placed.resource.GetDesc();
             let new_bytes = host.device.GetResourceAllocationInfo(0, &[new_desc]).SizeInBytes;
             (old_desc, new_desc, new_bytes)
@@ -5570,12 +5588,17 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
             hit_backoff = true;
             break;
         }
-        entry.hosted.relocating.store(true, Relaxed);
-        let write_gen = entry.hosted.write_gen.load(Relaxed);
+        if entry.hosted.write_gen.load(Relaxed) != write_gen
+            || entry.hosted.queued.load(Relaxed) != 0
+            || entry.hosted.relocating.swap(true, Relaxed)
+        {
+            crate::host::retire(placed.resource);
+            continue;
+        }
         batch_bytes += entry.bytes;
         batch.push(RelocationCopy {
             hosted: entry.hosted,
-            old_tex: entry.old_tex,
+            old_tex,
             new_tex: placed.resource,
             new_bytes,
             new_heap_id: placed.heap_id,
@@ -5651,9 +5674,17 @@ mod compact_tests {
         COMPACT_POOL_HIGH_FREE_BYTES, COMPACT_POOL_MIN_FREE_BYTES, COMPACT_VICTIM_MAX_LIVE_BYTES,
         COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live, select_victim_heap,
         compact_under_pressure, compact_plan_delay_ms, COMPACT_MIN_PLAN_MS,
-        compact_claim_slot, COMPACT_PLAN_BUSY, LiveHosted,
+        compact_claim_slot, compact_can_plan, COMPACT_PLAN_BUSY, LiveHosted,
     };
     use std::sync::{Weak, atomic::{AtomicU64, Ordering::Relaxed}};
+
+    #[test]
+    fn planning_waits_until_previous_batch_is_finished() {
+        assert!(!compact_can_plan(200, 100, 1));
+        assert!(!compact_can_plan(103, 100, 0));
+        assert!(compact_can_plan(104, 100, 0));
+        assert!(compact_can_plan(200, 100, 0));
+    }
 
     #[test]
     fn planner_slot_is_exclusive_and_respects_cooldown() {
@@ -5689,10 +5720,13 @@ mod compact_tests {
         assert!(!compact_under_pressure(999, 1000));
         assert!(compact_under_pressure(1000, 1000));
         assert!(compact_under_pressure(1001, 1000));
-        assert_eq!(compact_plan_delay_ms(0), COMPACT_MIN_PLAN_MS);
-        assert_eq!(compact_plan_delay_ms(5), COMPACT_MIN_PLAN_MS);
-        assert_eq!(compact_plan_delay_ms(20), 1000);
-        assert_eq!(compact_plan_delay_ms(80), 4000);
+        assert_eq!(compact_plan_delay_ms(0, false), COMPACT_MIN_PLAN_MS);
+        assert_eq!(compact_plan_delay_ms(5, false), COMPACT_MIN_PLAN_MS);
+        assert_eq!(compact_plan_delay_ms(20, false), 1000);
+        assert_eq!(compact_plan_delay_ms(80, false), 4000);
+        assert_eq!(compact_plan_delay_ms(1, true), 2000);
+        assert_eq!(compact_plan_delay_ms(20, true), 2000);
+        assert_eq!(compact_plan_delay_ms(80, true), 4000);
     }
 
     #[test]
