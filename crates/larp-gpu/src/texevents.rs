@@ -642,21 +642,21 @@ impl Hosted {
             return opt.as_ref().map(|m| m.resource.clone());
         }
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let Some(host) = crate::host::host() else {
+        if crate::host::host().is_none() {
             *guard = Some(None);
             return None;
-        };
+        }
         let Some(placed) = crate::resource::placed_host_texture(&self.title) else {
             NOT_MADE.fetch_add(1, Relaxed);
             *guard = Some(None);
             return None;
         };
+        // The shim already obtained the exact allocation size. Avoid another
+        // driver allocation-info query on every streamed texture creation.
+        let bytes = placed.bytes;
         let texture = placed.resource;
-        // SAFETY: plain queries on a live resource and device.
-        let (made, bytes) = unsafe {
-            let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-        };
+        // SAFETY: plain query on a live resource.
+        let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).
         let d = &self.desc;
         let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -5022,6 +5022,7 @@ const COMPACT_MIN_PLAN_MS: u64 = 250;
 const COMPACT_EMPTY_PLAN_MS: u64 = 2000;
 const COMPACT_PLAN_BUSY: u64 = u64::MAX;
 const COMPACT_COST_MULTIPLIER: u64 = 50;
+const COMPACT_PUBLISH_TIMEOUT_MS: u64 = 2000;
 static COMPACT_NEXT_PLAN_MS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_PENDING_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -5037,6 +5038,22 @@ fn compact_can_plan(number: u64, last_plan_sub: u64, pending_count: usize) -> bo
 
 fn compact_under_pressure(used: u64, target: u64) -> bool {
     target != 0 && used >= target
+}
+
+// Copy completion alone does not permit rewriting shader-visible slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactPublication { Defer, Publish, Discard }
+
+fn compact_publication(copy_sub: u64, finished: u64, last_started: u64, age_ms: u64) -> CompactPublication {
+    if finished < copy_sub {
+        CompactPublication::Defer
+    } else if finished >= last_started {
+        CompactPublication::Publish
+    } else if age_ms >= COMPACT_PUBLISH_TIMEOUT_MS {
+        CompactPublication::Discard
+    } else {
+        CompactPublication::Defer
+    }
 }
 
 fn compact_plan_delay_ms(elapsed_ms: u64, empty_under_pressure: bool) -> u64 {
@@ -5113,6 +5130,7 @@ struct PendingRelocation {
     new_heap_id: u64,
     new_pool: u8,
     copy_sub: u64,
+    queued_at_ms: u64,
     write_gen: u64,
 }
 
@@ -5127,6 +5145,8 @@ struct CompactState {
     total_moved: u64,
     total_moved_bytes: u64,
     total_aborted: u64,
+    publication_timeouts: u64,
+    placement_rejections: u64,
     heaps_emptied: u64,
     timing: [CompactTiming; 3],
 }
@@ -5171,8 +5191,17 @@ pub(crate) struct CompactSubmitTimer(Instant);
 impl CompactSubmitTimer {
     pub(crate) fn start() -> Self { Self(Instant::now()) }
 }
+fn compact_extend_cooldown(elapsed: Duration, empty: bool) {
+    let ms = elapsed.as_micros().div_ceil(1000).min(u64::MAX as u128) as u64;
+    let until = crate::host::now_ms().saturating_add(compact_plan_delay_ms(ms, empty)).min(COMPACT_PLAN_BUSY - 1);
+    COMPACT_NEXT_PLAN_MS.fetch_max(until, Relaxed);
+}
 impl Drop for CompactSubmitTimer {
-    fn drop(&mut self) { record_compact_time(2, self.0.elapsed(), false); }
+    fn drop(&mut self) {
+        let elapsed = self.0.elapsed();
+        compact_extend_cooldown(elapsed, false);
+        record_compact_time(2, elapsed, false);
+    }
 }
 
 static COMPACT: Mutex<Option<CompactState>> = Mutex::new(None);
@@ -5221,8 +5250,8 @@ fn select_victim_heap(
 }
 
 fn desc_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
-    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count)
-        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count)
+    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Alignment, a.Layout, a.Flags)
+        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Alignment, b.Layout, b.Flags)
 }
 
 #[derive(Default)]
@@ -5256,27 +5285,48 @@ fn try_finish_relocation(item: &PendingRelocation) -> Option<u64> {
     Some(old_bytes)
 }
 
-/// Stage 2: swaps `Hosted` entries whose relocation GPU copies finished on or before `finished_sub`,
-/// updates staged/descriptor slots, and retires replaced resources cleanly.
-pub(crate) fn finish_compaction(finished_sub: u64) {
+/// Stage 2: only publish at a naturally quiescent submission boundary.
+/// Caller holds the submission mutex, before preparing the next lists.
+pub(crate) fn finish_compaction() {
     if COMPACT_PENDING_COUNT.load(Relaxed) == 0 {
         return;
     }
-    let ready: Vec<PendingRelocation> = with_compact(|c| {
+    let finished_sub = crate::host::finished();
+    let last_started = crate::host::started();
+    let now = crate::host::now_ms();
+    let (ready, discarded) = with_compact(|c| {
         let mut out = Vec::new();
+        let mut discarded = Vec::new();
         let mut i = 0;
         while i < c.pending.len() {
-            if c.pending[i].copy_sub <= finished_sub {
-                if let Some(item) = c.pending.swap_remove_front(i) {
-                    out.push(item);
+            let item = &c.pending[i];
+            match compact_publication(item.copy_sub, finished_sub, last_started, now.saturating_sub(item.queued_at_ms)) {
+                CompactPublication::Defer => i += 1,
+                CompactPublication::Publish => {
+                    if let Some(item) = c.pending.swap_remove_front(i) { out.push(item); }
                 }
-            } else {
-                i += 1;
+                CompactPublication::Discard => {
+                    if let Some(item) = c.pending.swap_remove_front(i) { discarded.push(item); }
+                }
             }
         }
         COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
-        out
+        (out, discarded)
     });
+    if !discarded.is_empty() {
+        let count = discarded.len() as u64;
+        for item in discarded {
+            item.hosted.relocating.store(false, Relaxed);
+            crate::host::retire(item.new_tex);
+        }
+        let total = with_compact(|c| {
+            c.total_aborted += count;
+            c.publication_timeouts += count;
+            c.publication_timeouts
+        });
+        compact_extend_cooldown(Duration::ZERO, true);
+        tracing::info!(count, total, "texheap compact: discarded completed copies; no safe publication window");
+    }
     if ready.is_empty() {
         return;
     }
@@ -5366,7 +5416,9 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
         c.total_moved_bytes += moved_bytes;
         c.total_aborted += aborted;
     });
-    record_compact_time(1, began.elapsed(), false);
+    let elapsed = began.elapsed();
+    compact_extend_cooldown(elapsed, false);
+    record_compact_time(1, elapsed, false);
 }
 
 /// Stage 1: inspects sparse non-RT `texheap` heaps and allocates up to [`COMPACT_BATCH_MAX_COUNT`] /
@@ -5381,6 +5433,10 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
         return Vec::new();
     }
     permit.pressure = true;
+    // Do not add relocation work while earlier submissions are backed up.
+    if crate::host::finished() < number.saturating_sub(1) {
+        return Vec::new();
+    }
     let batch = plan_compaction_under_pressure(number);
     permit.empty_under_pressure = batch.is_empty();
     batch
@@ -5432,6 +5488,7 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         skip_now: bool,
     }
 
+    let mut skipped_busy = 0u64;
     let entries: Vec<LiveEntry> = {
         // Only one planner can hold a snapshot. Let streaming workers register
         // new textures while we inspect it rather than holding their mutex
@@ -5449,18 +5506,22 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
             if !seen_ptrs.insert(ptr) {
                 return false;
             }
-            let meta = hosted
-                .made
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|o| o.as_ref())
-                .map(|m| (m.bytes, m.heap_id, m.pool));
+            // Never wait on a streaming worker. Actual occupancy is
+            // independently validated for the selected source.
+            let meta = match hosted.made.try_read() {
+                Ok(g) => g.as_ref().and_then(|o| o.as_ref()).map(|m| (m.bytes, m.heap_id, m.pool)),
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner()
+                    .as_ref().and_then(|o| o.as_ref()).map(|m| (m.bytes, m.heap_id, m.pool)),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    skipped_busy += 1;
+                    return true;
+                }
+            };
             if let Some((bytes, heap_id, pool)) = meta
                 && heap_id != 0
                 && pool != 0xFF
             {
-                let permanent_pin = hosted.rest != SHADER_READ;
+                let permanent_pin = hosted.rest != SHADER_READ || bytes > COMPACT_BATCH_MAX_BYTES;
                 let skip_now = !hosted.ready()
                     || hosted.queued.load(Relaxed) != 0
                     || lingering_ptrs.contains(&ptr);
@@ -5516,7 +5577,8 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
         .map(|(&heap_id, g)| (g.pool, heap_id, g.live_bytes, g.has_unmovable || g.movable_count == 0))
         .collect();
     let victim = select_victim_heap(&summary, active_victim, max_live_by_pool);
-    let emptied_prev = active_victim.is_some_and(|(_, ah)| !by_heap.contains_key(&ah));
+    // A missed metadata lock cannot prove an earlier heap became empty.
+    let emptied_prev = skipped_busy == 0 && active_victim.is_some_and(|(_, ah)| !by_heap.contains_key(&ah));
 
     let Some((victim_pool, victim_heap)) = victim else {
         with_compact(|c| {
@@ -5542,6 +5604,8 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
     } else {
         COMPACT_BATCH_MAX_COUNT
     };
+    let expected_live = group.live_bytes;
+    let expected_count = group.entries.len() as u64;
     let mut batch = Vec::new();
     let mut batch_bytes = 0u64;
     let mut hit_backoff = false;
@@ -5551,7 +5615,7 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
             continue;
         }
         if batch.len() >= max_batch_count
-            || (!batch.is_empty() && batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES)
+            || batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES
         {
             break;
         }
@@ -5572,18 +5636,18 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
                 .map(|m| m.resource.clone())
         };
         let Some(old_tex) = old_tex else { continue };
-        let Some(placed) = crate::resource::relocate_placed_texture(&entry.hosted.title, victim_heap) else {
+        let Some(placed) = crate::texheap::relocate(
+            host, &old_tex, victim_heap, victim_pool, entry.bytes, expected_live, expected_count,
+        ) else {
             hit_backoff = true;
             break;
         };
-        // SAFETY: plain queries on live resources and device.
-        let (old_desc, new_desc, new_bytes) = unsafe {
-            let old_desc = old_tex.GetDesc();
-            let new_desc = placed.resource.GetDesc();
-            let new_bytes = host.device.GetResourceAllocationInfo(0, &[new_desc]).SizeInBytes;
-            (old_desc, new_desc, new_bytes)
-        };
-        if !desc_compatible(&old_desc, &new_desc) {
+        // The shim checks real occupancy before creating a resource and
+        // preserves the actual allocation size, alignment and pool.
+        let new_bytes = placed.bytes;
+        // SAFETY: plain queries on live resources.
+        let (old_desc, new_desc) = unsafe { (old_tex.GetDesc(), placed.resource.GetDesc()) };
+        if placed.pool != victim_pool || new_bytes != entry.bytes || !desc_compatible(&old_desc, &new_desc) {
             crate::host::retire(placed.resource);
             hit_backoff = true;
             break;
@@ -5609,6 +5673,7 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
 
     if hit_backoff {
         with_compact(|c| {
+            c.placement_rejections += 1;
             c.backoff.insert(victim_heap, Instant::now() + Duration::from_secs(COMPACT_BACKOFF_SECS));
             if c.active_victim == Some((victim_pool, victim_heap)) {
                 c.active_victim = None;
@@ -5617,7 +5682,7 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
     }
 
     with_compact(|c| {
-        let should_log = (c.total_moved > c.last_logged_moved
+        let should_log = ((c.total_moved > c.last_logged_moved || hit_backoff)
             && c.last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS)))
             || (emptied_prev && c.total_moved > 0);
         if should_log {
@@ -5628,10 +5693,15 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
                 moved = c.total_moved,
                 moved_mb = mb(c.total_moved_bytes),
                 aborted = c.total_aborted,
+                publication_timeouts = c.publication_timeouts,
+                placement_rejections = c.placement_rejections,
+                skipped_busy_metadata = skipped_busy,
                 heaps_emptied = c.heaps_emptied,
                 pool0_blocks = pool_stats[0].blocks,
+                pool0_block_mb = mb(pool_stats[0].block_bytes),
                 pool0_free_mb = mb(pool_stats[0].block_bytes.saturating_sub(pool_stats[0].alloc_bytes)),
                 pool2_blocks = pool_stats[2].blocks,
+                pool2_block_mb = mb(pool_stats[2].block_bytes),
                 pool2_free_mb = mb(pool_stats[2].block_bytes.saturating_sub(pool_stats[2].alloc_bytes)),
                 texheap_all_mb = mb(all),
                 texheap_free_mb = mb(all.saturating_sub(taken)),
@@ -5654,6 +5724,7 @@ pub(crate) fn commit_compaction(number: u64, copies: Vec<RelocationCopy>) {
                 new_heap_id: item.new_heap_id,
                 new_pool: item.new_pool,
                 copy_sub: number,
+                queued_at_ms: crate::host::now_ms(),
                 write_gen: item.write_gen,
             });
         }
@@ -5677,6 +5748,17 @@ mod compact_tests {
         compact_claim_slot, compact_can_plan, COMPACT_PLAN_BUSY, LiveHosted,
     };
     use std::sync::{Weak, atomic::{AtomicU64, Ordering::Relaxed}};
+
+    #[test]
+    fn relocation_publication_waits_for_all_earlier_readers_without_blocking() {
+        use super::{compact_publication, CompactPublication::*, COMPACT_PUBLISH_TIMEOUT_MS};
+        assert_eq!(compact_publication(100, 99, 102, 3000), Defer);
+        assert_eq!(compact_publication(100, 100, 102, 100), Defer);
+        assert_eq!(compact_publication(100, 101, 102, 100), Defer);
+        assert_eq!(compact_publication(100, 102, 102, 100), Publish);
+        assert_eq!(compact_publication(100, 100, 102, COMPACT_PUBLISH_TIMEOUT_MS), Discard);
+        assert_eq!(compact_publication(100, 102, 102, COMPACT_PUBLISH_TIMEOUT_MS), Publish);
+    }
 
     #[test]
     fn planning_waits_until_previous_batch_is_finished() {

@@ -741,13 +741,14 @@ enum BudgetedWait {
 static ASYNC_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether non-lasting graphics pipelines compile asynchronously in play
-/// without blocking the title thread (`LARP_PIPELINE_ASYNC`, default `1`).
+/// without blocking the title thread (`LARP_PIPELINE_ASYNC=1`, opt-in).
+/// Default to the original wait policy: unknown one-shot draws are not safe to skip.
 fn pipeline_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let enabled = !matches!(
+        let enabled = matches!(
             std::env::var("LARP_PIPELINE_ASYNC").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-            Some("0" | "false" | "off")
+            Some("1" | "true" | "on")
         );
         tracing::info!(
             enabled,

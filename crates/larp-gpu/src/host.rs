@@ -8691,11 +8691,9 @@ impl Host {
         }
     }
 
-    /// Runs incremental `texheap` compaction: retires/swaps completed GPU
-    /// copies first, then records up to a small byte/count budget of new
-    /// `CopyResource` evacuations out of the sparsest non-RT 64 MiB heap.
+    /// Records a small byte/count budget of new CopyResource evacuations.
+    /// Completed copies publish separately before submission preparation.
     fn texheap_compact(&self, number: u64) {
-        crate::texevents::finish_compaction(finished());
         let copies = crate::texevents::plan_compaction(number);
         if copies.is_empty() {
             return;
@@ -11108,6 +11106,9 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        // Under the submission mutex, before the next lists are prepared.
+        // Never settle the GPU solely for relocation publication.
+        crate::texevents::finish_compaction();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.

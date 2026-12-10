@@ -239,64 +239,77 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how, out_heap_id, out_pool);
 }
 
-// Allocates a destination texture for compaction strictly inside existing non-RT pool heaps
-// (`ALLOCATION_FLAG_NEVER_ALLOCATE`) and refuses if placed back on `avoid_heap`.
-extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+// Only used by the pressure-driven relocation path. It reads the real
+// D3D12MA block occupancy, including allocations not tracked by Hosted.
+extern "C" BOOL larp_d3d12ma_piece_stats(ID3D12Resource* texture, UINT64* out);
+
+// A move stays in the source pool, uses an existing block, and must land
+// in a strictly fuller block BEFORE creating the destination resource.
+// Use the original D3D12 description (including 4 KiB alignment).
+extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* source,
                                             D3D12_RESOURCE_STATES state, UINT64 avoid_heap,
+                                            UINT32 source_pool, UINT64 source_bytes, UINT64 expected_live, UINT64 expected_count,
                                             ID3D12Resource** texture, UINT64* bytes,
                                             UINT64* out_heap_id, UINT32* out_pool) {
     *texture = nullptr;
     if (bytes) *bytes = 0;
     if (out_heap_id) *out_heap_id = 0;
     if (out_pool) *out_pool = 0xFF;
-    if (heaps->split || asked->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+    if (heaps->split || !source || (source_pool != 0 && source_pool != 2)) return E_INVALIDARG;
+
+    UINT64 src[5] = {};
+    if (!larp_d3d12ma_piece_stats(source, src) || src[0] != avoid_heap || src[1] != source_bytes ||
+        src[2] != heaps->block || src[3] != expected_live || src[4] != expected_count ||
+        source_bytes == 0 || src[3] > src[2] || src[1] > src[3]) return E_ABORT;
+
+#if defined(_MSC_VER) || !defined(_WIN32)
+    const D3D12_RESOURCE_DESC desc = source->GetDesc();
+#else
+    D3D12_RESOURCE_DESC desc;
+    source->GetDesc(&desc);
+#endif
+    if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         return E_INVALIDARG;
-    }
-    D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    bool on_small = on_4k(device, &desc, &info);
-    if (info.SizeInBytes > heaps->block) {
-        return E_OUTOFMEMORY;
-    }
+    const auto info = allocation_info(device, &desc);
+    if (info.SizeInBytes != source_bytes || info.SizeInBytes > heaps->block ||
+        (source_pool == 2) != (info.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)) return E_ABORT;
 
-    auto try_pool = [&](bool use_small, const D3D12_RESOURCE_DESC& d, const D3D12_RESOURCE_ALLOCATION_INFO& inf) -> HRESULT {
-        const UINT32 pool_idx = use_small ? 2u : 0u;
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool_idx];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        D3D12MA::Allocation* piece = nullptr;
-        HRESULT hr = heaps->allocator->AllocateMemory(&in, &inf, &piece);
-        if (FAILED(hr)) return hr;
-        ID3D12Heap* const heap = piece->GetHeap();
-        const UINT64 got_heap = reinterpret_cast<UINT64>(heap);
-        if (got_heap == 0 || got_heap == avoid_heap) {
-            piece->Release();
-            return E_FAIL;
-        }
-        ID3D12Resource* res = nullptr;
-        hr = device->CreatePlacedResource(heap, piece->GetOffset(), &d, state, nullptr, IID_PPV_ARGS(&res));
-        if (SUCCEEDED(hr)) hr = res->SetPrivateDataInterface(PIECE, piece);
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[source_pool];
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    if (FAILED(hr)) return hr;
+    ID3D12Heap* const heap = piece->GetHeap();
+    const UINT64 got_heap = reinterpret_cast<UINT64>(heap);
+    D3D12MA::Statistics dst = {};
+    // The destination statistics include the just-reserved piece. Subtract
+    // it so a move cannot make an equally sparse destination appear fuller.
+    // Recheck the source too; a streaming worker may have changed occupancy.
+    const bool profitable = got_heap != 0 && got_heap != avoid_heap &&
+        piece->GetContainingBlockStatistics(&dst) && dst.BlockBytes == src[2] &&
+        dst.AllocationBytes <= dst.BlockBytes && dst.AllocationBytes >= source_bytes &&
+        larp_d3d12ma_piece_stats(source, src) && src[0] == avoid_heap &&
+        src[2] == heaps->block && src[3] == expected_live && src[4] == expected_count &&
+        dst.AllocationBytes - source_bytes > src[3];
+    if (!profitable) {
         piece->Release();
-        if (FAILED(hr)) {
-            if (res) res->Release();
-            return hr;
-        }
-        *texture = res;
-        if (bytes) *bytes = inf.SizeInBytes;
-        if (out_heap_id) *out_heap_id = got_heap;
-        if (out_pool) *out_pool = pool_idx;
-        return S_OK;
-    };
-
-    if (on_small) {
-        if (SUCCEEDED(try_pool(true, desc, info))) {
-            return S_OK;
-        }
-        desc.Alignment = 0;
+        return E_ABORT;
     }
-    return try_pool(false, desc, whole);
+
+    ID3D12Resource* res = nullptr;
+    hr = device->CreatePlacedResource(heap, piece->GetOffset(), &desc, state, nullptr, IID_PPV_ARGS(&res));
+    if (SUCCEEDED(hr)) hr = res->SetPrivateDataInterface(PIECE, piece);
+    piece->Release();
+    if (FAILED(hr)) {
+        if (res) res->Release();
+        return hr;
+    }
+    *texture = res;
+    if (bytes) *bytes = info.SizeInBytes;
+    if (out_heap_id) *out_heap_id = got_heap;
+    if (out_pool) *out_pool = source_pool;
+    return S_OK;
 }
 
 // Per-pool D3D12MA statistics for compaction decisions and diagnostics.

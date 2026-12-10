@@ -2383,7 +2383,7 @@ fn host_texture(
     // heap that stays (`crate::texheap`), not a committed texture of its
     // own, which the title's streaming would make by the thousand a second.
     let Some(title) = title else {
-        let placed = placed_in_texheap(desc, state, None)?;
+        let placed = placed_in_texheap(desc, state)?;
         return Some((placed.resource, Box::default()));
     };
     let device = host.device10()?;
@@ -3208,7 +3208,6 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 fn placed_in_texheap(
     desc: &ResourceDesc,
     state: u32,
-    avoid_heap: Option<u64>,
 ) -> Option<crate::texheap::PlacedTexture> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
     if desc.dimension == BUFFER {
@@ -3218,10 +3217,7 @@ fn placed_in_texheap(
     let host = crate::host::host()?;
     let d = host_desc(desc);
     let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-    let placed = match avoid_heap {
-        None => crate::texheap::texture(host, (&raw const d).cast(), state)?,
-        Some(avoid) => crate::texheap::relocate(host, (&raw const d).cast(), state, avoid)?,
-    };
+    let placed = crate::texheap::texture(host, (&raw const d).cast(), state)?;
     crate::host::name(&placed.resource, || {
         format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
     });
@@ -3235,15 +3231,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<crate::texheap::Pl
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    placed_in_texheap(&d, COPY_DEST, None)
-}
-
-/// Allocates a relocation destination texture in `texheap`, avoiding `avoid_heap` and never growing.
-pub(crate) fn relocate_placed_texture(desc: &[u32; 14], avoid_heap: u64) -> Option<crate::texheap::PlacedTexture> {
-    const COPY_DEST: u32 = 0x400;
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    placed_in_texheap(&d, COPY_DEST, Some(avoid_heap))
+    placed_in_texheap(&d, COPY_DEST)
 }
 
 /// Textures the title placed in its own memory and views without a

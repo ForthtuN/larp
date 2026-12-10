@@ -72,9 +72,13 @@ unsafe extern "C" {
     fn larp_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
-        desc: *const D3D12_RESOURCE_DESC,
+        source: *mut c_void,
         state: i32,
         avoid_heap: u64,
+        source_pool: u32,
+        source_bytes: u64,
+        expected_live: u64,
+        expected_count: u64,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         heap_id: *mut u64,
@@ -120,6 +124,7 @@ pub(crate) fn piece_stats(texture: &ID3D12Resource) -> Option<PieceStats> {
 /// A host texture placed in [`BLOCK`] heaps, together with the D3D12 heap identity and pool index.
 pub(crate) struct PlacedTexture {
     pub(crate) resource: ID3D12Resource,
+    pub(crate) bytes: u64,
     pub(crate) heap_id: u64,
     pub(crate) pool: u8,
 }
@@ -315,29 +320,38 @@ pub(crate) fn texture(
     // SAFETY: a reference the call gave us.
     Some(PlacedTexture {
         resource: unsafe { ID3D12Resource::from_raw(texture) },
+        bytes,
         heap_id,
         pool: pool.min(0xFF) as u8,
     })
 }
 
-/// Places a relocation target texture strictly into existing pool heaps while excluding `avoid_heap`.
+/// Copies the source allocation's exact description into a denser existing
+/// heap of the same pool. No new heap, no cross-pool fallback.
 pub(crate) fn relocate(
     host: &crate::host::Host,
-    desc: *const D3D12_RESOURCE_DESC,
-    state: D3D12_RESOURCE_STATES,
+    source: &ID3D12Resource,
     avoid_heap: u64,
+    source_pool: u8,
+    source_bytes: u64,
+    expected_live: u64,
+    expected_count: u64,
 ) -> Option<PlacedTexture> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut heap_id, mut pool) = (0u64, 0u64, 0xFFu32);
-    // SAFETY: the allocator and the device are live; `desc` and out pointers are valid.
+    // SAFETY: live source, allocator and device; writable out pointers.
     let made = unsafe {
         larp_d3d12ma_relocate(
             allocator.0,
             host.device.as_raw(),
-            desc,
-            state.0,
+            source.as_raw(),
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
             avoid_heap,
+            u32::from(source_pool),
+            source_bytes,
+            expected_live,
+            expected_count,
             &mut texture,
             &mut bytes,
             &mut heap_id,
@@ -347,12 +361,11 @@ pub(crate) fn relocate(
     if made.is_err() || texture.is_null() {
         return None;
     }
-    // SAFETY: a reference returned by `larp_d3d12ma_relocate`.
-    Some(PlacedTexture {
-        resource: unsafe { ID3D12Resource::from_raw(texture) },
-        heap_id,
-        pool: pool.min(0xFF) as u8,
-    })
+    // SAFETY: a reference returned by the relocation shim.
+    let resource = unsafe { ID3D12Resource::from_raw(texture) };
+    crate::host::name(&resource, || "compacted placed texture".to_string());
+    crate::host::note_texture("placed texture", &resource);
+    Some(PlacedTexture { resource, bytes, heap_id, pool: pool.min(0xFF) as u8 })
 }
 
 /// Per-pool statistics for pools `[0]` (non-RT), `[1]` (RT/DS), and `[2]` (4 KiB small).
@@ -686,6 +699,69 @@ mod tests {
     /// pools of one block size: every texture that is not a target nor on
     /// 4 KiB in pool 0 up to a block, a heap of its own above, and pools 3
     /// and 4 never made.
+    #[test]
+    fn shim_relocation_refuses_stale_or_unprofitable_placements_without_growth() {
+        let mut shim = Shim::new(8 * MIB, false);
+        let desc = texture(512, 512, 1, false);
+        for _ in 0..9 {
+            let placed = shim.place(&desc, true).expect("one MiB texture");
+            assert_eq!(placed.pool, Some(0));
+            assert_eq!(placed.bytes, MIB);
+        }
+        let dense_heap = super::piece_stats(&shim.kept[0]).unwrap().heap;
+        let source = shim.kept.last().unwrap().clone();
+        let stats = super::piece_stats(&source).unwrap();
+        assert_ne!(dense_heap, stats.heap);
+        assert_eq!(stats.allocated, MIB);
+        assert_eq!(shim.pool(0)[0], 2);
+
+        let attempt = |pool: u32, live: u64, count: u64| {
+            let mut raw = std::ptr::null_mut();
+            let (mut bytes, mut heap, mut landed) = (0u64, 0u64, 0xFFu32);
+            // SAFETY: real WARP device, live source and allocator, valid out pointers.
+            let hr = unsafe {
+                super::larp_d3d12ma_relocate(
+                    shim.heaps, shim.device.as_raw(), source.as_raw(),
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
+                    stats.heap, pool, stats.bytes, live, count,
+                    &mut raw, &mut bytes, &mut heap, &mut landed,
+                )
+            };
+            if hr.is_err() {
+                assert!(raw.is_null());
+                return Err(hr);
+            }
+            assert!(!raw.is_null());
+            Ok((unsafe { ID3D12Resource::from_raw(raw) }, bytes, heap, landed))
+        };
+        // Full destination and only the sparse source has room.
+        assert!(attempt(0, stats.allocated, stats.count).is_err());
+        assert!(attempt(2, stats.allocated, stats.count).is_err());
+        assert!(attempt(0, stats.allocated, stats.count + 1).is_err());
+        assert_eq!(shim.pool(0)[0], 2);
+        // Release one texture in the fuller block. It now has exactly room
+        // for the original source allocation, without growing either pool.
+        shim.kept.remove(0);
+        let mut raw = std::ptr::null_mut();
+        let (mut bytes, mut heap, mut landed) = (0u64, 0u64, 0xFFu32);
+        let hr = unsafe {
+            super::larp_d3d12ma_relocate(
+                shim.heaps, shim.device.as_raw(), source.as_raw(),
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
+                stats.heap, 0, stats.bytes, stats.allocated, stats.count,
+                &mut raw, &mut bytes, &mut heap, &mut landed,
+            )
+        };
+        hr.ok().expect("relocate into the fuller existing block");
+        assert!(!raw.is_null());
+        let target = unsafe { ID3D12Resource::from_raw(raw) };
+        assert_eq!((bytes, heap, landed), (MIB, dense_heap, 0));
+        assert_eq!(shim.pool(0)[0], 2);
+        assert_eq!(super::piece_stats(&target).unwrap().allocated, 8 * MIB);
+        drop(target);
+        drop(source);
+    }
+
     #[test]
     fn shim_piece_stats_describe_the_containing_heap() {
         let mut shim = Shim::new(BLOCK, false);
