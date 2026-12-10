@@ -481,10 +481,39 @@ unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
 
-static LIVE_HOSTED: Mutex<Vec<Weak<Hosted>>> = Mutex::new(Vec::new());
+// Prune the weak registry incrementally even without VRAM pressure.
+struct LiveHosted {
+    entries: Vec<Weak<Hosted>>,
+    prune_cursor: usize,
+}
+
+impl LiveHosted {
+    fn prune_some(&mut self, count: usize) {
+        for _ in 0..count.min(self.entries.len()) {
+            if self.entries.is_empty() {
+                self.prune_cursor = 0;
+                break;
+            }
+            self.prune_cursor %= self.entries.len();
+            if self.entries[self.prune_cursor].strong_count() == 0 {
+                self.entries.swap_remove(self.prune_cursor);
+            } else {
+                self.prune_cursor += 1;
+            }
+        }
+    }
+}
+
+static LIVE_HOSTED: Mutex<LiveHosted> = Mutex::new(LiveHosted {
+    entries: Vec::new(), prune_cursor: 0,
+});
 
 fn register_live(h: &Arc<Hosted>) -> Arc<Hosted> {
-    LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(h));
+    if texheap_compact_enabled() {
+        let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+        live.prune_some(4);
+        live.entries.push(Arc::downgrade(h));
+    }
     h.clone()
 }
 
@@ -4986,8 +5015,54 @@ const COMPACT_VICTIM_MAX_LIVE_BYTES: u64 = 24 << 20;
 const COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK: u64 = 32 << 20;
 const COMPACT_BATCH_MAX_BYTES: u64 = 4 << 20;
 const COMPACT_BATCH_MAX_COUNT: usize = 8;
-const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 64;
+const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 16;
 const COMPACT_SUBMISSION_STRIDE: u64 = 4;
+// Real-time gate, before querying DXGI/D3D12MA or walking the live registry.
+const COMPACT_MIN_PLAN_MS: u64 = 250;
+const COMPACT_PLAN_BUSY: u64 = u64::MAX;
+const COMPACT_COST_MULTIPLIER: u64 = 50;
+static COMPACT_NEXT_PLAN_MS: AtomicU64 = AtomicU64::new(0);
+static COMPACT_PENDING_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn compact_claim_slot(next_plan: &AtomicU64, now: u64) -> bool {
+    let next = next_plan.load(Relaxed);
+    next != COMPACT_PLAN_BUSY && now >= next
+        && next_plan.compare_exchange(next, COMPACT_PLAN_BUSY, Relaxed, Relaxed).is_ok()
+}
+
+fn compact_under_pressure(used: u64, target: u64) -> bool {
+    target != 0 && used >= target
+}
+
+fn compact_plan_delay_ms(elapsed_ms: u64) -> u64 {
+    COMPACT_MIN_PLAN_MS.max(elapsed_ms.saturating_mul(COMPACT_COST_MULTIPLIER))
+}
+
+// The submission path must never wait for another planner. The sentinel also
+// prevents overlapping attempts when a single scan takes longer than its period.
+struct PlanPermit {
+    began: Instant,
+    pressure: bool,
+}
+impl PlanPermit {
+    fn claim(now: u64) -> Option<Self> {
+        if !compact_claim_slot(&COMPACT_NEXT_PLAN_MS, now) {
+            return None;
+        }
+        Some(Self { began: Instant::now(), pressure: false })
+    }
+}
+impl Drop for PlanPermit {
+    fn drop(&mut self) {
+        let elapsed = self.began.elapsed();
+        let ms = elapsed.as_micros().div_ceil(1000).min(u64::MAX as u128) as u64;
+        COMPACT_NEXT_PLAN_MS.store(
+            crate::host::now_ms().saturating_add(compact_plan_delay_ms(ms)).min(COMPACT_PLAN_BUSY - 1),
+            Relaxed,
+        );
+        record_compact_time(0, elapsed, self.pressure);
+    }
+}
 const COMPACT_MAX_IN_FLIGHT_ITEMS: usize = 128;
 const COMPACT_MAX_IN_FLIGHT_BYTES: u64 = 16 << 20;
 const COMPACT_BACKOFF_SECS: u64 = 30;
@@ -5048,6 +5123,51 @@ struct CompactState {
     total_moved_bytes: u64,
     total_aborted: u64,
     heaps_emptied: u64,
+    timing: [CompactTiming; 3],
+}
+
+#[derive(Default)]
+struct CompactTiming {
+    since: Option<Instant>,
+    calls: u64,
+    pressure_checks: u64,
+    sum_us: u64,
+    max_us: u64,
+}
+
+// Wall time spent in the CPU-side stages, including lock waits. Not GPU time.
+fn record_compact_time(stage: usize, elapsed: Duration, pressure: bool) {
+    let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+    with_compact(|c| {
+        let t = &mut c.timing[stage];
+        let now = Instant::now();
+        let since = *t.since.get_or_insert(now);
+        t.calls += 1;
+        t.pressure_checks += u64::from(pressure);
+        t.sum_us = t.sum_us.saturating_add(us);
+        t.max_us = t.max_us.max(us);
+        if now.duration_since(since) >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS) {
+            tracing::info!(
+                stage = ["plan", "finish", "submit"][stage],
+                calls = t.calls,
+                pressure_checks = t.pressure_checks,
+                avg_us = t.sum_us / t.calls.max(1),
+                max_us = t.max_us,
+                total_us = t.sum_us,
+                interval_ms = now.duration_since(since).as_millis() as u64,
+                "texheap compact: CPU wall time"
+            );
+            *t = CompactTiming { since: Some(now), ..Default::default() };
+        }
+    });
+}
+
+pub(crate) struct CompactSubmitTimer(Instant);
+impl CompactSubmitTimer {
+    pub(crate) fn start() -> Self { Self(Instant::now()) }
+}
+impl Drop for CompactSubmitTimer {
+    fn drop(&mut self) { record_compact_time(2, self.0.elapsed(), false); }
 }
 
 static COMPACT: Mutex<Option<CompactState>> = Mutex::new(None);
@@ -5103,7 +5223,7 @@ fn desc_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 /// Stage 2: swaps `Hosted` entries whose relocation GPU copies finished on or before `finished_sub`,
 /// updates staged/descriptor slots, and retires replaced resources cleanly.
 pub(crate) fn finish_compaction(finished_sub: u64) {
-    if !texheap_compact_enabled() {
+    if COMPACT_PENDING_COUNT.load(Relaxed) == 0 {
         return;
     }
     let ready: Vec<PendingRelocation> = with_compact(|c| {
@@ -5118,12 +5238,14 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
                 i += 1;
             }
         }
+        COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
         out
     });
     if ready.is_empty() {
         return;
     }
 
+    let began = Instant::now();
     let mut moved = 0u64;
     let mut moved_bytes = 0u64;
     let mut aborted = 0u64;
@@ -5240,6 +5362,7 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
         c.total_moved_bytes += moved_bytes;
         c.total_aborted += aborted;
     });
+    record_compact_time(1, began.elapsed(), false);
 }
 
 /// Stage 1: inspects sparse non-RT `texheap` heaps and allocates up to [`COMPACT_BATCH_MAX_COUNT`] /
@@ -5248,6 +5371,16 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
     if !texheap_compact_enabled() {
         return Vec::new();
     }
+    let Some(mut permit) = PlanPermit::claim(crate::host::now_ms()) else { return Vec::new() };
+    let Some(f) = crate::cardmem::figures() else { return Vec::new() };
+    if !compact_under_pressure(f.used, f.target()) {
+        return Vec::new();
+    }
+    permit.pressure = true;
+    plan_compaction_under_pressure(number)
+}
+
+fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
     let Some([all, taken]) = crate::texheap::bytes() else { return Vec::new() };
     if all.saturating_sub(taken) < COMPACT_MIN_FREE_BYTES {
         return Vec::new();
@@ -5298,10 +5431,17 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
     }
 
     let entries: Vec<LiveEntry> = {
-        let mut guard = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+        // Only one planner can hold a snapshot. Let streaming workers register
+        // new textures while we inspect it rather than holding their mutex
+        // across every resource read, COM clone and hash insertion.
+        let mut snapshot = {
+            let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+            live.prune_cursor = 0;
+            std::mem::take(&mut live.entries)
+        };
         let mut seen_ptrs = HashSet::new();
         let mut out = Vec::new();
-        guard.retain(|weak| {
+        snapshot.retain(|weak| {
             let Some(hosted) = weak.upgrade() else { return false };
             let ptr = Arc::as_ptr(&hosted) as usize;
             if !seen_ptrs.insert(ptr) {
@@ -5334,6 +5474,12 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
             }
             true
         });
+        {
+            let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+            snapshot.append(&mut live.entries);
+            live.entries = snapshot;
+            live.prune_cursor = 0;
+        }
         out
     };
 
@@ -5488,6 +5634,7 @@ pub(crate) fn commit_compaction(number: u64, copies: Vec<RelocationCopy>) {
                 write_gen: item.write_gen,
             });
         }
+        COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
     });
 }
 
@@ -5503,7 +5650,50 @@ mod compact_tests {
     use super::{
         COMPACT_POOL_HIGH_FREE_BYTES, COMPACT_POOL_MIN_FREE_BYTES, COMPACT_VICTIM_MAX_LIVE_BYTES,
         COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live, select_victim_heap,
+        compact_under_pressure, compact_plan_delay_ms, COMPACT_MIN_PLAN_MS,
+        compact_claim_slot, COMPACT_PLAN_BUSY, LiveHosted,
     };
+    use std::sync::{Weak, atomic::{AtomicU64, Ordering::Relaxed}};
+
+    #[test]
+    fn planner_slot_is_exclusive_and_respects_cooldown() {
+        let next = AtomicU64::new(100);
+        assert!(!compact_claim_slot(&next, 99));
+        assert!(compact_claim_slot(&next, 100));
+        assert_eq!(next.load(Relaxed), COMPACT_PLAN_BUSY);
+        assert!(!compact_claim_slot(&next, 10000));
+        next.store(350, Relaxed);
+        assert!(!compact_claim_slot(&next, 349));
+        assert!(compact_claim_slot(&next, 350));
+    }
+
+    #[test]
+    fn weak_registry_prunes_a_bounded_batch_and_wraps() {
+        let mut live = LiveHosted {
+            entries: (0..8).map(|_| Weak::new()).collect(),
+            prune_cursor: 7,
+        };
+        live.prune_some(4);
+        assert_eq!(live.entries.len(), 4);
+        live.prune_some(8);
+        assert!(live.entries.is_empty());
+        live.prune_some(4);
+        live.entries.push(Weak::new());
+        live.prune_some(4);
+        assert!(live.entries.is_empty());
+    }
+
+    #[test]
+    fn compaction_requires_real_pressure_and_backs_off_when_expensive() {
+        assert!(!compact_under_pressure(100, 0));
+        assert!(!compact_under_pressure(999, 1000));
+        assert!(compact_under_pressure(1000, 1000));
+        assert!(compact_under_pressure(1001, 1000));
+        assert_eq!(compact_plan_delay_ms(0), COMPACT_MIN_PLAN_MS);
+        assert_eq!(compact_plan_delay_ms(5), COMPACT_MIN_PLAN_MS);
+        assert_eq!(compact_plan_delay_ms(20), 1000);
+        assert_eq!(compact_plan_delay_ms(80), 4000);
+    }
 
     #[test]
     fn pool_victim_max_live_scales_up_under_high_pool_slack() {

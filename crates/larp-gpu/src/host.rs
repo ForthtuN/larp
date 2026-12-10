@@ -8700,6 +8700,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let _timing = crate::texevents::CompactSubmitTimer::start();
         self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             crate::texevents::abort_compaction(copies);
