@@ -1129,6 +1129,7 @@ unsafe impl Send for Arena {}
 const AHEAD_REFILL_AT: u64 = ARENA / 2;
 const AHEAD_MIN_RAM: u64 = 2 << 30;
 const AHEAD_RETRY: Duration = Duration::from_secs(5);
+const AHEAD_NOFIT_RETRY: Duration = Duration::from_millis(100);
 const AHEAD_CHECK: Duration = Duration::from_secs(1);
 
 // One slot, including work in flight. No arena that has ever been cut is
@@ -1167,13 +1168,17 @@ impl<T> Ahead<T> {
     }
 
     fn complete(&mut self, made: Option<T>, now: Instant) {
+        self.complete_with_retry(made, now, AHEAD_RETRY);
+    }
+
+    fn complete_with_retry(&mut self, made: Option<T>, now: Instant, retry: Duration) {
         debug_assert!(matches!(self.slot, AheadSlot::Creating));
         if let Some(made) = made {
             self.slot = AheadSlot::Ready(made);
             self.retry_at = None;
         } else {
             self.slot = AheadSlot::Idle;
-            self.retry_at = Some(now + AHEAD_RETRY);
+            self.retry_at = Some(now + retry);
         }
     }
 
@@ -1198,6 +1203,26 @@ static AHEAD: Mutex<Ahead<Arena>> = Mutex::new(Ahead::new());
 static AHEAD_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 // Cumulative: standby hits, inline misses, created, failed, pressure drops.
 static AHEAD_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// V2.8: only confirmed NoFit may recover on the next demand after a
+// short cooldown. Keep this hint separate from the authoritative slot so
+// ordinary cuts never need its lock while recovery is not pending.
+static AHEAD_RECOVERING: AtomicBool = AtomicBool::new(false);
+// NoFit failures, hard failures, recovery requests, inline allocations
+// avoided by the second QUEUE/standby check.
+static AHEAD_V28_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AheadFailure {
+    NoFit,
+    Hard,
+}
+
+fn ahead_retry(failure: AheadFailure) -> Duration {
+    match failure {
+        AheadFailure::NoFit => AHEAD_NOFIT_RETRY,
+        AheadFailure::Hard => AHEAD_RETRY,
+    }
+}
 
 fn ahead_ram_ok() -> bool {
     crate::host::available_physical_ram().is_some_and(|bytes| bytes >= AHEAD_MIN_RAM)
@@ -1216,22 +1241,41 @@ fn ahead_worker() {
             (slot.begin(), matches!(slot.slot, AheadSlot::Ready(_)))
         };
         if create {
-            // Optional work fails closed on unknown/low available RAM.
-            // Driver allocation and mapping are entirely outside QUEUE/AHEAD.
-            let made = if ahead_ram_ok() {
-                let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
-                crate::host::host().and_then(|host| {
-                    let (buffer, data) = host.upload_buffer_ahead(ARENA)?;
-                    crate::host::name(&buffer, || "texture events' standby upload memory".into());
-                    Some(Arena { buffer, data, used: 0 })
-                })
+            if crate::perf_flags::heap_v28() {
+                let result = make_ahead_v28();
+                let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(arena) => {
+                        AHEAD_COUNTS[2].fetch_add(1, Relaxed);
+                        AHEAD_RECOVERING.store(false, Relaxed);
+                        slot.complete(Some(arena), Instant::now());
+                    }
+                    Err(failure) => {
+                        AHEAD_COUNTS[3].fetch_add(1, Relaxed);
+                        let no_fit = failure == AheadFailure::NoFit;
+                        AHEAD_V28_COUNTS[if no_fit { 0 } else { 1 }].fetch_add(1, Relaxed);
+                        AHEAD_RECOVERING.store(no_fit, Relaxed);
+                        slot.complete_with_retry(None, Instant::now(), ahead_retry(failure));
+                    }
+                }
             } else {
-                None
-            };
-            // RAM can change during the driver call. Drop outside both locks.
-            let made = if made.is_some() && !ahead_ram_ok() { None } else { made };
-            AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
-            AHEAD.lock().unwrap_or_else(|e| e.into_inner()).complete(made, Instant::now());
+                // Optional work fails closed on unknown/low available RAM.
+                // Driver allocation and mapping are entirely outside QUEUE/AHEAD.
+                let made = if ahead_ram_ok() {
+                    let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
+                    crate::host::host().and_then(|host| {
+                        let (buffer, data) = host.upload_buffer_ahead(ARENA)?;
+                        crate::host::name(&buffer, || "texture events' standby upload memory".into());
+                        Some(Arena { buffer, data, used: 0 })
+                    })
+                } else {
+                    None
+                };
+                // RAM can change during the driver call. Drop outside both locks.
+                let made = if made.is_some() && !ahead_ram_ok() { None } else { made };
+                AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
+                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).complete(made, Instant::now());
+            }
         } else if ready && !ahead_ram_ok() {
             let spare = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).discard(Instant::now());
             if spare.is_some() {
@@ -1257,6 +1301,28 @@ fn ahead_worker() {
     }
 }
 
+// Existing-heap-only allocation. A missing piece is a normal transient
+// condition; unknown RAM, driver/Map failure and pressure after creation
+// remain hard failures. No resource is dropped under AHEAD or QUEUE.
+fn make_ahead_v28() -> Result<Arena, AheadFailure> {
+    if !ahead_ram_ok() {
+        return Err(AheadFailure::Hard);
+    }
+    let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
+    let host = crate::host::host().ok_or(AheadFailure::Hard)?;
+    let result = host.upload_buffer_ahead_v28(ARENA);
+    // Pressure can change even during a failed driver call.
+    if !ahead_ram_ok() {
+        return Err(AheadFailure::Hard);
+    }
+    let (buffer, data) = result.map_err(|error| match error {
+        crate::heaps::UploadAheadError::NoFit => AheadFailure::NoFit,
+        crate::heaps::UploadAheadError::Failed => AheadFailure::Hard,
+    })?;
+    crate::host::name(&buffer, || "texture events' standby upload memory".into());
+    Ok(Arena { buffer, data, used: 0 })
+}
+
 pub(crate) fn report_upload_ahead() {
     if crate::perf_flags::heap_v27() {
         tracing::info!(
@@ -1267,6 +1333,15 @@ pub(crate) fn report_upload_ahead() {
             pressure_drops = AHEAD_COUNTS[4].load(Relaxed),
             "texture upload-ahead cumulative"
         );
+        if crate::perf_flags::heap_v28() {
+            tracing::info!(
+                no_fit = AHEAD_V28_COUNTS[0].load(Relaxed),
+                hard_failures = AHEAD_V28_COUNTS[1].load(Relaxed),
+                recovery_requests = AHEAD_V28_COUNTS[2].load(Relaxed),
+                inline_rechecks_saved = AHEAD_V28_COUNTS[3].load(Relaxed),
+                "texture upload-ahead V2.8 recovery cumulative"
+            );
+        }
     }
 }
 
@@ -1276,7 +1351,15 @@ fn request_ahead() {
     if AHEAD_THREAD.get().is_some_and(Option::is_none) {
         return;
     }
-    let requested = AHEAD.try_lock().is_ok_and(|mut slot| slot.request(Instant::now()));
+    let requested = AHEAD.try_lock().is_ok_and(|mut slot| {
+        if !slot.request(Instant::now()) {
+            return false;
+        }
+        if crate::perf_flags::heap_v28() && AHEAD_RECOVERING.swap(false, Relaxed) {
+            AHEAD_V28_COUNTS[2].fetch_add(1, Relaxed);
+        }
+        true
+    });
     if !requested {
         return;
     }
@@ -1347,6 +1430,42 @@ mod upload_ahead_tests {
         assert!(!ahead.request(now));
         ahead.complete(Some(1), now);
         assert_eq!(ahead.take(), Some(1));
+    }
+
+    #[test]
+    fn confirmed_no_fit_retries_early_but_hard_failures_do_not() {
+        let now = Instant::now();
+        let mut ahead = Ahead::<u32>::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        ahead.complete_with_retry(None, now, ahead_retry(AheadFailure::NoFit));
+        assert!(!ahead.request(now + AHEAD_NOFIT_RETRY / 2));
+        let retry = now + AHEAD_NOFIT_RETRY;
+        assert!(ahead.request(retry));
+        assert!(!ahead.request(retry));
+        assert!(ahead.begin());
+        ahead.complete_with_retry(None, retry, ahead_retry(AheadFailure::Hard));
+        assert!(!ahead.request(retry + AHEAD_NOFIT_RETRY));
+        assert!(ahead.request(retry + AHEAD_RETRY));
+    }
+
+    #[test]
+    fn no_fit_recovery_preserves_single_slot_and_pressure_cooldown() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        ahead.complete_with_retry(None, now, ahead_retry(AheadFailure::NoFit));
+        let retry = now + AHEAD_NOFIT_RETRY;
+        assert!(ahead.request(retry));
+        assert!(ahead.begin());
+        assert!(!ahead.request(retry + AHEAD_RETRY));
+        ahead.complete(Some(17), retry);
+        assert!(!ahead.request(retry + AHEAD_RETRY));
+        assert_eq!(ahead.discard(retry), Some(17));
+        assert_eq!(ahead.take(), None);
+        assert!(!ahead.request(retry + AHEAD_NOFIT_RETRY));
+        assert!(ahead.request(retry + AHEAD_RETRY));
     }
 }
 
@@ -1482,7 +1601,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 // Only small arena cuts use upload-ahead. Large dedicated allocations,
 // queue accounting, and the original synchronous fallback are unchanged.
 fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    {
+    let v28 = crate::perf_flags::heap_v28();
+    // On a miss, one immediate recheck lets a producer that has just
+    // installed an arena or a standby satisfy this cut. No wait or spin.
+    let attempts = if v28 { 2 } else { 1 };
+    for attempt in 0..attempts {
         let diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
@@ -1506,11 +1629,15 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
             Some((cut, spare, true))
         });
         if let Some((cut, spare, hit)) = cut {
-            let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
+            let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT)
+                || (v28 && AHEAD_RECOVERING.load(Relaxed));
             let r = then(q, cut);
             drop(g);
             drop(diag);
             drop(spare);
+            if attempt != 0 {
+                AHEAD_V28_COUNTS[3].fetch_add(1, Relaxed);
+            }
             if hit {
                 AHEAD_COUNTS[0].fetch_add(1, Relaxed);
                 if let Some(Some(worker)) = AHEAD_THREAD.get() {
@@ -1535,7 +1662,10 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
-    let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
+    // A successful mandatory allocation has just demonstrated capacity.
+    // Try the standby even below the usual refill threshold, without
+    // bypassing either cooldown or the single-slot admission rule.
+    let refill = v28 || q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
     let r = then(q, cut);
     drop(g);
     drop(diag);

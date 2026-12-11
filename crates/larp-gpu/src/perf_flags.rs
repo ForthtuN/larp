@@ -91,8 +91,25 @@ pub(crate) fn heap_tuning() -> bool {
 pub(crate) fn heap_v27() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V27").ok().as_deref());
-        tracing::info!(on, "Heap V2.7 upload allocation experiment (LARP_HEAP_V27)");
+        let v28 = heap_v28();
+        let on = upload_preparation_enabled(v28, std::env::var("LARP_HEAP_V27").ok().as_deref());
+        tracing::info!(on, v28, "heap upload preparation (V2.7 and later)");
+        on
+    })
+}
+
+fn upload_preparation_enabled(v28: bool, v27: Option<&str>) -> bool {
+    v28 || pr_5499_enabled(v27)
+}
+
+/// V2.8 extends V2.7 with upload growth coordination and ahead recovery.
+/// Explicit opt-in; selecting V2.8 includes all V2.7 paths.
+#[inline]
+pub(crate) fn heap_v28() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V28").ok().as_deref());
+        tracing::info!(on, "Heap V2.8 upload coordination experiment (LARP_HEAP_V28)");
         on
     })
 }
@@ -119,6 +136,17 @@ fn pr_5499_enabled(value: Option<&str>) -> bool {
 mod tests {
     use super::flag_on;
     use std::ffi::OsStr;
+
+    #[test]
+    fn heap_version_selection_is_cumulative() {
+        use super::upload_preparation_enabled;
+        assert!(!upload_preparation_enabled(false, None));
+        assert!(!upload_preparation_enabled(false, Some("0")));
+        assert!(upload_preparation_enabled(false, Some("1")));
+        assert!(upload_preparation_enabled(true, None));
+        assert!(upload_preparation_enabled(true, Some("0")));
+        assert!(upload_preparation_enabled(true, Some("1")));
+    }
 
     #[test]
     fn pr_5499_is_opt_in() {

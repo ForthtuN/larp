@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 32] = [
+const RUNTIME_ONLY: [&str; 33] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -81,6 +81,7 @@ const RUNTIME_ONLY: [&str; 32] = [
     "LARP_PERF_5499",
     "LARP_HEAP_TUNING",
     "LARP_HEAP_V27",
+    "LARP_HEAP_V28",
     "LARP_STREAM_DIAG",
     "LARP_PSO_LRU",
     "LARP_PSO_LRU_IDLE_S",
@@ -737,6 +738,8 @@ mod tests {
             ("LARP_HEAP_TUNING", "0"),
             ("LARP_HEAP_V27", "1"),
             ("LARP_HEAP_V27", "0"),
+            ("LARP_HEAP_V28", "1"),
+            ("LARP_HEAP_V28", "0"),
             ("LARP_PSO_LRU", "1"),
             ("LARP_PSO_LRU_IDLE_S", "180"),
             ("LARP_PSO_LRU_KEEP", "1500"),

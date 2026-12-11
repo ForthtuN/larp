@@ -44,7 +44,7 @@
 //! submission may use it.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
-//! The driver call that makes a heap is made with no lock held; the heap is
+//! The driver call that makes a heap is made with no pool lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
@@ -194,6 +194,101 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// Only mandatory upload growth misses take this gate. Never acquire it with
+// POOLS held; existing allocations, piece returns and trimming do not take it.
+static UPLOAD_GROWTH: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct GrowthStats {
+    misses: AtomicU64,
+    contended: AtomicU64,
+    wait_us: AtomicU64,
+    max_wait_us: AtomicU64,
+    recheck_hits: AtomicU64,
+    recheck_refused: AtomicU64,
+    creates: AtomicU64,
+    failed: AtomicU64,
+}
+
+static UPLOAD_GROWTH_STATS: GrowthStats = GrowthStats {
+    misses: AtomicU64::new(0),
+    contended: AtomicU64::new(0),
+    wait_us: AtomicU64::new(0),
+    max_wait_us: AtomicU64::new(0),
+    recheck_hits: AtomicU64::new(0),
+    recheck_refused: AtomicU64::new(0),
+    creates: AtomicU64::new(0),
+    failed: AtomicU64::new(0),
+};
+
+/// Cumulative bounded counters, read without the growth or pool locks.
+pub(crate) fn report_upload_growth() {
+    if !crate::perf_flags::heap_v28() { return; }
+    let s = &UPLOAD_GROWTH_STATS;
+    tracing::info!(
+        misses = s.misses.load(Ordering::Relaxed),
+        contended = s.contended.load(Ordering::Relaxed),
+        wait_us = s.wait_us.load(Ordering::Relaxed),
+        max_wait_us = s.max_wait_us.load(Ordering::Relaxed),
+        recheck_hits = s.recheck_hits.load(Ordering::Relaxed),
+        recheck_refused = s.recheck_refused.load(Ordering::Relaxed),
+        creates = s.creates.load(Ordering::Relaxed),
+        failed = s.failed.load(Ordering::Relaxed),
+        "heap V2.8: upload growth cumulative"
+    );
+}
+
+enum Probe<T> {
+    Fit(T),
+    Refused,
+    Miss,
+}
+
+enum GrowthPermit<'a, T> {
+    Fit(T),
+    Refused,
+    Create(std::sync::MutexGuard<'a, ()>),
+}
+
+/// A slow-path caller rechecks after acquiring the gate. The creator must
+/// publish its reserved piece before returning; the gate is then dropped
+/// before its caller places/maps a resource.
+fn singleflight<'a, T>(
+    gate: &'a Mutex<()>,
+    stats: &GrowthStats,
+    probe: impl FnOnce() -> Probe<T>,
+) -> GrowthPermit<'a, T> {
+    stats.misses.fetch_add(1, Ordering::Relaxed);
+    let guard = match gate.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            stats.contended.fetch_add(1, Ordering::Relaxed);
+            let began = std::time::Instant::now();
+            let _diag = crate::stream_diag::Scope::new("heaps.upload_growth_wait");
+            let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            stats.wait_us.fetch_add(us, Ordering::Relaxed);
+            stats.max_wait_us.fetch_max(us, Ordering::Relaxed);
+            guard
+        }
+    };
+    match probe() {
+        Probe::Fit(piece) => {
+            stats.recheck_hits.fetch_add(1, Ordering::Relaxed);
+            GrowthPermit::Fit(piece)
+        }
+        Probe::Refused => {
+            stats.recheck_refused.fetch_add(1, Ordering::Relaxed);
+            GrowthPermit::Refused
+        }
+        Probe::Miss => {
+            stats.creates.fetch_add(1, Ordering::Relaxed);
+            GrowthPermit::Create(guard)
+        }
+    }
+}
+
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -233,14 +328,14 @@ fn trim_spares<T>(slots: &mut [Option<T>], keep: usize, empty: impl Fn(&T) -> bo
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// `POOLS` protects the table only: the heap is made with no pool lock held, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. V2.8 serializes mandatory upload growth and rechecks
+/// room under POOLS, while other kinds and V2.7 keep the previous behavior.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     take_with_growth(device, kind, len, true)
@@ -248,29 +343,62 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 
 #[track_caller]
 fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = upload_measured_pools(kind == Kind::Upload);
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.free.fit(len)?;
-                Some((h.free.bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
-        }
-        if !grow || pool.refused {
-            return None;
-        }
+    match probe_piece(kind, len) {
+        Probe::Fit(piece) => return Some(piece),
+        Probe::Refused => return None,
+        Probe::Miss if !grow => return None,
+        Probe::Miss => {}
     }
+    if kind == Kind::Upload && crate::perf_flags::heap_v28() {
+        match singleflight(
+            &UPLOAD_GROWTH,
+            &UPLOAD_GROWTH_STATS,
+            || probe_piece(kind, len),
+        ) {
+            GrowthPermit::Fit(piece) => Some(piece),
+            GrowthPermit::Refused => None,
+            GrowthPermit::Create(guard) => {
+                let made = create_heap_piece(device, kind, len);
+                drop(guard);
+                if made.is_none() {
+                    UPLOAD_GROWTH_STATS.failed.fetch_add(1, Ordering::Relaxed);
+                }
+                made
+            }
+        }
+    } else {
+        create_heap_piece(device, kind, len)
+    }
+}
+
+fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
+    let mut pools = upload_measured_pools(kind == Kind::Upload);
+    let pool = &mut pools[kind as usize];
+    let fullest = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (at, n) = h.free.fit(len)?;
+            Some((h.free.bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free);
+    if let Some((_, i, at, n)) = fullest
+        && let Some(h) = pool.heaps[i].as_mut()
+    {
+        h.free.take(at, n, len);
+        return Probe::Fit((h.heap.clone(), i, at));
+    }
+    if pool.refused {
+        Probe::Refused
+    } else {
+        Probe::Miss
+    }
+}
+
+#[track_caller]
+fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -531,6 +659,44 @@ pub(crate) fn upload_existing(
     )
 }
 
+/// Distinguish an authoritative no-fit from an actual driver failure or
+/// permanent growth refusal (neither of which should trigger short retries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadAheadError {
+    NoFit,
+    Failed,
+}
+
+/// Like upload_existing, but classify the miss under the same POOLS lock
+/// that searches and reserves pieces. No mandatory growth or refusal latch.
+#[track_caller]
+pub(crate) fn upload_existing_v28(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+) -> Result<ID3D12Resource, UploadAheadError> {
+    if size > MOST {
+        return Err(UploadAheadError::Failed);
+    }
+    let len = piece_len(size).ok_or(UploadAheadError::Failed)?;
+    let piece = match probe_piece(Kind::Upload, len) {
+        Probe::Fit(piece) => piece,
+        Probe::Miss => return Err(UploadAheadError::NoFit),
+        Probe::Refused => return Err(UploadAheadError::Failed),
+    };
+    place_piece(
+        device,
+        Kind::Upload,
+        pool,
+        size,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_FLAG_NONE,
+        false,
+        len,
+        piece,
+    ).ok_or(UploadAheadError::Failed)
+}
+
 #[track_caller]
 fn buffer_with_growth(
     device: &ID3D12Device,
@@ -542,7 +708,22 @@ fn buffer_with_growth(
     grow: bool,
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
-    let (heap, number, at) = take_with_growth(device, kind, len, grow)?;
+    let piece = take_with_growth(device, kind, len, grow)?;
+    place_piece(device, kind, pool, size, state, flags, grow, len, piece)
+}
+
+#[track_caller]
+fn place_piece(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    grow: bool,
+    len: u64,
+    (heap, number, at): (ID3D12Heap, usize, u64),
+) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -671,6 +852,87 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growth_recheck_reuses_fit_and_respects_refusal() {
+        let gate = Mutex::new(());
+        let stats = GrowthStats::default();
+        assert!(matches!(singleflight(&gate, &stats, || Probe::Fit(7)), GrowthPermit::Fit(7)));
+        assert!(gate.try_lock().is_ok());
+        assert!(matches!(singleflight::<u64>(&gate, &stats, || Probe::Refused), GrowthPermit::Refused));
+        assert!(gate.try_lock().is_ok());
+        assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.recheck_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.recheck_refused.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.creates.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn simultaneous_growth_misses_share_new_capacity() {
+        // All eleven callers have already missed before entering the gate.
+        // Model the real free-piece bookkeeping without a D3D12 device.
+        let gate = Mutex::new(());
+        let stats = GrowthStats::default();
+        let pool = Mutex::new(Vec::<Free>::new());
+        let barrier = std::sync::Barrier::new(11);
+        let results = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..11 {
+                workers.push(scope.spawn(|| {
+                    barrier.wait();
+                    match singleflight(&gate, &stats, || {
+                        let mut heaps = pool.lock().unwrap();
+                        for (i, free) in heaps.iter_mut().enumerate() {
+                            if let Some((at, n)) = free.fit_policy(MOST, false) {
+                                free.take(at, n, MOST);
+                                return Probe::Fit((i, at));
+                            }
+                        }
+                        Probe::Miss
+                    }) {
+                        GrowthPermit::Fit(piece) => piece,
+                        GrowthPermit::Refused => unreachable!(),
+                        GrowthPermit::Create(guard) => {
+                            assert!(gate.try_lock().is_err());
+                            let i = {
+                                let mut heaps = pool.lock().unwrap();
+                                let i = heaps.len();
+                                heaps.push(Free::first_taken(HEAP, MOST));
+                                i
+                            };
+                            drop(guard);
+                            (i, 0)
+                        }
+                    }
+                }));
+            }
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(pool.lock().unwrap().len(), 3);
+        assert_eq!(stats.misses.load(Ordering::Relaxed), 11);
+        assert_eq!(stats.creates.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.recheck_hits.load(Ordering::Relaxed), 8);
+        assert_eq!(results.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), 11);
+        assert!(results.iter().all(|&(_, at)| at.is_multiple_of(MOST) && at + MOST <= HEAP));
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn growth_permit_keeps_gate_only_until_creation_returns() {
+        let gate = Mutex::new(());
+        let stats = GrowthStats::default();
+        let GrowthPermit::Create(guard) = singleflight::<u64>(&gate, &stats, || Probe::Miss) else {
+            panic!("missing capacity must allow mandatory growth");
+        };
+        assert!(gate.try_lock().is_err());
+        // Failure publishes the refusal under the pool lock before releasing
+        // the growth gate; a later waiter must not create another heap.
+        drop(guard);
+        assert!(gate.try_lock().is_ok());
+        assert!(matches!(singleflight::<u64>(&gate, &stats, || Probe::Refused), GrowthPermit::Refused));
+        assert_eq!(stats.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.recheck_refused.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn extra_upload_spare_requires_ram_and_is_bounded() {

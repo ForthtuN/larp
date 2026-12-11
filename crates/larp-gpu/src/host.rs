@@ -14950,6 +14950,24 @@ impl Host {
         Some((buffer, data.cast()))
     }
 
+    /// V2.8 distinguishes an unavailable free piece from a failed driver
+    /// allocation or mapping. Optional work never commits a resource.
+    pub(crate) fn upload_buffer_ahead_v28(
+        &self,
+        size: u64,
+    ) -> Result<(ID3D12Resource, *mut u8), crate::heaps::UploadAheadError> {
+        let buffer = crate::heaps::upload_existing_v28(&self.device, Pool::Upload, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live upload buffer, mapped whole and still never written.
+        crate::stream_diag::measure("host.upload_ahead_map", || unsafe {
+            buffer.Map(0, None, Some(&mut data))
+        }).map_err(|_| crate::heaps::UploadAheadError::Failed)?;
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Ok((buffer, data.cast()))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -15627,6 +15645,7 @@ impl Meter {
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
             crate::texevents::report_upload_ahead();
+            crate::heaps::report_upload_growth();
             crate::stream_diag::report();
             let [stream_bursts, slow_presents, gated_submissions, max_drain_us, max_upload_estimate, max_hitch_us] =
                 COMPACT_GATE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
