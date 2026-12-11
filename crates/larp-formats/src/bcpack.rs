@@ -12,6 +12,7 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+use std::cell::RefCell;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,16 +114,19 @@ pub struct Tables {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at(N);
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (head, rest) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        head.try_into().unwrap_or([0; N])
+        Ok(*head)
     }
-    fn u8(&mut self) -> u8 {
-        self.bytes::<1>()[0]
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes::<1>()?[0])
     }
-    fn u16(&mut self) -> u16 {
-        u16::from_le_bytes(self.bytes())
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 }
 
@@ -156,7 +160,7 @@ impl Tables {
         let mut recip = [[0u64; BUCKETS]; MODELS];
         for m in 0..MODELS {
             for f in &mut freq[m] {
-                *f = u32::from(r.u16());
+                *f = u32::from(r.u16()?);
             }
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
             let used = m / 16 + 2;
@@ -178,62 +182,62 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
-        let rank1 = r.bytes();
-        let rank3a = r.bytes();
-        let rank3c = r.bytes();
-        let rank4 = r.bytes();
-        let rank5 = r.bytes();
+        let rank1 = r.bytes()?;
+        let rank3a = r.bytes()?;
+        let rank3c = r.bytes()?;
+        let rank4 = r.bytes()?;
+        let rank5 = r.bytes()?;
         let mut ctrl7 = [0u16; 512];
         for c in &mut ctrl7 {
-            *c = r.u16();
+            *c = r.u16()?;
         }
-        let mut plain = |ep: usize, ix: usize| {
+        let mut plain = |ep: usize, ix: usize| -> Result<Vec<Plain>, Error> {
             (0..DICTIONARY)
-                .map(|_| {
+                .map(|_| -> Result<Plain, Error> {
                     let mut p = Plain::default();
                     for v in &mut p.ep[..ep] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
                     for v in &mut p.ix[..ix] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
-                    p
+                    Ok(p)
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        let bc1 = plain(6, 16);
-        let bc3 = plain(8, 32);
-        let bc4 = plain(2, 16);
-        let bc5 = plain(4, 32);
+        let bc1 = plain(6, 16)?;
+        let bc3 = plain(8, 32)?;
+        let bc4 = plain(2, 16)?;
+        let bc5 = plain(4, 32)?;
         let bc6 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|_| -> Result<(Bc6Ep, Bc6Ix), Error> {
                 // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
+                let _ = r.u8()?;
                 let mut ep = Bc6Ep::default();
                 for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc6Ix {
-                    mode: r.u8(),
+                    mode: r.u8()?,
                     ..Default::default()
                 };
                 for v in &mut ix.ix {
-                    *v = r.u16() as i16;
+                    *v = r.u16()? as i16;
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|_| -> Result<(Bc7Ep, Bc7Ix), Error> {
                 let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
+                    ctrl: r.u16()?,
                     ..Default::default()
                 };
                 for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
+                    bits: [r.u8()?, r.u8()?],
                     ..Default::default()
                 };
                 // The 32 index slots follow the widths. The first word holds
@@ -245,18 +249,18 @@ impl Tables {
                 // word spills into set 1, which no entry uses (0 bits).
                 if old_bc7 {
                     // The reading before the fix: skip the word, 31 indices.
-                    r.u16();
+                    let _ = r.u16()?;
                     for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 } else {
                     for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Tables {
             freq,
             start,
@@ -285,6 +289,12 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
+const MAX_RETAINED_RECORDS: usize = 8 << 20;
+
+thread_local! {
+    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
@@ -307,20 +317,31 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
-    }
+    RECORDS.with(|scratch| {
+        let mut records = scratch.borrow_mut();
+        records.clear();
+        records.resize(blocks * stride, 0);
+        let res = (|| {
+            let mut next = src.iter().copied();
+            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            let records = records.chunks_exact(stride);
+            let out = dst.chunks_exact_mut(block);
+            let t = tables;
+            match bc {
+                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+                6 => bc6(records, out, &t.bc6),
+                _ => bc7(records, out, t),
+            }
+        })();
+        if records.capacity() > MAX_RETAINED_RECORDS {
+            records.clear();
+            records.shrink_to(MAX_RETAINED_RECORDS);
+        }
+        res
+    })
 }
 
 // Lanes.
@@ -522,12 +543,18 @@ fn interleave(a: u8, b: u8) -> u8 {
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
-/// block into the dictionary.
-fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
+/// block into the dictionary. `None` when `r` reaches past the dictionary.
+fn pick<'a, T>(
+    i: usize,
+    r: usize,
+    history: &'a [T],
+    dictionary: &'a [T],
+    zero: &'a T,
+) -> Option<&'a T> {
     match r {
-        0 => zero,
-        r if r <= i => &history[(i - r) % HISTORY],
-        r => &dictionary[r - i - 1],
+        0 => Some(zero),
+        r if r <= i => Some(&history[(i - r) % HISTORY]),
+        r => dictionary.get(r - i - 1),
     }
 }
 
@@ -571,8 +598,12 @@ fn plain<'a>(
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("endpoint reference past the dictionary"))?
+            .ep;
+        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("index reference past the dictionary"))?
+            .ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -832,7 +863,9 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("endpoint reference past the dictionary"))?
+            .0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -855,7 +888,9 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("index reference past the dictionary"))?
+            .1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1127,7 +1162,9 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("endpoint reference past the dictionary"))?
+            .0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1151,7 +1188,9 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("index reference past the dictionary"))?
+            .1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1216,5 +1255,98 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
+    }
+
+    /// Pins the reference contract for in-range references: `r == 0` is the
+    /// zero block, `r <= i` is `history[(i - r) % HISTORY]`, and
+    /// `r - i - 1 < 255` is `dictionary[r - i - 1]`. The out-of-range fix
+    /// must not change any of these.
+    #[test]
+    fn pick_returns_same_reference_for_valid_refs() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        for i in 0..HISTORY {
+            assert_eq!(pick(i, 0, &history, &dictionary, &zero), Some(&zero));
+            for r in 1..=i.min(HISTORY) {
+                assert_eq!(
+                    pick(i, r, &history, &dictionary, &zero),
+                    Some(&history[(i - r) % HISTORY])
+                );
+            }
+            for k in 0..DICTIONARY {
+                let r = i + 1 + k;
+                assert_eq!(
+                    pick(i, r, &history, &dictionary, &zero),
+                    Some(&dictionary[k])
+                );
+            }
+        }
+    }
+
+    /// A reference past the 255-entry dictionary is corrupt: `pick` must
+    /// return `None` (the decode loops turn it into `Err(Error)`) instead of
+    /// indexing out of bounds and panicking.
+    #[test]
+    fn pick_rejects_reference_past_dictionary() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        assert_eq!(pick(0, 300, &history, &dictionary, &zero), None);
+        // The last in-range dictionary reference still resolves.
+        assert_eq!(
+            pick(0, DICTIONARY, &history, &dictionary, &zero),
+            Some(&dictionary[DICTIONARY - 1])
+        );
+    }
+
+    #[test]
+    fn table_parser_rejects_a_model_that_does_not_tile_65536() {
+        let mut bytes = BUILTIN.to_vec();
+        let first = u16::from_le_bytes([bytes[0], bytes[1]]);
+        bytes[..2].copy_from_slice(&(first + 1).to_le_bytes());
+
+        assert!(matches!(
+            Tables::parse_with(&bytes, false),
+            Err(Error("a model does not tile 65536"))
+        ));
+    }
+
+    #[test]
+    fn decode_reuses_thread_local_scratch() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        let src = [0u8; 4096];
+        let mut dst = vec![0u8; 16 * 16];
+        // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
+        let _ = decode(7, &src, &mut dst, &tables);
+        let cap_first = RECORDS.with(|s| s.borrow().capacity());
+        assert!(cap_first >= 16 * 32);
+        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
+        let cap_second = RECORDS.with(|s| s.borrow().capacity());
+        assert_eq!(cap_second, cap_first);
+    }
+
+    #[test]
+    fn reader_past_end_is_error_not_panic() {
+        let mut r = Reader(&[1, 2, 3]);
+        assert_eq!(r.bytes::<2>().unwrap(), [1, 2]);
+        // Only one byte left: reading two used to panic in split_at.
+        assert!(r.bytes::<2>().is_err());
+        // The failed read consumed nothing.
+        assert_eq!(r.u8().unwrap(), 3);
+        assert!(r.u8().is_err());
+        assert!(r.u16().is_err());
+    }
+
+    /// Pins the size gate in `parse_with` that keeps every slice reaching
+    /// the `Reader` exactly `TABLES_SIZE` long (this passed before the
+    /// `Reader` became fallible too).
+    #[test]
+    fn parse_with_rejects_wrong_size() {
+        assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
+        let mut oversized = BUILTIN.to_vec();
+        oversized.push(0);
+        assert!(Tables::parse_with(&oversized, false).is_err());
+        assert!(Tables::parse_with(&[], true).is_err());
     }
 }

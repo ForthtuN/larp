@@ -10,6 +10,7 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | i<seconds>s since the title got its input
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -21,6 +22,15 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! The title gets no input while its pipelines are made at its menu
+//! (`larp_gpu::pipeline::holding_input`): a step due before then is played
+//! into held input and lost, and how long that takes depends on the
+//! caches. An `i` step counts from the end of that hold, so a script that
+//! starts with `i5s press A` presses A five seconds after the menu takes
+//! input, with warm caches or cold. The hold begins at the title's first
+//! creation of a pipeline, so every run has one; the log says how many
+//! steps wait for it, and when it ends.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -53,6 +63,8 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// Since the title got its input (`larp_gpu::pipeline::input_given_at`).
+    Input(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,21 +104,37 @@ impl fmt::Display for What {
 }
 
 fn when(word: &str) -> Result<When, String> {
+    let seconds = |s: &str| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|s| *s >= 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .ok_or_else(|| format!("bad time `{word}`"))
+    };
     if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
-    } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
-            .parse::<f64>()
-            .ok()
-            .filter(|s| *s >= 0.0)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
-            .ok_or_else(|| format!("bad time `{word}`"))
+    } else if let Some(given) = word.strip_prefix('i').and_then(|w| w.strip_suffix('s')) {
+        seconds(given).map(When::Input)
+    } else if let Some(s) = word.strip_suffix('s') {
+        seconds(s).map(When::Seconds)
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!(
+            "`{word}` is no time (`<seconds>s`, `i<seconds>s` or `f<frame>`)"
+        ))
+    }
+}
+
+/// Whether a step at `when` is due, `elapsed` since the process started,
+/// `frame` frames begun and `given` since the title got its input (`None`
+/// while it has not).
+fn is_due(when: When, elapsed: Duration, frame: u64, given: Option<Duration>) -> bool {
+    match when {
+        When::Seconds(at) => elapsed >= at,
+        When::Frame(at) => frame >= at,
+        When::Input(at) => given.is_some_and(|given| given >= at),
     }
 }
 
@@ -153,9 +181,10 @@ fn what(words: &[&str]) -> Result<What, String> {
 }
 
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
+/// A UTF-8 byte order mark before the first line is skipped.
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
@@ -165,6 +194,49 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::{A, What, When, X, is_due, parse};
+    use std::time::Duration;
+
+    #[test]
+    fn an_i_step_counts_from_the_title_getting_its_input() {
+        let steps = parse("i2.5s press A\ni0s down A\n").expect("the script is read");
+        assert_eq!(steps[0].when, When::Input(Duration::from_millis(2500)));
+        assert_eq!(steps[0].what, What::Press(A, Duration::from_millis(150)));
+        assert_eq!(steps[1].when, When::Input(Duration::ZERO));
+        for bad in ["i", "is", "i-1s", "ixs", "i5"] {
+            assert!(
+                parse(&format!("{bad} press A")).is_err(),
+                "`{bad}` is refused"
+            );
+        }
+
+        let at = When::Input(Duration::from_secs(5));
+        let long = Duration::from_secs(600);
+        // While the title is held at its menu nothing counts, however long.
+        assert!(!is_due(at, long, 100_000, None));
+        assert!(!is_due(at, long, 100_000, Some(Duration::from_secs(4))));
+        assert!(is_due(at, long, 100_000, Some(Duration::from_secs(5))));
+        // The other kinds do not look at the hold.
+        assert!(is_due(When::Seconds(Duration::from_secs(1)), long, 0, None));
+        assert!(is_due(When::Frame(10), Duration::ZERO, 10, None));
+    }
+
+    /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
+    /// with a byte order mark; the first step is still read.
+    #[test]
+    fn a_byte_order_mark_does_not_refuse_the_script() {
+        let steps = parse("\u{FEFF}1s press X\r\nf10 down X\r\n").expect("the script is read");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
+        assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
+        assert_eq!(steps[1].when, When::Frame(10));
+        // A bad line is still named by its number.
+        assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
+    }
 }
 
 /// The host's input with the script's pad on host slot 0.
@@ -178,6 +250,8 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// Whether the end of the hold has been logged for the `i` steps.
+    input_told: bool,
 }
 
 impl Scripted {
@@ -198,26 +272,54 @@ impl Scripted {
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
-        let due = |s: &Step| match s.when {
-            When::Seconds(at) => elapsed >= at,
-            When::Frame(at) => frame >= at,
-        };
+        let given =
+            larp_gpu::pipeline::input_given_at().map(|at| now.saturating_duration_since(at));
+        if given.is_some() && !self.input_told {
+            self.input_told = true;
+            let waiting = self
+                .pending
+                .iter()
+                .filter(|s| matches!(s.when, When::Input(_)))
+                .count();
+            if waiting > 0 {
+                tracing::info!(
+                    waiting,
+                    frame,
+                    process_age_s = format_args!("{:.1}", elapsed.as_secs_f64()),
+                    "input script: the title has its input, `i` steps count from now"
+                );
+            }
+        }
+        let due = |s: &Step| is_due(s.when, elapsed, frame, given);
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
             tracing::debug!(
-                "input script: frame {frame}, {:.1} s: {}",
+                "input script: frame {frame}, {:.1} s{}: {}",
                 elapsed.as_secs_f64(),
+                given.map_or(String::new(), |g| format!(
+                    ", {:.1} s since input",
+                    g.as_secs_f64()
+                )),
                 step.what
             );
+            // A button's latest step decides when it goes up: a release an
+            // earlier press left pending is dropped.
             match step.what {
                 What::Press(bit, held) => {
                     self.buttons |= bit;
+                    self.releases.retain(|&(_, b)| b != bit);
                     self.releases.push((now + held, bit));
                 }
-                What::Down(bit) => self.buttons |= bit,
-                What::Up(bit) => self.buttons &= !bit,
+                What::Down(bit) => {
+                    self.buttons |= bit;
+                    self.releases.retain(|&(_, b)| b != bit);
+                }
+                What::Up(bit) => {
+                    self.buttons &= !bit;
+                    self.releases.retain(|&(_, b)| b != bit);
+                }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
@@ -320,6 +422,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
+                after_input = steps.iter().filter(|s| matches!(s.when, When::Input(_))).count(),
                 process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                 "input script: played on pad slot 0, which is connected from now on"
             );
@@ -331,11 +434,62 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                input_told: false,
             })
         }
         Err((line, e)) => {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoPad;
+
+    impl Source for NoPad {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<super::super::KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> super::super::Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    fn scripted(text: &str) -> Scripted {
+        Scripted {
+            host: Box::new(NoPad),
+            started: Instant::now(),
+            pending: parse(text).unwrap(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+            input_told: false,
+        }
+    }
+
+    #[test]
+    fn a_held_button_outlasts_an_earlier_press_of_it() {
+        // `down` holds the button until an `up`: the release a `press` of the
+        // same button left pending must not let it go.
+        let mut s = scripted("0s press A 1\n0s down A\n");
+        s.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        s.advance();
+        assert_eq!(s.buttons & A, A);
+
+        // A second press holds the button for its own time from when it is made.
+        let mut s = scripted("0s press B 1\n0s press B 10000\n");
+        s.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        s.advance();
+        assert_eq!(s.buttons & B, B);
     }
 }

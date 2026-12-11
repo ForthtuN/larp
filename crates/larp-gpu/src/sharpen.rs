@@ -387,7 +387,7 @@ impl Pass {
     fn make(&self, device: &ID3D12Device, hdr: bool, rcas: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let hlsl = if rcas {
-            format!("#define LARP_RCAS_HDR {}\n{RCAS}", u8::from(hdr))
+            format!("#define RCAS_INPUT_HDR {}\n{RCAS}", u8::from(hdr))
         } else {
             source(hdr)
         };
@@ -451,6 +451,7 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),
@@ -611,7 +612,7 @@ mod tests {
     #[test]
     fn rcas_shaders_compile_for_sdr_and_hdr() {
         for hdr in [false, true] {
-            let source = format!("#define LARP_RCAS_HDR {}\n{RCAS}", u8::from(hdr));
+            let source = format!("#define RCAS_INPUT_HDR {}\n{RCAS}", u8::from(hdr));
             let bytecode = crate::host::compile(&source, s!("main"), s!("cs_5_1"))
                 .unwrap_or_else(|err| panic!("RCAS compile failed (HDR {hdr}): {err}"));
             assert!(bytecode.starts_with(b"DXBC"));

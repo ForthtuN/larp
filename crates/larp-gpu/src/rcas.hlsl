@@ -34,7 +34,7 @@ float lum(float3 x) { return dot(x, float3(0.5, 1.0, 0.5)); }
 
 float3 encodeColor(float3 x)
 {
-#if LARP_RCAS_HDR
+#if RCAS_INPUT_HDR
     return x / (1.0 + max3(x));
 #else
     return saturate(x);
@@ -44,7 +44,7 @@ float3 encodeColor(float3 x)
 float3 decodeColor(float3 x)
 {
     x = saturate(x);
-#if LARP_RCAS_HDR
+#if RCAS_INPUT_HDR
     return x / max(1.0 / 32768.0, 1.0 - max3(x));
 #else
     return x;
@@ -70,7 +70,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 e = sampleColor(p + int2(1, 0));
     float3 s = sampleColor(p + int2(0, 1));
     float3 c = center.rgb;
-#if LARP_RCAS_HDR
+#if RCAS_INPUT_HDR
     // Preserve signed, nonfinite and extreme HDR samples instead of clipping.
     if (!all(isfinite(n)) || !all(isfinite(w)) || !all(isfinite(e)) ||
         !all(isfinite(s)) || !all(isfinite(c)) ||

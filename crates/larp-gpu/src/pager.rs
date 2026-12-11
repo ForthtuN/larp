@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -176,7 +176,16 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
+///
+/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
+/// what it must show in that. It retries the refused loads without end
+/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
+/// which burns the CPU and leaves roads, faces and lights unloaded, and
+/// the run then ends at `larp-image+0x2279daa`. The same card at 2200 and
+/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
+/// past its budget by some hundreds of MB, which the system places in the
+/// PC's memory. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -184,7 +193,31 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    if third == 0 {
+        return 0;
+    }
+    third.max(AUTO_FLOOR)
+}
+
+/// The least pool budget [`auto_stream_budget`] lowers the title's to
+/// (a multiple of 64 KiB).
+const AUTO_FLOOR: u64 = 2400 << 20;
+
+/// Where the title's pool budget came from: [`BUDGET_TITLES`] until
+/// [`lower_budget`] lowers it.
+static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
+const BUDGET_TITLES: u8 = 0;
+const BUDGET_ASKED: u8 = 1;
+const BUDGET_AUTO: u8 = 2;
+
+/// [`BUDGET_FROM`] in words, for the refusal line.
+fn budget_from(from: u8) -> &'static str {
+    match from {
+        BUDGET_ASKED => "asked for at launch",
+        BUDGET_AUTO => "automatic for this card's memory",
+        _ => "the title's own",
+    }
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
@@ -212,6 +245,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
@@ -245,6 +279,7 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -466,6 +501,25 @@ struct State {
     counted: u64,
 }
 
+/// Settles resting blocks in place, keeping the vector's allocation for later waits.
+fn settle_resting(
+    resting: &mut Vec<(u32, usize, u32)>,
+    mut written: impl FnMut(u32, usize) -> bool,
+    mut release: impl FnMut(u32, usize, u32),
+) {
+    let mut i = 0;
+    while i < resting.len() {
+        let (page, order, committed) = resting[i];
+        if written(page, order) {
+            i += 1;
+        } else {
+            // Resting ranges are independent; their order does not affect release.
+            resting.swap_remove(i);
+            release(page, order, committed);
+        }
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -501,9 +555,13 @@ impl State {
     /// `page`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
     fn written(&self, page: u32, order: usize) -> bool {
+        Self::written_at(self.base, page, order)
+    }
+
+    fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(self.address(page), PAGE << order);
+        let written = f(base + page as usize * PAGE, PAGE << order);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -524,18 +582,16 @@ impl State {
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        if self.resting.is_empty() {
-            return;
-        }
-        let resting = std::mem::take(&mut self.resting);
-        for (page, order, committed) in resting {
-            if self.written(page, order) {
-                self.resting.push((page, order, committed));
-            } else {
-                self.decommit(page, committed);
-                self.buddy.give(page, order);
-            }
-        }
+        let base = self.base;
+        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        settle_resting(
+            resting,
+            |page, order| Self::written_at(base, page, order),
+            |page, order, committed| {
+                Self::decommit_at(base, page, committed);
+                buddy.give(page, order);
+            },
+        );
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -567,10 +623,14 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
+        Self::decommit_at(self.base, page, pages);
+    }
+
+    fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
@@ -594,13 +654,13 @@ impl State {
         let order = order_for(bytes);
         self.settle();
         let Some(page) = self.buddy.take(order) else {
-            add(REFUSED_ROOM, 1);
+            refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
         if !self.commit(page, committed) {
             self.buddy.give(page, order);
-            add(REFUSED_ROOM, 1);
+            refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
@@ -671,18 +731,19 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
+        let asked = u64::from(n) * SLOT as u64;
         if t.used() == t.budget() {
-            add(REFUSED_BUDGET, 1);
+            refuse(REFUSED_BUDGET, asked);
             return None;
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
-            add(REFUSED_ROOM, 1);
+            refuse(REFUSED_ROOM, asked);
             return None;
         };
         if !self.commit(page, 1) {
             self.buddy.give(page, 0);
-            add(REFUSED_ROOM, 1);
+            refuse(REFUSED_ROOM, asked);
             return None;
         }
         t.set_used(t.used() + PAGE as u64);
@@ -796,7 +857,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
-        add(REFUSED_BUDGET, 1);
+        refuse(REFUSED_BUDGET, total);
         return false;
     }
     let mut g = state();
@@ -998,7 +1059,11 @@ const SYSTEM_NS: usize = 24;
 /// the nanoseconds in them.
 const IN_FLIGHT_ASKS: usize = 25;
 const IN_FLIGHT_NS: usize = 26;
-const COUNTS: usize = 27;
+/// The bytes asked for by the hand-outs refused for the budget and for room
+/// (a refused map's estimate; a refused chunk's blocks or slots).
+const REFUSED_BUDGET_BYTES: usize = 27;
+const REFUSED_ROOM_BYTES: usize = 28;
+const COUNTS: usize = 29;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1009,23 +1074,350 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
+/// [`REFUSED_ROOM`]): counted, and its bytes summed.
+fn refuse(i: usize, bytes: u64) {
+    add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
+    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+}
+
+/// Hand-outs refused since the start, for any reason: never reset, so a
+/// reader takes differences (`crate::cardmem`'s streaming pressure).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+}
+
+/// The shortest time between two INFO lines of refused hand-outs.
+const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hand-outs refused for the title's budget and for room in the arena: how
+/// many, and the bytes they asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Refused {
+    budget: u64,
+    budget_bytes: u64,
+    room: u64,
+    room_bytes: u64,
+}
+
+/// Hand-outs refused since the last INFO line about them, so a pool held at
+/// its budget shows in the log of every build (the frame line below is DEBUG
+/// only) without a line each frame (#375).
+struct Refusals {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    sum: Refused,
+}
+
+impl Refusals {
+    const fn new() -> Self {
+        Self {
+            said: None,
+            sum: Refused { budget: 0, budget_bytes: 0, room: 0, room_bytes: 0 },
+        }
+    }
+
+    /// Adds the refusals of one report. Returns the refusals to say now and
+    /// the time since the last line (`None` for the first), at most once a
+    /// [`REFUSALS_EVERY`]; the sums start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        r: Refused,
+    ) -> Option<(Refused, Option<std::time::Duration>)> {
+        let sum = &mut self.sum;
+        // Saturating: a garbage estimate must not panic a debug build.
+        sum.budget = sum.budget.saturating_add(r.budget);
+        sum.budget_bytes = sum.budget_bytes.saturating_add(r.budget_bytes);
+        sum.room = sum.room.saturating_add(r.room);
+        sum.room_bytes = sum.room_bytes.saturating_add(r.room_bytes);
+        if sum.budget == 0 && sum.room == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        if since.is_some_and(|d| d < REFUSALS_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.sum), since))
+    }
+
+    /// Whether refusals are summed but not said yet.
+    fn held(&self) -> bool {
+        self.sum != Refused::default()
+    }
+}
+
+/// Whether a report must take [`REFUSALS`]' lock: it has refusals (or their
+/// bytes) to add, or some are held for a later line.
+fn must_note(r: Refused, held: bool) -> bool {
+    held || r != Refused::default()
+}
+
+/// The INFO line of the refusals `r` said `since` the last (`None`: since
+/// the start), with the title's pool's use and budget in bytes and where
+/// the budget came from ([`budget_from`]).
+fn refusals_line(
+    r: Refused,
+    since: Option<std::time::Duration>,
+    used: u64,
+    budget: u64,
+    from: &str,
+) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    let refusals = if r.budget == 1 { "refusal" } else { "refusals" };
+    format!(
+        "streamed memory: {} {refusals} of {:.1} MB in all for the title's budget and {} of {:.1} MB \
+         for room in the arena {since} (in use {:.1} MB of a {:.1} MB budget, {from}); while \
+         refused, the title may show lower-detail or missing streamed models and textures",
+        r.budget,
+        mb(r.budget_bytes),
+        r.room,
+        mb(r.room_bytes),
+        mb(used),
+        mb(budget),
+    )
+}
+
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
+static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
+/// [`Refusals::held`] as of the last report, so a report with nothing
+/// refused and nothing held skips the lock.
+static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The title's streamed pool's use and budget, in bytes.
+fn title_use() -> (u64, u64) {
+    let t = title();
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, for the log.
+    unsafe {
+        (
+            (t.used as *const u64).read_volatile(),
+            (t.budget as *const u64).read_volatile(),
+        )
+    }
+}
+
+/// The shortest time between two INFO lines of content given up.
+/// The shortest time between two lines of content given up once the session's
+/// first has gone out at INFO.
+const GIVEN_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Content given up since the last line about it, so a pool losing pages shows
+/// in the log of every build (the frame line below is DEBUG only, and its own
+/// window counters are compiled out of a release build) without a line each
+/// second.
+///
+/// The first line of a session is INFO and the rest DEBUG, because giving
+/// pages back is **routine**: [`crate::streamed::placed`] discards the
+/// texture pages of every chunk it places, so a healthy pool feeding a moving
+/// camera does this constantly. Said at INFO every minute it would bury the
+/// file it is meant to help read, and it would stop meaning "something went
+/// missing". One INFO line states the fact once; the rate is what the log is
+/// for, and `LARP_LOG` can turn the rest on.
+struct GivenUp {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    /// [`crate::mips::given_up_bytes`] as of the last report.
+    seen: u64,
+    /// Bytes given up since the last line: added to at each report, said
+    /// (and reset) when the line goes out.
+    pending: u64,
+}
+
+impl GivenUp {
+    const fn new() -> Self {
+        Self { said: None, seen: 0, pending: 0 }
+    }
+
+    /// Adds one report's total and returns the bytes to say now with the
+    /// time since the last line (`None` for the first) and whether this is
+    /// the session's first line, at most once a [`GIVEN_UP_EVERY`]; the bytes
+    /// start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Option<(u64, Option<std::time::Duration>, bool)> {
+        // Saturating: the total counts from the start, so this cannot go
+        // back, but a garbage figure must not panic a debug build.
+        self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
+        // Monotonic even if two reports arrive out of order: a caller samples
+        // the total before taking the lock, so an older sample can reach
+        // `note` after a newer one. Setting `seen` backwards would make the
+        // next report count the same bytes again (a double count in a line
+        // meant to be conservative). The total only ever rises, so the larger
+        // sample is always the newer one.
+        self.seen = self.seen.max(total);
+        if self.pending == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        let first = self.said.is_none();
+        if since.is_some_and(|d| d < GIVEN_UP_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.pending), since, first))
+    }
+}
+
+static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
+
+/// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
+/// given up to say now, or `None` if no line is due.
+///
+/// The lock is taken on every report, with no atomics in front of it. A
+/// fast path that skipped the lock when "nothing moved and nothing is held"
+/// cannot be made correct with two relaxed counters: a report can read
+/// `held = false` before another thread's report sets `held = true` and
+/// advances `seen`, then read that new `seen`, and skip the lock while bytes
+/// are held for a line. If the total never rose again those bytes would
+/// never be said. One counter would have to carry both facts, i.e. be the
+/// same lock under another name.
+///
+/// What the unlock costs is nothing worth the care: [`line`] runs off the
+/// meter's frame, so this is a few times a second on the presenter's own
+/// thread, and `note` returns before doing any work when there is nothing to
+/// say.
+///
+/// The window figure has to be a difference taken here. `mips` counts the
+/// total since the start in every build ([`crate::mips::given_up_bytes`]),
+/// but the per-window counters for the same quantity beside it
+/// (`DISCARDED_BYTES`, `RESET_BYTES`) are compiled out of a release build
+/// (`crate::mips::add`), and the one line that prints them is DEBUG.
+fn given_up_since(
+    now: std::time::Instant,
+) -> Option<(u64, Option<std::time::Duration>, bool)> {
+    let total = crate::mips::given_up_bytes();
+    let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    // `note` keeps `seen` monotonic itself, so a sample taken before another
+    // caller's is harmless: it adds nothing and says nothing.
+    g.note(now, total)
+}
+
+/// The line of `bytes` of loaded textures' pages given up `since` the last
+/// line (`None`: since the process started).
+///
+/// It does not say whether anything was also refused for the budget: that
+/// has a line of its own (#631), and guessing here could contradict it.
+/// What it does say is where the bytes went, because that is the part a
+/// reader of the log would otherwise have to infer from silence.
+///
+/// The first line counts from process start, not from the layer's start:
+/// [`crate::mips::given_up_bytes`] is a plain atomic that begins at zero, and
+/// nothing seeds it, so the only interval the first figure can honestly be is
+/// the whole process's.
+fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the process started".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: {:.1} MB of loaded textures' pages given up to the system {since}; those bytes are still \
+         committed and their textures are on the card, so a texture read again from there is fetched from storage \
+         rather than found in the PC's memory",
+        mb(bytes)
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
-    let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let refused = Refused {
+        budget: n[REFUSED_BUDGET],
+        budget_bytes: n[REFUSED_BUDGET_BYTES],
+        room: n[REFUSED_ROOM],
+        room_bytes: n[REFUSED_ROOM_BYTES],
+    };
+    let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
+        let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+        let said = r.note(std::time::Instant::now(), refused);
+        REFUSALS_HELD.store(r.held(), Relaxed);
+        said
+    } else {
+        None
+    };
+    if let Some((r, since)) = said {
+        let (used, budget) = title_use();
+        let from = BUDGET_FROM.load(Relaxed);
+        let words = budget_from(from);
+        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
+    }
+    // Content the pool gave back to the system while refusing nothing: the
+    // case the refusal line above (#631) cannot cover, and the common one once
+    // the pool rests at its budget rather than above it. Above the DEBUG return
+    // below, so it can be said in every build - at INFO once a session, since
+    // `crate::streamed::placed` gives pages up routinely and a repeating INFO
+    // line would both bury the log and stop meaning anything; every later
+    // line is DEBUG.
+    if let Some((bytes, since, first)) = given_up_since(std::time::Instant::now()) {
+        if first {
+            tracing::info!("{}", given_up_line(bytes, since));
+        } else {
+            tracing::debug!("{}", given_up_line(bytes, since));
+        }
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
-    let t = title();
-    // SAFETY: the title's counters, eight bytes each in its image; read
-    // without its lock, for the log.
-    let (used, budget) =
-        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
-    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     tracing::debug!(
@@ -1076,6 +1468,7 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
@@ -1086,7 +1479,13 @@ mod tests {
         // No ask: a third of the smaller of process budget and the adapter's
         // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // A third under the floor is raised to it: a 6 GB card's process
+        // budget (5226 MB) would give 1742 MB, which the title cannot fit
+        // in (#3080); an asked-for budget under it still stands.
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
+        assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1097,5 +1496,279 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
+        Refused { budget, budget_bytes, room, room_bytes }
+    }
+
+    #[test]
+    fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
+        let mut resting = Vec::with_capacity(8);
+        resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
+        let capacity = resting.capacity();
+        let mut released = [0u32; 2];
+        let mut released_count = 0;
+
+        settle_resting(
+            &mut resting,
+            |page, _| page % 2 == 0,
+            |page, _, _| {
+                released[released_count] = page;
+                released_count += 1;
+            },
+        );
+
+        released.sort_unstable();
+        assert_eq!(released, [1, 3]);
+        assert_eq!(resting.len(), 2);
+        assert!(resting.iter().all(|(page, _, _)| page % 2 == 0));
+        assert_eq!(resting.capacity(), capacity);
+
+        for _ in 0..32 {
+            settle_resting(
+                &mut resting,
+                |_, _| true,
+                |_, _, _| panic!("in-flight entries must remain"),
+            );
+            assert_eq!(resting.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn refusals_quiet_until_a_hand_out_is_refused() {
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        assert_eq!(r.note(t0, Refused::default()), None);
+        assert_eq!(r.note(t0 + Duration::from_secs(600), Refused::default()), None);
+    }
+
+    #[test]
+    fn first_refusal_said_at_once_then_at_most_once_a_period() {
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            r.note(t0, refused(3, 3 << 20, 1, 64 << 10)),
+            Some((refused(3, 3 << 20, 1, 64 << 10), None))
+        );
+        // Within the period: counted and summed, not said.
+        assert_eq!(
+            r.note(t0 + Duration::from_secs(1), refused(5, 5 << 20, 0, 0)),
+            None
+        );
+        assert_eq!(
+            r.note(
+                t0 + REFUSALS_EVERY - Duration::from_millis(1),
+                refused(2, 8 << 10, 4, 4 << 20)
+            ),
+            None
+        );
+        // At the period: the sums since the last line, per reason, and the time since it.
+        assert_eq!(
+            r.note(t0 + REFUSALS_EVERY, Refused::default()),
+            Some((refused(7, (5 << 20) + (8 << 10), 4, 4 << 20), Some(REFUSALS_EVERY)))
+        );
+        // Counts and bytes start again from zero.
+        assert_eq!(r.note(t0 + 3 * REFUSALS_EVERY, Refused::default()), None);
+        assert_eq!(
+            r.note(t0 + 3 * REFUSALS_EVERY, refused(0, 0, 2, 128 << 10)),
+            Some((refused(0, 0, 2, 128 << 10), Some(2 * REFUSALS_EVERY)))
+        );
+    }
+
+    #[test]
+    fn refusals_line_says_the_bytes_refused_per_reason() {
+        let line = refusals_line(
+            refused(12, 48 << 20, 3, 1_258_291),
+            Some(REFUSALS_EVERY),
+            1998 << 20,
+            2000 << 20,
+            budget_from(BUDGET_AUTO),
+        );
+        assert_eq!(
+            line,
+            "streamed memory: 12 refusals of 48.0 MB in all for the title's budget and 3 of 1.2 MB \
+             for room in the arena in the last 60 s (in use 1998.0 MB of a 2000.0 MB budget, \
+             automatic for this card's memory); while refused, the title may show lower-detail or \
+             missing streamed models and textures"
+        );
+        let first = refusals_line(
+            refused(1, 64 << 10, 0, 0),
+            None,
+            0,
+            0,
+            budget_from(BUDGET_TITLES),
+        );
+        assert!(first.contains(
+            "1 refusal of 0.1 MB in all for the title's budget and 0 of 0.0 MB for room in the \
+             arena since the start (in use 0.0 MB of a 0.0 MB budget, the title's own)"
+        ));
+        assert_eq!(budget_from(BUDGET_ASKED), "asked for at launch");
+    }
+
+    #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
+    }
+
+    #[test]
+    fn the_lock_is_taken_only_with_refusals_new_or_held() {
+        assert!(!must_note(Refused::default(), false));
+        assert!(must_note(Refused::default(), true));
+        assert!(must_note(refused(0, 0, 1, 0), false));
+        // Bytes swapped in the report after their count still go in.
+        assert!(must_note(refused(0, 64 << 10, 0, 0), false));
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        assert!(!r.held());
+        assert!(r.note(t0, refused(1, 1, 0, 0)).is_some());
+        assert!(!r.held());
+        assert_eq!(r.note(t0, refused(0, 0, 1, 1)), None);
+        assert!(r.held());
+        assert!(r.note(t0 + REFUSALS_EVERY, Refused::default()).is_some());
+        assert!(!r.held());
+    }
+
+    #[test]
+    fn refusal_sums_saturate() {
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        assert!(r.note(t0, refused(1, 1, 0, 0)).is_some());
+        assert_eq!(r.note(t0, refused(1, u64::MAX, 0, 0)), None);
+        assert_eq!(
+            r.note(t0 + REFUSALS_EVERY, Refused::default()),
+            Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
+        );
+    }
+
+    #[test]
+    fn content_given_up_while_nothing_is_refused_says_a_line_at_most_once_a_minute() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up since the start: no line, however many reports.
+        assert_eq!(g.note(t0, 0), None);
+        assert_eq!(g.note(t0 + Duration::from_secs(3), 0), None);
+        // The first bytes given up say a line at once, the whole window, and
+        // are marked as the session's first so the caller can say it at INFO.
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(10), 8 * MIB),
+            Some((8 * MIB, None, true))
+        );
+        // Then the throttle holds, but the bytes are kept, not dropped.
+        assert_eq!(g.note(t0 + Duration::from_secs(30), 12 * MIB), None);
+        // A report one millisecond early is still too early.
+        assert_eq!(
+            g.note(
+                t0 + GIVEN_UP_EVERY + Duration::from_secs(10) - Duration::from_millis(1),
+                20 * MIB
+            ),
+            None
+        );
+        // At the minute the window's bytes go out together. (The gap is
+        // from when the last line was said, at t0 + 10 s.) This one is not
+        // the session's first, so it is for DEBUG.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY + Duration::from_secs(10), 20 * MIB),
+            Some((12 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // A report where the total did not move says nothing, even once the
+        // throttle has expired.
+        assert_eq!(g.note(t0 + Duration::from_secs(150), 20 * MIB), None);
+        // The next window counts from where the last line left the total,
+        // and says how long it has been since that line.
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(200), 28 * MIB),
+            Some((8 * MIB, Some(Duration::from_secs(130)), false))
+        );
+    }
+
+    #[test]
+    fn a_line_about_given_up_content_says_the_window_and_its_limit() {
+        let first = given_up_line(3 << 20, None);
+        assert!(first.contains("3.0 MB"), "{first}");
+        // The counter is process-wide and starts at zero, so the first line
+        // must not claim to cover only the layer's own lifetime.
+        assert!(first.contains("since the process started"), "{first}");
+        assert!(!first.contains("since the layer started"), "{first}");
+        // It must not claim anything about refusals: that is #631's line.
+        assert!(!first.contains("nothing refused"), "{first}");
+        assert!(first.contains("committed"), "{first}");
+        let later = given_up_line((3 << 20) + (1 << 19), Some(GIVEN_UP_EVERY));
+        assert!(later.contains("3.5 MB"), "{later}");
+        assert!(later.contains("in the last 60 s"), "{later}");
+    }
+
+    #[test]
+    fn a_report_whose_total_has_not_moved_still_says_the_bytes_it_holds() {
+        // The bug this guards, in both the shapes it had: a report that
+        // only asked whether the total moved would skip the lock, and bytes
+        // held back by the throttle would wait for the next page given up -
+        // which on a pool that has gone quiet may never come. Reading the
+        // "held" flag beside the total as two relaxed atomics let a report
+        // read a stale "not held" against a fresh total and skip the lock
+        // with bytes held, so the lock is now taken on every report.
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up yet: the lock changes nothing.
+        assert_eq!(g.note(t0, 0), None);
+        // The first bytes go out at once, so the window opens.
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // More bytes inside the throttle are held, not said.
+        assert_eq!(g.note(t0 + Duration::from_secs(5), 20 * MIB), None);
+        // The total then does not move at all. A report whose fast path
+        // asked "did it move, and is anything held?" could answer "no" with
+        // a stale flag and never take the lock again; taking it, the held
+        // bytes go out as soon as the throttle allows, with no further page
+        // given up needed.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 20 * MIB),
+            Some((10 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // And with them said, further reports with nothing new are quiet.
+        assert_eq!(g.note(t0 + Duration::from_secs(200), 20 * MIB), None);
+    }
+
+    #[test]
+    fn an_older_report_arriving_late_does_not_count_its_bytes_twice() {
+        // The total is sampled before the lock, so with more than one caller
+        // an older sample can reach `note` after a newer one. `seen` must then
+        // stay at the larger figure, or the next report sees a fall, adds the
+        // difference again, and the line overstates what was given up.
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // A stale sample of 8 MiB arrives after the 10 MiB one. Nothing new was
+        // given up, so it must neither say a line nor move `seen` back.
+        assert_eq!(g.note(t0 + Duration::from_secs(1), 8 * MIB), None);
+        assert_eq!(g.seen, 10 * MIB);
+        // The next genuine rise counts only the bytes beyond 10 MiB.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
+            Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
     }
 }
