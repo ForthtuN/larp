@@ -7911,6 +7911,86 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// The mip recording's successful first encounters stay in their original
+/// order in the vector. Only larger batches need a pointer-to-index map.
+struct MipSeenIndex {
+    enabled: bool,
+    by_pointer: Option<FastMap<usize, usize>>,
+}
+
+impl MipSeenIndex {
+    const LINEAR_LIMIT: usize = 16;
+
+    fn new(enabled: bool) -> Self {
+        Self { enabled, by_pointer: None }
+    }
+
+    fn find_or_insert<T>(
+        &mut self,
+        seen: &mut Vec<T>,
+        pointer: usize,
+        pointer_of: impl Fn(&T) -> usize,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Option<usize> {
+        let found = match &self.by_pointer {
+            Some(index) => index.get(&pointer).copied(),
+            None => seen.iter().position(|s| pointer_of(s) == pointer),
+        };
+        if found.is_some() {
+            return found;
+        }
+        // A failed materialization is not an encounter: later ops may retry.
+        let entry = make()?;
+        let i = seen.len();
+        seen.push(entry);
+        if let Some(index) = &mut self.by_pointer {
+            index.insert(pointer, i);
+        } else if self.enabled && seen.len() > Self::LINEAR_LIMIT {
+            self.by_pointer = Some(seen.iter().enumerate().map(|(i, s)| (pointer_of(s), i)).collect());
+        }
+        Some(i)
+    }
+}
+
+#[cfg(test)]
+mod mip_seen_index_tests {
+    use super::MipSeenIndex;
+
+    #[test]
+    fn successful_encounters_keep_order_across_threshold() {
+        let mut index = MipSeenIndex::new(true);
+        let mut seen = Vec::new();
+        for i in 0..MipSeenIndex::LINEAR_LIMIT {
+            let key = 100 - i;
+            assert_eq!(index.find_or_insert(&mut seen, key, |s| *s, || Some(key)), Some(i));
+        }
+        assert!(index.by_pointer.is_none());
+        assert_eq!(index.find_or_insert(&mut seen, 100, |s| *s, || panic!("existing key")), Some(0));
+        assert_eq!(index.find_or_insert(&mut seen, 9, |s| *s, || None), None);
+        assert!(index.by_pointer.is_none());
+        assert_eq!(index.find_or_insert(&mut seen, 9, |s| *s, || Some(9)), Some(MipSeenIndex::LINEAR_LIMIT));
+        assert_eq!(index.by_pointer.as_ref().unwrap().len(), seen.len());
+        assert_eq!(index.find_or_insert(&mut seen, 100, |s| *s, || panic!("existing key")), Some(0));
+        assert_eq!(index.find_or_insert(&mut seen, 9, |s| *s, || panic!("existing key")), Some(MipSeenIndex::LINEAR_LIMIT));
+        assert_eq!(index.find_or_insert(&mut seen, 8, |s| *s, || None), None);
+        assert_eq!(index.find_or_insert(&mut seen, 8, |s| *s, || Some(8)), Some(MipSeenIndex::LINEAR_LIMIT + 1));
+        assert_eq!(seen, (0..MipSeenIndex::LINEAR_LIMIT).map(|i| 100 - i).chain([9, 8]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn disabled_index_remains_linear_and_retries_failures() {
+        let mut index = MipSeenIndex::new(false);
+        let mut seen = Vec::new();
+        for i in 0..=MipSeenIndex::LINEAR_LIMIT {
+            assert_eq!(index.find_or_insert(&mut seen, i, |s| *s, || Some(i)), Some(i));
+        }
+        assert_eq!(index.find_or_insert(&mut seen, 99, |s| *s, || None), None);
+        assert_eq!(index.find_or_insert(&mut seen, 99, |s| *s, || Some(99)), Some(MipSeenIndex::LINEAR_LIMIT + 1));
+        assert_eq!(index.find_or_insert(&mut seen, 0, |s| *s, || panic!("existing key")), Some(0));
+        assert!(index.by_pointer.is_none());
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8872,14 +8952,12 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
-                return Some(i);
-            }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+        fn find(index: &mut MipSeenIndex, seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            index.find_or_insert(seen, std::sync::Arc::as_ptr(hosted) as usize, |s| std::sync::Arc::as_ptr(&s.hosted) as usize, || {
+                let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+                Some(Seen { hosted: hosted.clone(), texture, state })
+            })
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -8893,11 +8971,15 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let optimized = crate::cpuflow::mips();
+        let mut index = MipSeenIndex::new(optimized);
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
+        let mut cpuflow_recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::MipRecord);
+        cpuflow_recording.items(ops.len());
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
@@ -8905,10 +8987,15 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut index, &mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                if optimized {
+                                    list.ResourceBarrier(&barriers);
+                                    barriers.clear();
+                                } else {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8925,13 +9012,18 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut index, &mut seen, from), find(&mut index, &mut seen, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                if optimized {
+                                    list.ResourceBarrier(&barriers);
+                                    barriers.clear();
+                                } else {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8948,7 +9040,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut index, &mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -8969,6 +9061,8 @@ impl Host {
                 Ok(())
             })()
         };
+        drop(cpuflow_recording);
+        drop(index);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
