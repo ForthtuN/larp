@@ -3,8 +3,11 @@
 - Base: Larp 1.3.1 upstream-only snapshot [01a5913](https://github.com/ForthtuN/larp/commit/01a5913403c77f5f86823079791e963f92998daf).
 - Branch: `work/cpuflow`. No heap changes or dependencies. Compatibility target: [Heap work 259b399](https://github.com/ForthtuN/larp/commit/259b399b1b09332870ce04844ff784082c059d70); do not modify that branch.
 - Goal: higher real/base FPS at unchanged rendering quality, first target +15% or more; no ceiling and no measured gain yet.
-- New work: opt-in CPUFlow switches and aggregate wall-time diagnostics. Mip/submission optimizations in development. No additional upstream PR integrated yet; existing custom PRs #5496, #5498 and #5499 are intentionally not duplicated.
-- `LARP_CPUFLOW=1` enables the package; `LARP_CPUFLOW_MIPS=0` or `LARP_CPUFLOW_SUBMIT=0` isolates a component. Default master off. `LARP_CPUFLOW_DIAG=1` also works with CPUFlow off; logs aggregate scope timings, not exclusive CPU time. Flags latched at process start.
+- [a796055](https://github.com/ForthtuN/larp/commit/a796055): independent CPUFlow flags and diagnostics; [5f3f2d6](https://github.com/ForthtuN/larp/commit/5f3f2d6): interval telemetry including planning/blocking/texture send.
+- [8859d94](https://github.com/ForthtuN/larp/commit/8859d94): mip recording uses a pointer index after 16 distinct successful encounters and reuses barrier scratch, preserving operation/state/publication order and retries.
+- [e8917d8](https://github.com/ForthtuN/larp/commit/e8917d8): ordered stale-span identity index and in-place sorted range joins; unchanged fence/merge budgets and interval semantics.
+- [fdb88b6](https://github.com/ForthtuN/larp/commit/fdb88b6): isolated Windows GitHub Actions validation. No external PRs imported into CPUFlow; custom PRs #5496, #5498 and #5499 are not duplicated.
+- `LARP_CPUFLOW=1` enables the package; `LARP_CPUFLOW_MIPS=0` or `LARP_CPUFLOW_SUBMIT=0` disables an individual component. Default master off. `LARP_CPUFLOW_DIAG=1` also works with CPUFlow off; logs aggregate scope timings, not exclusive CPU time. All flags are latched at first use for the process; set before launching.
 - CI/build/test only through GitHub Actions. No game launch, installation or local tests by the agents.
 - Test plan: same EXE/settings/save/route with CPUFlow off/on, first FG off and then FG x3 regression, keep heap flags constant. Real frame times, draw load and visual/stability checks are required.
-- Submission worker: adaptive ordered stale-span pointer index (16 distinct copies before indexing), in-place sorted range joins, and opt-in interval diagnostics; deterministic equivalence tests added. CI and gameplay validation pending.
+- Validation pending: CI regression tests and gameplay A/B. The slow-stage log samples do not establish the fraction of critical-path time spent in these particular operations. No FPS gain is claimed yet.
