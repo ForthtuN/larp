@@ -1621,6 +1621,19 @@ fn cache_trim_enabled() -> bool {
     })
 }
 
+// Reproduce the V2.4 cache policy from 530a422 for an isolated A/B test.
+// Keep the V2.4 compaction and cache-trim switches enabled. The newer
+// credit/cooldown policy remains the default; remove this test switch
+// once the regression is isolated.
+fn cache_v24_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_TEXHEAP_V24").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(enabled, "V2.4 cache policy A/B (LARP_TEXHEAP_V24)");
+        enabled
+    })
+}
+
 // A target miss is not a failed placement. At moderate pressure, spare
 // physical budget and already-reserved free pieces can coexist with a
 // constantly emptied cache. Give the isolated-eviction reserve a small,
@@ -1634,6 +1647,9 @@ const TRIM_SHORTAGE_FRAMES: u64 = 120;
 static TRIM_SHORTAGE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn note_trim_shortage() {
+    if cache_v24_enabled() {
+        return;
+    }
     TRIM_SHORTAGE_UNTIL.fetch_max(crate::frame::current().saturating_add(TRIM_SHORTAGE_FRAMES), Relaxed);
 }
 
@@ -1665,6 +1681,17 @@ fn trim_pressure(f: crate::cardmem::Figures, legacy: bool, cache: bool, shortage
     (needed, reclaim)
 }
 
+// V2.4 never discounts the reserve. On every reclaim branch its requested
+// slack is exactly f.reserve(), so the existing full-reserve reclaim path
+// is also identical to V2.4.
+fn trim_pressure_for_policy(f: crate::cardmem::Figures, legacy: bool, cache: bool, shortage: bool, v24: bool) -> (u64, bool) {
+    trim_pressure(f, legacy, cache, shortage || v24)
+}
+
+fn current_trim_pressure(f: crate::cardmem::Figures, frame: u64) -> (u64, bool) {
+    trim_pressure_for_policy(f, heap_trim_enabled(), cache_trim_enabled(), trim_shortage(frame), cache_v24_enabled())
+}
+
 // Snapshot for the existing periodic memory line, not a new per-frame log
 // or allocator query. This is the current policy, not a count of evictions.
 pub(crate) fn cache_trim_status(f: crate::cardmem::Figures) -> String {
@@ -1672,10 +1699,11 @@ pub(crate) fn cache_trim_status(f: crate::cardmem::Figures) -> String {
         return String::new();
     }
     let shortage = trim_shortage(crate::frame::current());
-    let (needed, reclaim) = trim_pressure(f, heap_trim_enabled(), true, shortage);
+    let v24 = cache_v24_enabled();
+    let (needed, reclaim) = trim_pressure_for_policy(f, heap_trim_enabled(), true, shortage, v24);
     format!(
-        "; cache trim: isolated reserve {} MB (full reserve {} MB), shortage cooldown {}, whole-block reclaim {}",
-        needed >> 20, f.reserve() >> 20, shortage, reclaim
+        "; cache trim: isolated reserve {} MB (full reserve {} MB), shortage cooldown {}, whole-block reclaim {}, V2.4 policy {}",
+        needed >> 20, f.reserve() >> 20, shortage, reclaim, v24
     )
 }
 
@@ -1871,7 +1899,7 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut pool_free = heaps.saturating_sub(taken);
-        let (needed, reclaim) = trim_pressure(f, heap_trim_enabled(), cache_trim_enabled(), trim_shortage(frame));
+        let (needed, reclaim) = current_trim_pressure(f, frame);
         let reclaim_reserve = f.reserve();
         // Below the hard budget don't scan blocks if even the existing
         // reserve is missing: the planner cannot safely release any then.
@@ -1953,6 +1981,38 @@ impl Store {
 mod heap_reclaim_tests {
     use super::*;
     use crate::texheap::PieceStats;
+
+    #[test]
+    fn v24_switch_matches_original_policy_and_leaves_newer_policy_unchanged() {
+        const MB: u64 = 1 << 20;
+        for budget in [0, MB, 4096 * MB, 13_264 * MB, 14_400 * MB] {
+            let mut f = crate::cardmem::Figures { budget, system: budget, used: 0 };
+            let target = f.target();
+            let reserve = f.reserve();
+            for used in [0, target.saturating_sub(reserve), target, target.saturating_add(1),
+                budget.saturating_sub(256 * MB), budget.saturating_sub(1), budget, budget + 128 * MB] {
+                f.used = used;
+                for legacy in [false, true] {
+                    for cache in [false, true] {
+                        // Original V2.4 (530a422) decision, without reserve credit.
+                        let reclaim = (legacy && used >= budget)
+                            || (cache && used > target && used < budget);
+                        let needed = if reclaim { reserve } else {
+                            used.saturating_add(reserve).saturating_sub(target)
+                        };
+                        for shortage in [false, true] {
+                            assert_eq!(trim_pressure_for_policy(f, legacy, cache, shortage, true), (needed, reclaim));
+                            assert_eq!(trim_pressure_for_policy(f, legacy, cache, shortage, false),
+                                trim_pressure(f, legacy, cache, shortage));
+                        }
+                        if reclaim {
+                            assert_eq!(needed, reserve);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn cache_trim_off_and_shortage_fallback_preserve_previous_policy() {
@@ -3081,7 +3141,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        trim_pressure(f, heap_trim_enabled(), cache_trim_enabled(), trim_shortage(crate::frame::current())).0 >> 20
+                        current_trim_pressure(f, crate::frame::current()).0 >> 20
                     )
                 });
                 format!(
