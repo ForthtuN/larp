@@ -9168,12 +9168,16 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         let _retire_diag = crate::stream_diag::Scope::new("host.texture_retire_mirror");
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
-        }
+        crate::stream_diag::measure("host.texture_retire_uploads", || {
+            retire_unique_upload_buffers(
+                drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+            );
+        });
+        crate::stream_diag::measure("host.texture_mirror_slots", || {
+            for handle in drained.mirrors {
+                crate::descriptor::mirror_now(handle);
+            }
+        });
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -14930,6 +14934,22 @@ impl Host {
         }
     }
 
+    /// Optional unused upload memory made ahead from an existing heap only.
+    /// No new heap, committed fallback or global refusal latch on a miss.
+    pub(crate) fn upload_buffer_ahead(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let buffer = crate::heaps::upload_existing(&self.device, Pool::Upload, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole; the worker publishes
+        // only the successfully mapped, never-written resource.
+        crate::stream_diag::measure("host.upload_ahead_map", || unsafe {
+            buffer.Map(0, None, Some(&mut data))
+        }).ok()?;
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Some((buffer, data.cast()))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -14948,7 +14968,9 @@ impl Host {
         ) {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if crate::stream_diag::measure("host.upload_map", || unsafe {
+                buffer.Map(0, None, Some(&mut data))
+            }).is_ok() {
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, data.cast()));
             }
@@ -14974,7 +14996,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let made = crate::stream_diag::measure("host.upload_committed_map", || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -14988,7 +15010,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -15604,6 +15626,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            crate::texevents::report_upload_ahead();
             crate::stream_diag::report();
             let [stream_bursts, slow_presents, gated_submissions, max_drain_us, max_upload_estimate, max_hitch_us] =
                 COMPACT_GATE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));

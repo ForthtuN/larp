@@ -38,6 +38,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.98.1
       LARP_HEAP_TUNING: '1'
+      LARP_HEAP_V27: '1'
       LARP_TEXHEAP_COMPACT: '1'
       LARP_TEXHEAP_CACHE_TRIM: '1'
       LARP_PERF_5496: '1'
@@ -75,6 +76,7 @@ jobs:
       - name: RC4 baseline paths with experiments off
         env:
           LARP_HEAP_TUNING: '0'
+          LARP_HEAP_V27: '0'
           LARP_TEXHEAP_COMPACT: '0'
           LARP_TEXHEAP_CACHE_TRIM: '0'
           LARP_PERF_5496: '0'
@@ -82,6 +84,10 @@ jobs:
           LARP_PERF_5499: '0'
         shell: pwsh
         run: |
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib pager::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib shadow::tests

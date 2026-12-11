@@ -36,7 +36,8 @@
 //! otherwise make and release a heap at the boundary, also while the card's
 //! use is past the layer's target, where it stays on a small card. So
 //! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
+//! heap. The opt-in V2.7 upload policy can retain one additional empty
+//! upload heap while host RAM permits. A heap's number stays its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
@@ -176,15 +177,17 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Optional second empty upload heap, enabled by the periodic RAM sample.
+    keep_extra_empty: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -193,6 +196,36 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn upload_measured_pools(upload: bool) -> std::sync::MutexGuard<'static, [Pool; 4]> {
+    let wait = upload.then(|| crate::stream_diag::Scope::new("heaps.upload_pools_wait"));
+    let guard = pools();
+    drop(wait);
+    guard
+}
+
+const EXTRA_UPLOAD_RAM_FLOOR: u64 = 2 << 30;
+
+fn extra_upload_spare(available: Option<u64>) -> bool {
+    available.is_some_and(|bytes| bytes >= EXTRA_UPLOAD_RAM_FLOOR)
+}
+
+fn empty_limit(kind: usize, keep_extra: bool, over_target: bool) -> usize {
+    if over_target && kind == Kind::Card as usize {
+        0
+    } else if kind == Kind::Upload as usize && keep_extra {
+        2
+    } else {
+        1
+    }
+}
+
+/// Remove only completely empty slots beyond the spare limit. Live slots
+/// and their indices are untouched. The caller drops returned heaps unlocked.
+fn trim_spares<T>(slots: &mut [Option<T>], keep: usize, empty: impl Fn(&T) -> bool) -> Vec<T> {
+    slots.iter_mut().filter(|h| h.as_ref().is_some_and(&empty))
+        .skip(keep).filter_map(Option::take).collect()
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -210,8 +243,13 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    take_with_growth(device, kind, len, true)
+}
+
+#[track_caller]
+fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> Option<(ID3D12Heap, usize, u64)> {
     {
-        let mut pools = pools();
+        let mut pools = upload_measured_pools(kind == Kind::Upload);
         let pool = &mut pools[kind as usize];
         let fullest = pool
             .heaps
@@ -229,7 +267,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free.take(at, n, len);
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if !grow || pool.refused {
             return None;
         }
     }
@@ -251,9 +289,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = {
+        let _diag = (kind == Kind::Upload).then(|| crate::stream_diag::Scope::new("heaps.upload_create_heap"));
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
+        let mut pools = upload_measured_pools(kind == Kind::Upload);
         let pool = &mut pools[kind as usize];
         if !pool.refused {
             pool.refused = true;
@@ -273,7 +314,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
     };
-    let mut pools = pools();
+    let mut pools = upload_measured_pools(kind == Kind::Upload);
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -301,12 +342,14 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let over_target = crate::perf_flags::heap_tuning() && kind == Kind::Card as usize
         && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     let released = {
-        let mut pools = pools();
+        let mut pools = upload_measured_pools(kind == Kind::Upload as usize);
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (over_target || other_empty()) {
+        let limit = empty_limit(kind, pool.keep_extra_empty, over_target);
+        let other_empty = || pool.heaps.iter().enumerate()
+            .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).take(limit).count();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() >= limit {
             pool.heaps[heap].take()
         } else {
             None
@@ -317,6 +360,40 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        let _diag = (kind == Kind::Upload as usize).then(|| crate::stream_diag::Scope::new("heaps.upload_release_heap"));
+        drop(h);
+    }
+}
+
+/// Periodically refresh the optional upload spare policy. Sample RAM before
+/// taking POOLS and release only fully empty surplus heaps after unlocking.
+/// A failed memory query conservatively restores the legacy one-spare rule.
+fn trim_upload_spares() {
+    if !crate::perf_flags::heap_v27() { return; }
+    let available = crate::host::available_physical_ram();
+    let keep_extra = extra_upload_spare(available);
+    let (released, changed, kept_empty) = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        let changed = pool.keep_extra_empty != keep_extra;
+        pool.keep_extra_empty = keep_extra;
+        let released = trim_spares(&mut pool.heaps, empty_limit(Kind::Upload as usize, keep_extra, false), Heap::empty);
+        let kept_empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
+        (released, changed, kept_empty)
+    };
+    if changed || kept_empty > 1 || !released.is_empty() {
+        tracing::info!(
+            keep_extra,
+            kept_empty,
+            available_mib = ?available.map(|bytes| bytes >> 20),
+            released = released.len(),
+            "heap V2.7: optional second empty upload heap (128 MiB)"
+        );
+    }
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        let _diag = crate::stream_diag::Scope::new("heaps.upload_release_heap");
         drop(h);
     }
 }
@@ -324,6 +401,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 /// Releases any completely empty card-buffer heaps (even the spare) while VRAM
 /// use is above the layer's target.
 pub(crate) fn trim_empty() {
+    trim_upload_spares();
     if !crate::perf_flags::heap_tuning() { return; }
     if !crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
         return;
@@ -431,8 +509,40 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    buffer_with_growth(device, kind, pool, size, state, flags, true)
+}
+
+/// Speculative upload staging may use existing free pieces only. A miss
+/// never creates a heap, changes the refusal latch, or commits a buffer.
+#[track_caller]
+pub(crate) fn upload_existing(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+) -> Option<ID3D12Resource> {
+    buffer_with_growth(
+        device,
+        Kind::Upload,
+        pool,
+        size,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_FLAG_NONE,
+        false,
+    )
+}
+
+#[track_caller]
+fn buffer_with_growth(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    grow: bool,
+) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take_with_growth(device, kind, len, grow)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -446,18 +556,23 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = {
+        let _diag = (kind == Kind::Upload).then(|| crate::stream_diag::Scope::new("heaps.upload_create_placed"));
+        unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) }
+    };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = ?placed.err(),
-                size,
-                kind = kind as usize,
-                "a buffer could not be placed in a heap of ours: committed instead (said once)"
-            );
-        });
+        if grow {
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = ?placed.err(),
+                    size,
+                    kind = kind as usize,
+                    "a buffer could not be placed in a heap of ours: committed instead (said once)"
+                );
+            });
+        }
         return None;
     };
     let piece = Box::into_raw(Box::new(Piece {
@@ -556,6 +671,29 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_upload_spare_requires_ram_and_is_bounded() {
+        assert!(!extra_upload_spare(None));
+        assert!(!extra_upload_spare(Some(EXTRA_UPLOAD_RAM_FLOOR - 1)));
+        assert!(extra_upload_spare(Some(EXTRA_UPLOAD_RAM_FLOOR)));
+        assert_eq!(empty_limit(Kind::Upload as usize, false, false), 1);
+        assert_eq!(empty_limit(Kind::Upload as usize, true, false), 2);
+        for kind in [Kind::Card, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(empty_limit(kind as usize, true, false), 1);
+        }
+        assert_eq!(empty_limit(Kind::Card as usize, true, true), 0);
+    }
+
+    #[test]
+    fn trimming_upload_spares_preserves_live_slots_and_one_spare() {
+        let mut slots = [Some(0), Some(1), None, Some(0), Some(2), Some(0)];
+        assert_eq!(trim_spares(&mut slots, 2, |n| *n == 0), vec![0]);
+        assert_eq!(slots, [Some(0), Some(1), None, Some(0), Some(2), None]);
+        assert_eq!(trim_spares(&mut slots, 1, |n| *n == 0), vec![0]);
+        assert_eq!(slots, [Some(0), Some(1), None, None, Some(2), None]);
+        assert!(trim_spares(&mut slots, 1, |n| *n == 0).is_empty());
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {

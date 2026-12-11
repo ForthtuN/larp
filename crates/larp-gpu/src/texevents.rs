@@ -1121,6 +1121,235 @@ struct Arena {
     used: u64,
 }
 
+// SAFETY: the live, mapped D3D12 resource owns the mapping. Moving an arena
+// between threads does not access its bytes; only a caller holding a cut
+// writes its disjoint range, and QUEUE serializes cuts.
+unsafe impl Send for Arena {}
+
+const AHEAD_REFILL_AT: u64 = ARENA / 2;
+const AHEAD_MIN_RAM: u64 = 2 << 30;
+const AHEAD_RETRY: Duration = Duration::from_secs(5);
+const AHEAD_CHECK: Duration = Duration::from_secs(1);
+
+// One slot, including work in flight. No arena that has ever been cut is
+// returned here, even if its GPU submission has finished.
+enum AheadSlot<T> {
+    Idle,
+    Requested,
+    Creating,
+    Ready(T),
+}
+
+struct Ahead<T> {
+    slot: AheadSlot<T>,
+    retry_at: Option<Instant>,
+}
+
+impl<T> Ahead<T> {
+    const fn new() -> Self {
+        Self { slot: AheadSlot::Idle, retry_at: None }
+    }
+
+    fn request(&mut self, now: Instant) -> bool {
+        if !matches!(self.slot, AheadSlot::Idle) || self.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.slot = AheadSlot::Requested;
+        true
+    }
+
+    fn begin(&mut self) -> bool {
+        if !matches!(self.slot, AheadSlot::Requested) {
+            return false;
+        }
+        self.slot = AheadSlot::Creating;
+        true
+    }
+
+    fn complete(&mut self, made: Option<T>, now: Instant) {
+        debug_assert!(matches!(self.slot, AheadSlot::Creating));
+        if let Some(made) = made {
+            self.slot = AheadSlot::Ready(made);
+            self.retry_at = None;
+        } else {
+            self.slot = AheadSlot::Idle;
+            self.retry_at = Some(now + AHEAD_RETRY);
+        }
+    }
+
+    fn take(&mut self) -> Option<T> {
+        if !matches!(self.slot, AheadSlot::Ready(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.slot, AheadSlot::Idle) {
+            AheadSlot::Ready(arena) => Some(arena),
+            _ => unreachable!(),
+        }
+    }
+
+    fn discard(&mut self, now: Instant) -> Option<T> {
+        let spare = self.take()?;
+        self.retry_at = Some(now + AHEAD_RETRY);
+        Some(spare)
+    }
+}
+
+static AHEAD: Mutex<Ahead<Arena>> = Mutex::new(Ahead::new());
+static AHEAD_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+// Cumulative: standby hits, inline misses, created, failed, pressure drops.
+static AHEAD_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn ahead_ram_ok() -> bool {
+    crate::host::available_physical_ram().is_some_and(|bytes| bytes >= AHEAD_MIN_RAM)
+}
+
+fn ahead_worker() {
+    // The starter publishes AHEAD_THREAD before waking us, so a hit/refill
+    // cannot race the OnceLock initialization and wait for the starter.
+    while AHEAD_THREAD.get().is_none() {
+        std::thread::park();
+    }
+    crate::host::frame_thread();
+    loop {
+        let (create, ready) = {
+            let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            (slot.begin(), matches!(slot.slot, AheadSlot::Ready(_)))
+        };
+        if create {
+            // Optional work fails closed on unknown/low available RAM.
+            // Driver allocation and mapping are entirely outside QUEUE/AHEAD.
+            let made = if ahead_ram_ok() {
+                let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
+                crate::host::host().and_then(|host| {
+                    let (buffer, data) = host.upload_buffer_ahead(ARENA)?;
+                    crate::host::name(&buffer, || "texture events' standby upload memory".into());
+                    Some(Arena { buffer, data, used: 0 })
+                })
+            } else {
+                None
+            };
+            // RAM can change during the driver call. Drop outside both locks.
+            let made = if made.is_some() && !ahead_ram_ok() { None } else { made };
+            AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
+            AHEAD.lock().unwrap_or_else(|e| e.into_inner()).complete(made, Instant::now());
+        } else if ready && !ahead_ram_ok() {
+            let spare = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).discard(Instant::now());
+            if spare.is_some() {
+                AHEAD_COUNTS[4].fetch_add(1, Relaxed);
+            }
+            drop(spare);
+        }
+        // A ready spare is checked even when the game stops streaming.
+        // Otherwise the worker sleeps until requested; unpark retains a
+        // wakeup that arrives between this check and parking.
+        let ready = {
+            let slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(slot.slot, AheadSlot::Requested) {
+                continue;
+            }
+            matches!(slot.slot, AheadSlot::Ready(_))
+        };
+        if ready {
+            std::thread::park_timeout(AHEAD_CHECK);
+        } else {
+            std::thread::park();
+        }
+    }
+}
+
+pub(crate) fn report_upload_ahead() {
+    if crate::perf_flags::heap_v27() {
+        tracing::info!(
+            hits = AHEAD_COUNTS[0].load(Relaxed),
+            inline_misses = AHEAD_COUNTS[1].load(Relaxed),
+            created = AHEAD_COUNTS[2].load(Relaxed),
+            failed = AHEAD_COUNTS[3].load(Relaxed),
+            pressure_drops = AHEAD_COUNTS[4].load(Relaxed),
+            "texture upload-ahead cumulative"
+        );
+    }
+}
+
+// Called only outside QUEUE. Producers never wait for the worker or its
+// slot lock. Exactly one successful request may start the worker.
+fn request_ahead() {
+    if AHEAD_THREAD.get().is_some_and(Option::is_none) {
+        return;
+    }
+    let requested = AHEAD.try_lock().is_ok_and(|mut slot| slot.request(Instant::now()));
+    if !requested {
+        return;
+    }
+    let worker = AHEAD_THREAD.get_or_init(|| {
+        match std::thread::Builder::new().name("larp-upload-ahead".into()).spawn(ahead_worker) {
+            Ok(thread) => Some(thread.thread().clone()),
+            Err(e) => {
+                tracing::warn!("texture upload-ahead worker unavailable: {e}");
+                AHEAD_COUNTS[3].fetch_add(1, Relaxed);
+                None
+            }
+        }
+    });
+    if let Some(worker) = worker {
+        worker.unpark();
+    }
+}
+
+#[cfg(test)]
+mod upload_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_requested_creating_or_ready_slot() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(!ahead.request(now));
+        assert!(ahead.take().is_none());
+        assert!(ahead.begin());
+        assert!(!ahead.begin());
+        assert!(!ahead.request(now));
+        assert!(ahead.take().is_none());
+        ahead.complete(Some(7), now);
+        assert!(!ahead.request(now));
+        assert!(!ahead.begin());
+        assert_eq!(ahead.take(), Some(7));
+        assert_eq!(ahead.take(), None);
+        assert!(ahead.request(now));
+    }
+
+    #[test]
+    fn failed_refill_and_pressure_discard_back_off() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        ahead.complete(None, now);
+        assert!(!ahead.request(now));
+        assert!(!ahead.request(now + AHEAD_RETRY / 2));
+        let retry = now + AHEAD_RETRY;
+        assert!(ahead.request(retry));
+        assert!(ahead.begin());
+        ahead.complete(Some(42), retry);
+        assert_eq!(ahead.discard(retry), Some(42));
+        assert!(ahead.take().is_none());
+        assert!(!ahead.request(retry));
+        assert!(ahead.request(retry + AHEAD_RETRY));
+    }
+
+    #[test]
+    fn pressure_discard_cannot_cancel_an_inflight_refill() {
+        let now = Instant::now();
+        let mut ahead = Ahead::new();
+        assert!(ahead.request(now));
+        assert!(ahead.begin());
+        assert_eq!(ahead.discard(now), None);
+        assert!(!ahead.request(now));
+        ahead.complete(Some(1), now);
+        assert_eq!(ahead.take(), Some(1));
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
@@ -1218,6 +1447,9 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    if len <= OWN_UPLOAD && crate::perf_flags::heap_v27() {
+        return upload_then_ahead(len, may, then);
+    }
     let want = {
         let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1244,6 +1476,73 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     drop(g);
     drop(_diag);
     drop(spare);
+    Some(r)
+}
+
+// Only small arena cuts use upload-ahead. Large dedicated allocations,
+// queue accounting, and the original synchronous fallback are unchanged.
+fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    {
+        let diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        let cut = q.cut(len, None).ok().map(|(cut, spare)| (cut, spare, false));
+        // Try the standby only when the current arena cannot fit the cut.
+        // The worker never takes QUEUE; try_lock cannot stall this caller.
+        let cut = cut.or_else(|| {
+            let mut slot = AHEAD.try_lock().ok()?;
+            let arena = slot.take()?;
+            // Consuming a fresh standby guarantees the next refill request,
+            // even if the worker's pressure check races with this cut.
+            let requested = slot.request(Instant::now());
+            debug_assert!(requested);
+            drop(slot);
+            debug_assert_eq!(arena.used, 0);
+            // len <= OWN_UPLOAD and QUEUE is unchanged since the failed cut.
+            let (cut, spare) = q.cut(len, Some(Made::Arena(arena))).ok()?;
+            Some((cut, spare, true))
+        });
+        if let Some((cut, spare, hit)) = cut {
+            let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
+            let r = then(q, cut);
+            drop(g);
+            drop(diag);
+            drop(spare);
+            if hit {
+                AHEAD_COUNTS[0].fetch_add(1, Relaxed);
+                if let Some(Some(worker)) = AHEAD_THREAD.get() {
+                    worker.unpark();
+                }
+            } else if refill {
+                request_ahead();
+            }
+            return Some(r);
+        }
+    }
+    // A worker might still be making an arena. Do not wait, or change the
+    // existing behavior if the allocation fails.
+    AHEAD_COUNTS[1].fetch_add(1, Relaxed);
+    let made = make_upload(Want::Arena)?;
+    let diag = crate::stream_diag::Scope::new("texevents.upload_queue_install");
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Queue::default);
+    if !may(q) {
+        drop(g);
+        drop(made);
+        return None;
+    }
+    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
+    let r = then(q, cut);
+    drop(g);
+    drop(diag);
+    drop(spare);
+    if refill {
+        request_ahead();
+    }
     Some(r)
 }
 

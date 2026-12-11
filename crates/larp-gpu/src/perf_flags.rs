@@ -85,6 +85,18 @@ pub(crate) fn heap_tuning() -> bool {
     })
 }
 
+/// V2.7 upload-heap churn experiment. Off preserves the V2.6 policy.
+/// No shader, descriptor publication or GPU resource-lifetime changes.
+#[inline]
+pub(crate) fn heap_v27() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V27").ok().as_deref());
+        tracing::info!(on, "Heap V2.7 upload allocation experiment (LARP_HEAP_V27)");
+        on
+    })
+}
+
 /// Isolated #5499 zero-copy sharpening (Forgejo 8b5790f); no O3 or MVFG changes.
 #[inline]
 pub(crate) fn pr_5499() -> bool {
