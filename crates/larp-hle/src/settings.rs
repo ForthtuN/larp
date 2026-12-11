@@ -307,6 +307,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Only the menu and settings file may choose this mode.
+        Target::DlssSharpener => None,
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -412,6 +414,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::DlssSharpener => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -446,6 +449,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::DlssSharpener => larp_gpu::sharpen::ask_rcas(value == Some(1.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -510,7 +514,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
-        Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Sharpening | Target::DlssSharpener => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -1097,6 +1101,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::DlssSharpener
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1151,6 +1156,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::DlssSharpener
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1840,6 +1846,19 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
+    }
+
+    #[test]
+    fn dlss_sharpener_has_menu_and_file_choices_without_a_launch_override() {
+        let def = SETTINGS.iter().find(|s| s.key == "dlss_sharpener").unwrap();
+        assert_eq!(def.env, None);
+        assert_eq!(def.target.layer_default(), Some("NIS"));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "nis"), Some(Some(0)));
+        assert_eq!(parse(def, "RCAS"), Some(Some(1)));
+        assert_eq!(parse(def, "invalid"), None);
+        assert_eq!(def.choices[0].value, 0.0);
+        assert_eq!(def.choices[1].value, 1.0);
     }
 
     /// Every value a variable's warning lists by name is one the variable
