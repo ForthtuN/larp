@@ -452,7 +452,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssSharpener,
         choices: &[c("NIS", 0.0), c("RCAS", 1.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_SHARPENER"),
+        env: None,
     },
     Setting {
         key: "hud_placement",
