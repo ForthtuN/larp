@@ -3915,7 +3915,7 @@ pub(crate) fn compile(
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<Vec<u8>> {
-    use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -3929,7 +3929,7 @@ pub(crate) fn compile(
             None,
             entry,
             target,
-            if crate::perf_flags::pr_5499() { D3DCOMPILE_OPTIMIZATION_LEVEL3 } else { 0 },
+            0,
             0,
             &mut code,
             Some(&mut errors),

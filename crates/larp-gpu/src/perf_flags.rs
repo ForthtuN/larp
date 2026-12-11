@@ -67,13 +67,13 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// All three changes from #5499 share one startup switch.
+/// Isolated #5499 zero-copy sharpening (Forgejo 8b5790f); no O3 or MVFG changes.
 #[inline]
 pub(crate) fn pr_5499() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = pr_5499_enabled(std::env::var("LARP_PERF_5499").ok().as_deref());
-        tracing::info!(on, "perf: #5499 zero-copy sharpening, O3 and MVFG barriers (LARP_PERF_5499)");
+        tracing::info!(on, "perf: #5499 isolated zero-copy sharpening (LARP_PERF_5499), upstream 8b5790f");
         on
     })
 }

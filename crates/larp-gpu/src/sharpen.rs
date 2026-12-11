@@ -837,4 +837,235 @@ mod tests {
         }
         assert_eq!(next, 4, "four distinct pipeline slots initialized once");
     }
+
+    fn make_texture(
+        device: &ID3D12Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        initial: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, None, &mut res)
+                .expect("CreateCommittedResource texture");
+        }
+        res.expect("texture")
+    }
+
+    fn make_buffer(device: &ID3D12Device, bytes: u64, heap_type: D3D12_HEAP_TYPE, initial: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain buffer creation on live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, None, &mut res)
+                .expect("CreateCommittedResource buffer");
+        }
+        res.expect("buffer")
+    }
+
+    fn aligned_row_pitch(width: u32, bpp: u32) -> u32 {
+        (width * bpp).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+    }
+
+    fn upload_rgba8(host: &crate::host::Host, dst: &ID3D12Resource, dst_state: D3D12_RESOURCE_STATES, width: u32, height: u32, data: &[u8]) {
+        let row_pitch = aligned_row_pitch(width, 4);
+        let total = u64::from(row_pitch) * u64::from(height);
+        let upload = make_buffer(&host.device, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: valid mapped upload buffer.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+            let dst_slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), total as usize);
+            for y in 0..height as usize {
+                let src_row = &data[y * (width as usize * 4)..(y + 1) * (width as usize * 4)];
+                let dst_row = &mut dst_slice[y * row_pitch as usize..y * row_pitch as usize + width as usize * 4];
+                dst_row.copy_from_slice(src_row);
+            }
+            upload.Unmap(0, None);
+        }
+        let list = host.new_list().expect("upload list");
+        let l = &list.list;
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: valid live resources and command list.
+        unsafe {
+            if dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                l.ResourceBarrier(&[crate::host::transition(dst, dst_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            if dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                l.ResourceBarrier(&[crate::host::transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, dst_state)]);
+            }
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+        }
+        list.keep(&upload);
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    fn readback_rgba8(host: &crate::host::Host, src: &ID3D12Resource, src_state: D3D12_RESOURCE_STATES, width: u32, height: u32) -> Vec<u8> {
+        let row_pitch = aligned_row_pitch(width, 4);
+        let total = u64::from(row_pitch) * u64::from(height);
+        let rb = make_buffer(&host.device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let list = host.new_list().expect("readback list");
+        let l = &list.list;
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: valid live resources and command list.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            l.ResourceBarrier(&[crate::host::transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state)]);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+        }
+        list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        // SAFETY: GPU execution finished; valid readback mapping.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let src_slice = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
+            for y in 0..height as usize {
+                let src_row = &src_slice[y * row_pitch as usize..y * row_pitch as usize + width as usize * 4];
+                let dst_row = &mut out[y * (width as usize * 4)..(y + 1) * (width as usize * 4)];
+                dst_row.copy_from_slice(src_row);
+            }
+            rb.Unmap(0, None);
+        }
+        out
+    }
+
+    // Adapted from upstream #5499 (8b5790f): execute our real copy and
+    // zero-copy paths on the same input, rather than a second mock sharpener.
+    // Upload simulates NGX output; this is not a real-NGX validation.
+    #[test]
+    #[ignore = "requires a D3D12 device; run explicitly and serially"]
+    fn live_zero_copy_matches_legacy_nis_and_rcas_on_hardware() {
+        let host = crate::host::host().expect("D3D12 host");
+        let (w, h) = (256u32, 256u32);
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut pattern = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let edge = if ((x / 16) + (y / 16)) % 2 == 0 { 180u8 } else { 60u8 };
+                pattern[i] = edge + (x & 31) as u8;
+                pattern[i + 1] = edge + (y & 31) as u8;
+                pattern[i + 2] = if (x + y) % 7 == 0 { 220 } else { 80 };
+                pattern[i + 3] = 255;
+            }
+        }
+        ask(0.5);
+        for rcas in [false, true] {
+            ask_rcas(rcas);
+            let mut results = Vec::new();
+            for zero_copy in [false, true] {
+                let output = make_texture(
+                    &host.device, w, h, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let prepared = prepare(output.as_raw(), false, [w, h], zero_copy)
+                    .expect("prepare sharpening");
+                assert_eq!(prepared.zero_copy, zero_copy);
+                let input = if zero_copy { &prepared.copy } else { &output };
+                upload_rgba8(host, input, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w, h, &pattern);
+                let list = host.new_list().expect("sharpening list");
+                let mut state = crate::draw::State::default();
+                prepared.keep_on(&list);
+                record_prepared(&list, &mut state, prepared);
+                list.close();
+                host.execute(&[&list]);
+                results.push(readback_rgba8(host, &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w, h));
+            }
+            assert_ne!(results[0], pattern, "sharpener must change input (RCAS={rcas})");
+            assert_eq!(results[0], results[1], "zero-copy must match legacy (RCAS={rcas})");
+        }
+        // Verify real HDR pipeline/resource creation too.
+        for rcas in [false, true] {
+            ask_rcas(rcas);
+            let out = make_texture(
+                &host.device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let prepared = prepare(out.as_raw(), true, [w, h], true).expect("HDR zero-copy");
+            assert!(prepared.zero_copy);
+            assert_eq!(prepared.mode, SharpenMode { hdr: true, rcas });
+            // Do not dispatch on uninitialized data: actual HDR readback is a separate hardware check.
+        }
+        ask(0.0);
+        ask_rcas(false);
+    }
 }
