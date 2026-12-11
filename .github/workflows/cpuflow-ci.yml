@@ -1,0 +1,49 @@
+name: CPUFlow CI
+
+on:
+  push:
+    branches: [work/cpuflow, work/cpuflow-heap-compat]
+
+concurrency:
+  group: cpuflow-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-validation:
+    name: CPUFlow Windows validation
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run GPU library unit tests
+        run: cargo test --locked -p larp-gpu --lib
+
+      - name: Check diagnostics feature build
+        run: cargo check --locked -p larp --features diagnostics
+
+      - name: Build integration release binary
+        if: github.ref == 'refs/heads/work/cpuflow-heap-compat'
+        run: cargo build --locked --release -p larp
+
+      - name: Upload integration test binary
+        if: github.ref == 'refs/heads/work/cpuflow-heap-compat'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-cpuflow-heap-compat-${{ github.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
