@@ -15280,6 +15280,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
+            crate::cpuflow::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
