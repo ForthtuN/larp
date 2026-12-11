@@ -650,11 +650,16 @@ impl Hosted {
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<ID3D12Resource> {
         {
+            let _diag = matches!(by, Maker::Drain)
+                .then(|| crate::stream_diag::Scope::new("texevents.hosted_read_drain"));
             let guard = self.made.read().unwrap_or_else(|e| e.into_inner());
             if let Some(opt) = guard.as_ref() {
                 return opt.as_ref().map(|m| m.resource.clone());
             }
         }
+        let _diag = crate::stream_diag::Scope::new("texevents.hosted_write_or_create");
+        // Declare before the lock so the recording follows its release.
+        let _creation;
         let mut guard = self.made.write().unwrap_or_else(|e| e.into_inner());
         if let Some(opt) = guard.as_ref() {
             return opt.as_ref().map(|m| m.resource.clone());
@@ -664,6 +669,11 @@ impl Hosted {
             *guard = Some(None);
             return None;
         }
+        _creation = crate::stream_diag::Scope::new(match by {
+            Maker::Thread => "texevents.hosted_create_thread",
+            Maker::Drain => "texevents.hosted_create_drain",
+            Maker::Slot => "texevents.hosted_create_slot",
+        });
         let Some(placed) = crate::resource::placed_host_texture(&self.title) else {
             NOT_MADE.fetch_add(1, Relaxed);
             *guard = Some(None);
@@ -707,6 +717,7 @@ impl Hosted {
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<ID3D12Resource> {
+        let _diag = crate::stream_diag::Scope::new("texevents.hosted_made");
         self.made
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -960,8 +971,12 @@ impl Late {
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
+    let claim = by_drain.then(|| crate::stream_diag::Scope::new("texevents.late_claim_drain"));
+    let wait;
     {
         let mut state = late.state();
+        wait = (by_drain && matches!(*state, Bytes::Reading))
+            .then(|| crate::stream_diag::Scope::new("texevents.late_wait_worker"));
         while by_drain && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -970,6 +985,8 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         *state = Bytes::Reading;
     }
+    drop(wait);
+    drop(claim);
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1023,12 +1040,19 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &late.shape.runs));
-        }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
-    });
+    let (detiled, _missing) = {
+        let _diag = crate::stream_diag::Scope::new(if by_drain {
+            "texevents.late_read_detile_drain"
+        } else {
+            "texevents.late_read_detile_thread"
+        });
+        with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &late.shape.runs));
+            }
+            crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        })
+    };
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
         // Released while it was read: the bytes may be anything.
@@ -1136,6 +1160,7 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    let _diag = crate::stream_diag::Scope::new("texevents.upload_allocate");
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
@@ -1194,6 +1219,7 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
+        let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1205,6 +1231,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
     };
     let made = make_upload(want)?;
+    let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_install");
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1215,6 +1242,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(_diag);
     drop(spare);
     Some(r)
 }
@@ -1223,6 +1251,15 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Queue::default))
+}
+
+// Time acquisition separately from scanning/claiming on the drain path.
+// Scope drops only record into the nonblocking diagnostic buffer.
+fn with_drain_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
+    let wait = crate::stream_diag::Scope::new("texevents.drain_queue_lock");
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
     f(g.get_or_insert_with(Queue::default))
 }
 
@@ -2289,6 +2326,7 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
+        let _diag = crate::stream_diag::Scope::new("texevents.descriptor_due");
         let mut held = held();
         due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
             |(&handle, h)| {
@@ -2337,6 +2375,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
+    let _diag = crate::stream_diag::Scope::new("texevents.descriptor_lingered");
     let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
@@ -2675,6 +2714,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
+    let _diag = crate::stream_diag::Scope::new("texevents.handle_sent");
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
         let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
@@ -2705,6 +2745,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
+    let _diag = crate::stream_diag::Scope::new("texevents.slots_showing");
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
 }
 
@@ -3677,7 +3718,8 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    let _diag = crate::stream_diag::Scope::new("texevents.take_objects_queue");
+    with_drain_queue(|q| std::mem::take(&mut q.objects))
 }
 
 /// An upload a drain records.
@@ -3747,28 +3789,35 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
+        let unread: Vec<Arc<Late>> = {
+            let _diag = crate::stream_diag::Scope::new("texevents.take_queue_scan");
+            with_drain_queue(|q| {
+                let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+                q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            })
+        };
         for late in &unread {
             read_late(late, true);
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
-            }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
-            }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
-        });
+        let taken = {
+            let _diag = crate::stream_diag::Scope::new("texevents.take_queue_claim");
+            with_drain_queue(|q| {
+                if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+                    return None;
+                }
+                if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                    return Some(None);
+                }
+                q.bytes = 0;
+                Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            })
+        };
         match taken {
             Some(taken) => break taken?,
             None => continue,
         }
     };
+    let _diag = crate::stream_diag::Scope::new("texevents.take_finalize");
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]

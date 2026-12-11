@@ -110,6 +110,8 @@ pub(crate) struct PieceStats {
 }
 
 pub(crate) fn piece_stats(texture: &ID3D12Resource) -> Option<PieceStats> {
+    // The shim includes its internal allocator lock wait.
+    let _scope = crate::stream_diag::Scope::new("texheap.piece_stats");
     let mut out = [0u64; 5];
     // SAFETY: live resource and five writable integers; the shim holds the
     // private Allocation while reading its block under the allocator lock.
@@ -270,14 +272,21 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<PlacedTexture> {
+    // Inclusive placement path; native placement and budget query are nested.
+    let _scope = crate::stream_diag::Scope::new("texheap.texture");
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let (mut heap_id, mut pool) = (0u64, 0xFFu32);
-    let grow = crate::cardmem::may_grow(block_size(host));
+    let grow = {
+        let _scope = crate::stream_diag::Scope::new("texheap.may_grow");
+        crate::cardmem::may_grow(block_size(host))
+    };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
+        // Includes allocator lock wait, heap growth and resource creation in the shim.
+        let _scope = crate::stream_diag::Scope::new("texheap.native_place");
         larp_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),
@@ -344,6 +353,7 @@ pub(crate) fn relocate(
     let (mut bytes, mut heap_id, mut pool) = (0u64, 0u64, 0xFFu32);
     // SAFETY: live source, allocator and device; writable out pointers.
     let made = unsafe {
+        let _scope = crate::stream_diag::Scope::new("texheap.native_relocate");
         larp_d3d12ma_relocate(
             allocator.0,
             host.device.as_raw(),
@@ -404,6 +414,8 @@ pub(crate) fn pool_stats() -> Option<[PoolStat; 3]> {
 pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
+    // Includes allocator lock wait; nested in the growth and trim queries.
+    let _scope = crate::stream_diag::Scope::new("texheap.bytes");
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])

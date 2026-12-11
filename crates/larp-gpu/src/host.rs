@@ -8966,21 +8966,23 @@ impl Host {
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
     fn texture_send(&self, number: u64) {
+        let _submission = crate::stream_diag::Submission::new(number);
+        let _diag = crate::stream_diag::Scope::new_cpu("host.texture_send");
         let _zone = larp_tracy::zone!("texture_send");
         let measure = crate::texevents::texheap_compact_enabled();
         let began = measure.then(std::time::Instant::now);
         let mut work = CompactStreamingWork { measured: measure, ..Default::default() };
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number, &mut work);
-        if let Some(drained) = crate::texevents::take() {
+        crate::stream_diag::measure_cpu("host.mips_send", || self.mips_send(number, &mut work));
+        if let Some(drained) = crate::stream_diag::measure_cpu("host.texevents_take", crate::texevents::take) {
             work.count(drained.uploads.len().saturating_add(drained.mirrors.len()).saturating_add(drained.unbind.len()));
-            self.texture_drain(number, drained, &mut work);
+            crate::stream_diag::measure_cpu("host.texture_drain", || self.texture_drain(number, drained, &mut work));
         }
         if let Some(began) = began {
             let elapsed_us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             if compact_stream_allows_plan(&work, elapsed_us, now_ms()) {
-                self.texheap_compact(number);
+                crate::stream_diag::measure("host.compaction", || self.texheap_compact(number));
             }
         }
         let due = crate::texevents::due();
@@ -9079,9 +9081,9 @@ impl Host {
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            crate::stream_diag::measure("host.texture_graphics_order", || self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false));
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
+            let Some((lease, list)) = crate::stream_diag::measure("host.texture_small_list", || self.small_list()) else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             crate::cardzones::layer(&list, true, "layer: texture uploads");
@@ -9091,6 +9093,7 @@ impl Host {
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
+            let creating = crate::stream_diag::Scope::new("host.texture_find_create");
             let textures: Vec<(&crate::texevents::Hosted, ID3D12Resource)> = drained
                 .uploads
                 .iter()
@@ -9098,6 +9101,7 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
+            drop(creating);
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -9108,6 +9112,7 @@ impl Host {
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
+            let recording = crate::stream_diag::Scope::new("host.texture_record_submit");
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
                     if !to_copy.is_empty() {
@@ -9136,16 +9141,21 @@ impl Host {
                     }
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let close_diag = crate::stream_diag::Scope::new("host.texture_close");
                         list.Close()?;
+                        drop(close_diag);
+                        let _execute_diag = crate::stream_diag::Scope::new("host.texture_execute");
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
                 })()
             };
+            drop(recording);
             if let Err(e) = sent {
                 fail(format_args!("the texture events' uploads could not be sent ({e})"));
             }
+            let _publish_diag = crate::stream_diag::Scope::new("host.texture_publish");
             for (h, _) in &textures {
                 h.set_sent(number);
                 h.note_written();
@@ -9154,6 +9164,7 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
+        let _retire_diag = crate::stream_diag::Scope::new("host.texture_retire_mirror");
         for upload in drained.uploads {
             if let Some(buffer) = upload.buffer() {
                 retire(buffer);
@@ -9182,8 +9193,8 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
-        let ops = crate::mips::take();
+        crate::stream_diag::measure_cpu("host.mips_submission", crate::mips::submission);
+        let ops = crate::stream_diag::measure("host.mips_take", crate::mips::take);
         if ops.is_empty() {
             return;
         }
@@ -9210,8 +9221,8 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
-        let Some((lease, list)) = self.small_list() else {
+        crate::stream_diag::measure("host.mips_graphics_order", || self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false));
+        let Some((lease, list)) = crate::stream_diag::measure("host.mips_small_list", || self.small_list()) else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
@@ -9221,6 +9232,7 @@ impl Host {
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
+        let recording = crate::stream_diag::Scope::new("host.mips_record_submit");
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
@@ -9287,16 +9299,21 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let close_diag = crate::stream_diag::Scope::new("host.mips_close");
                     list.Close()?;
+                    drop(close_diag);
+                    let _execute_diag = crate::stream_diag::Scope::new("host.mips_execute");
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
             })()
         };
+        drop(recording);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        let _publish_diag = crate::stream_diag::Scope::new("host.mips_publish_retire_remake");
         for s in &seen {
             s.hosted.drained();
             s.hosted.note_written();
@@ -14689,6 +14706,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
+    let _diag = crate::stream_diag::Scope::new(what);
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
@@ -15376,6 +15394,7 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
+            crate::stream_diag::present_gap(before, now);
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
         #[cfg(feature = "diagnostics")]
@@ -15583,6 +15602,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            crate::stream_diag::report();
             let [stream_bursts, slow_presents, gated_submissions, max_drain_us, max_upload_estimate, max_hitch_us] =
                 COMPACT_GATE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
             if stream_bursts != 0 || slow_presents != 0 || gated_submissions != 0 {

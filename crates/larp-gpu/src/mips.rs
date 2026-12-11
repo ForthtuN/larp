@@ -508,7 +508,11 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let wait = crate::stream_diag::Scope::new("mips.lock_wait");
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
+    // Inclusive: work under MIPS, including trim, resource drops and nested locks.
+    let _work = crate::stream_diag::Scope::new("mips.lock_work");
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -535,13 +539,20 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+fn lock_ops() -> std::sync::MutexGuard<'static, Vec<Op>> {
+    let wait = crate::stream_diag::Scope::new("mips.ops_lock_wait");
+    let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
+    queued
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    lock_ops().extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *lock_ops())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -674,6 +685,8 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    // Inclusive: the record's resource drops and registry removal.
+    let _scope = crate::stream_diag::Scope::new("mips.free_record");
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -1530,7 +1543,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = lock_ops();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
 }
@@ -1788,6 +1801,8 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
+        // Includes destruction of a superseded stored texture.
+        let _scope = crate::stream_diag::Scope::new("mips.store_insert");
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         true
     }
@@ -1802,6 +1817,7 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
+            let _scope = crate::stream_diag::Scope::new("mips.drop_unmade");
             self.by_name.remove(&name);
             return;
         };
@@ -1823,6 +1839,8 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
+        // Inclusive: limit enforcement, memory queries, reclaim and drops.
+        let _scope = crate::stream_diag::Scope::new("mips.trim");
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
@@ -1831,7 +1849,11 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let figures = {
+            let _scope = crate::stream_diag::Scope::new("mips.cardmem_figures");
+            crate::cardmem::figures()
+        };
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
@@ -1860,6 +1882,8 @@ impl Store {
             }
         }
         let mut free = pool_free.saturating_add(going);
+        // Inclusive of drop_at; captures many individually short evictions.
+        let _scope = crate::stream_diag::Scope::new("mips.evict_pressure");
         while free < needed {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free = free.saturating_add(bytes);
@@ -1867,6 +1891,8 @@ impl Store {
     }
 
     fn reclaim_blocks(&mut self, frame: u64, free: u64, reserve: u64, excess: u64) -> u64 {
+        // Scan and planning only; individual drops are measured separately.
+        let scan = crate::stream_diag::Scope::new("mips.reclaim_scan");
         let mut groups = HashMap::new();
         for (&tick, name) in self.kept.iter().take(RECLAIM_SCAN) {
             let Some(s) = self.by_name.get(name) else { continue };
@@ -1877,6 +1903,9 @@ impl Store {
             groups.entry(piece.heap).or_insert_with(|| ReclaimHeap::new(piece)).add(tick, piece);
         }
         let (ticks, remaining) = reclaim_plan(groups.into_values().collect(), free, reserve, excess);
+        drop(scan);
+        // Inclusive of drop_at, separate from the scan/plan above.
+        let _scope = crate::stream_diag::Scope::new("mips.reclaim_drop");
         for tick in ticks {
             // A whole heap may disappear: its freed pieces must not inflate
             // the predicted space available for future texture allocations.
@@ -1886,6 +1915,8 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        // Inclusive of drop_at.
+        let _scope = crate::stream_diag::Scope::new("mips.trim_limit");
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
                 break;
@@ -1901,6 +1932,9 @@ impl Store {
     }
 
     fn drop_at(&mut self, tick: u64, frame: u64, going: bool) -> Option<u64> {
+        // Includes dropping the local Stored (and its last resource reference)
+        // at function exit; nested in trim, so do not sum both durations.
+        let _scope = crate::stream_diag::Scope::new("mips.drop_at");
         let name = self.kept.remove(&tick)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -2301,7 +2335,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = lock_ops();
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
