@@ -79,6 +79,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+mod cpuflow;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
