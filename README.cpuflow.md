@@ -9,5 +9,6 @@
 - [fdb88b6](https://github.com/ForthtuN/larp/commit/fdb88b6): isolated Windows GitHub Actions validation. No external PRs imported into CPUFlow; custom PRs #5496, #5498 and #5499 are not duplicated.
 - `LARP_CPUFLOW=1` enables the package; `LARP_CPUFLOW_MIPS=0` or `LARP_CPUFLOW_SUBMIT=0` disables an individual component. Default master off. `LARP_CPUFLOW_DIAG=1` also works with CPUFlow off; logs aggregate scope timings, not exclusive CPU time. All flags are latched at first use for the process; set before launching.
 - CI/build/test only through GitHub Actions. No game launch, installation or local tests by the agents.
+- Current build policy: no standalone CPUFlow CI or release builds. Push source commits to `work/cpuflow`; build/test only the combined CPUFlow + Heap V2.7/V2.8 candidate on `work/cpuflow-heap-compat`. Keep the source branch independently mergeable.
 - Test plan: same EXE/settings/save/route with CPUFlow off/on, first FG off and then FG x3 regression, keep heap flags constant. Real frame times, draw load and visual/stability checks are required.
 - Validation pending: CI regression tests and gameplay A/B. The slow-stage log samples do not establish the fraction of critical-path time spent in these particular operations. No FPS gain is claimed yet.
