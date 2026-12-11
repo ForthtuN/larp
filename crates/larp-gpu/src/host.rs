@@ -15023,6 +15023,11 @@ impl Host {
         Ok((buffer, data.cast()))
     }
 
+    /// Optional worker-only backing heap preparation; no committed fallback.
+    pub(crate) fn prepare_upload_heap_ahead(&self, size: u64) -> Result<(), crate::heaps::UploadAheadError> {
+        crate::heaps::prepare_upload_heap(&self.device, size)
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -15429,6 +15434,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Number of intervals already emitted by the opt-in raw report.
+    raw_intervals_logged: u64,
     compact_baseline_us: u64,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -15447,6 +15454,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            raw_intervals_logged: 0,
             compact_baseline_us: 0,
             caption: None,
             plots: Plots::new(),
@@ -15461,6 +15469,22 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        if crate::perf_flags::frame_times() && !times.is_empty() {
+            // Report the already collected, unsorted title-present intervals.
+            // Fixed-size batches keep individual log records bounded; no extra
+            // allocations, timestamp calls or logging in the per-present path.
+            for (index, batch) in times.chunks(256).enumerate() {
+                tracing::info!(
+                    count = batch.len(),
+                    total = times.len(),
+                    offset = index * 256,
+                    first_interval = self.raw_intervals_logged + (index * 256) as u64,
+                    intervals_us = ?batch,
+                    "title present intervals raw"
+                );
+            }
+            self.raw_intervals_logged += times.len() as u64;
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();

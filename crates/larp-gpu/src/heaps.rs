@@ -179,23 +179,26 @@ struct Pool {
     refused: bool,
     /// Optional second empty upload heap, enabled by the periodic RAM sample.
     keep_extra_empty: bool,
+    /// One speculative empty heap being made, counted against the spare cap.
+    precreate_reserved: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
+    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-// Only mandatory upload growth misses take this gate. Never acquire it with
-// POOLS held; existing allocations, piece returns and trimming do not take it.
+// Mandatory upload growth misses take this gate; optional precreation only
+// tries it. Never acquire it with POOLS held; existing allocations, piece
+// returns and trimming do not take it.
 static UPLOAD_GROWTH: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
@@ -221,6 +224,23 @@ static UPLOAD_GROWTH_STATS: GrowthStats = GrowthStats {
     failed: AtomicU64::new(0),
 };
 
+// Cumulative: actual CreateHeap attempts, installs, successful makes discarded,
+// driver failures, busy gate, refused, RAM pressure, cap, and already fit.
+static PRECREATE_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const PRE_ATTEMPT: usize = 0;
+const PRE_INSTALLED: usize = 1;
+const PRE_DISCARDED: usize = 2;
+const PRE_FAILED: usize = 3;
+const PRE_BUSY: usize = 4;
+const PRE_REFUSED: usize = 5;
+const PRE_PRESSURE: usize = 6;
+const PRE_CAP: usize = 7;
+const PRE_FIT: usize = 8;
+
+fn pre_count(index: usize) {
+    PRECREATE_STATS[index].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Cumulative bounded counters, read without the growth or pool locks.
 pub(crate) fn report_upload_growth() {
     if !crate::perf_flags::heap_v28() { return; }
@@ -236,6 +256,14 @@ pub(crate) fn report_upload_growth() {
         failed = s.failed.load(Ordering::Relaxed),
         "heap V2.8: upload growth cumulative"
     );
+    if crate::perf_flags::heap_v28_precreate() {
+        let [attempted, installed, discarded, failed, busy, refused, pressure, cap, already_fit] =
+            PRECREATE_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(
+            attempted, installed, discarded, failed, busy, refused, pressure, cap, already_fit,
+            "heap V2.8: optional upload heap precreation cumulative"
+        );
+    }
 }
 
 enum Probe<T> {
@@ -313,6 +341,89 @@ fn empty_limit(kind: usize, keep_extra: bool, over_target: bool) -> usize {
         2
     } else {
         1
+    }
+}
+
+const UPLOAD_EMPTY_CAP: usize = 2;
+
+fn retained_empty_limit(limit: usize, reserved: bool) -> usize {
+    // On low RAM the legacy one-spare limit is already at most this value.
+    limit.min(UPLOAD_EMPTY_CAP - usize::from(reserved))
+}
+
+fn precreate_ram_ok(available: Option<u64>, before: bool) -> bool {
+    let floor = EXTRA_UPLOAD_RAM_FLOOR + if before { HEAP } else { 0 };
+    available.is_some_and(|bytes| bytes >= floor)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrecreateDecision {
+    Fit,
+    Refused,
+    Cap,
+    Make,
+}
+
+fn precreate_decision(fit: bool, refused: bool, empty: usize, limit: usize, reserved: bool) -> PrecreateDecision {
+    if fit {
+        PrecreateDecision::Fit
+    } else if refused {
+        PrecreateDecision::Refused
+    } else if reserved || empty >= limit.min(UPLOAD_EMPTY_CAP) {
+        PrecreateDecision::Cap
+    } else {
+        PrecreateDecision::Make
+    }
+}
+
+impl Pool {
+    fn precreate_decision(&self, len: u64, reserved: bool) -> PrecreateDecision {
+        let fit = self.heaps.iter().flatten().any(|h| h.free.fit(len).is_some());
+        let empty = self.heaps.iter().flatten().filter(|h| h.empty()).count();
+        precreate_decision(fit, self.refused, empty,
+            empty_limit(Kind::Upload as usize, self.keep_extra_empty, false), reserved)
+    }
+
+    fn install(&mut self, made: Heap) -> usize {
+        match self.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                self.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                self.heaps.push(Some(made));
+                self.heaps.len() - 1
+            }
+        }
+    }
+}
+
+/// Reservation is set under POOLS before the driver call; returns/trim see
+/// it until the new heap is installed or discarded outside POOLS. Dropping
+/// it on failure/unwind leaves the mandatory allocator usable.
+struct PrecreateReservation(bool);
+
+impl PrecreateReservation {
+    fn complete(&mut self, pool: &mut Pool) {
+        debug_assert!(self.0 && pool.precreate_reserved);
+        pool.precreate_reserved = false;
+        self.0 = false;
+    }
+}
+
+impl Drop for PrecreateReservation {
+    fn drop(&mut self) {
+        if self.0 {
+            pools()[Kind::Upload as usize].precreate_reserved = false;
+        }
+    }
+}
+
+fn try_precreate_gate(gate: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -399,6 +510,27 @@ fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
 
 #[track_caller]
 fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let Some(heap) = make_heap(device, kind) else {
+        let mut pools = upload_measured_pools(kind == Kind::Upload);
+        let pool = &mut pools[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        return None;
+    };
+    let made = Heap {
+        heap: heap.clone(),
+        free: Free::first_taken(HEAP, len),
+    };
+    let number = upload_measured_pools(kind == Kind::Upload)[kind as usize].install(made);
+    Some((heap, number, 0))
+}
+
+/// Driver creation, accounting and residency are shared by mandatory and
+/// optional paths. Only the mandatory caller can set the refusal latch.
+#[track_caller]
+fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -421,15 +553,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
         let _diag = (kind == Kind::Upload).then(|| crate::stream_diag::Scope::new("heaps.upload_create_heap"));
         unsafe { device.CreateHeap(&desc, &mut heap) }
     };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = upload_measured_pools(kind == Kind::Upload);
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
+    let heap = made.ok().and(heap)?;
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
@@ -438,23 +562,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap {
-        heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
-    };
-    let mut pools = upload_measured_pools(kind == Kind::Upload);
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
-    };
-    Some((heap, number, 0))
+    Some(heap)
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -474,7 +582,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let limit = empty_limit(kind, pool.keep_extra_empty, over_target);
+        let limit = retained_empty_limit(empty_limit(kind, pool.keep_extra_empty, over_target), pool.precreate_reserved);
         let other_empty = || pool.heaps.iter().enumerate()
             .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).take(limit).count();
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() >= limit {
@@ -505,7 +613,8 @@ fn trim_upload_spares() {
         let pool = &mut pools[Kind::Upload as usize];
         let changed = pool.keep_extra_empty != keep_extra;
         pool.keep_extra_empty = keep_extra;
-        let released = trim_spares(&mut pool.heaps, empty_limit(Kind::Upload as usize, keep_extra, false), Heap::empty);
+        let limit = retained_empty_limit(empty_limit(Kind::Upload as usize, keep_extra, false), pool.precreate_reserved);
+        let released = trim_spares(&mut pool.heaps, limit, Heap::empty);
         let kept_empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
         (released, changed, kept_empty)
     };
@@ -665,6 +774,80 @@ pub(crate) fn upload_existing(
 pub(crate) enum UploadAheadError {
     NoFit,
     Failed,
+}
+
+/// Prepare capacity without taking a piece. Only the single ahead worker
+/// calls this after an existing-only miss; mandatory growth never calls it.
+pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<(), UploadAheadError> {
+    use UploadAheadError::{Failed, NoFit};
+    if !crate::perf_flags::heap_v28_precreate() || size > MOST {
+        return Err(Failed);
+    }
+    let len = piece_len(size).ok_or(Failed)?;
+    let Some(_gate) = try_precreate_gate(&UPLOAD_GROWTH) else {
+        pre_count(PRE_BUSY);
+        return Err(NoFit);
+    };
+    if !precreate_ram_ok(crate::host::available_physical_ram(), true) {
+        pre_count(PRE_PRESSURE);
+        return Err(Failed);
+    }
+    {
+        let mut pools = upload_measured_pools(true);
+        let pool = &mut pools[Kind::Upload as usize];
+        match pool.precreate_decision(len, pool.precreate_reserved) {
+            PrecreateDecision::Fit => { pre_count(PRE_FIT); return Ok(()); }
+            PrecreateDecision::Refused => { pre_count(PRE_REFUSED); return Err(Failed); }
+            PrecreateDecision::Cap => { pre_count(PRE_CAP); return Err(NoFit); }
+            PrecreateDecision::Make => pool.precreate_reserved = true,
+        }
+    }
+    // Keep the reservation until installation or the unlocked driver release.
+    // Declared outside any POOLS guard, so failure cannot recursively lock it.
+    let mut reservation = PrecreateReservation(true);
+    // The table lock may have been contended; sample again just before
+    // entering the driver, without holding POOLS.
+    if !precreate_ram_ok(crate::host::available_physical_ram(), true) {
+        pre_count(PRE_PRESSURE);
+        return Err(Failed);
+    }
+    pre_count(PRE_ATTEMPT);
+    let Some(heap) = make_heap(device, Kind::Upload) else {
+        pre_count(PRE_FAILED);
+        return Err(Failed);
+    };
+    let available = crate::host::available_physical_ram();
+    let result = {
+        let mut pools = upload_measured_pools(true);
+        let pool = &mut pools[Kind::Upload as usize];
+        if !precreate_ram_ok(available, false) {
+            pre_count(PRE_PRESSURE);
+            Err(Failed)
+        } else {
+            // Exclude our own reservation: this would replace it, not add
+            // another empty heap. Recheck current spare policy and capacity.
+            match pool.precreate_decision(len, false) {
+                PrecreateDecision::Fit => { pre_count(PRE_FIT); Ok(()) }
+                PrecreateDecision::Refused => { pre_count(PRE_REFUSED); Err(Failed) }
+                PrecreateDecision::Cap => { pre_count(PRE_CAP); Err(NoFit) }
+                PrecreateDecision::Make => {
+                    pool.install(Heap { heap, free: Free::first_taken(HEAP, 0) });
+                    reservation.complete(pool);
+                    pre_count(PRE_INSTALLED);
+                    return Ok(());
+                }
+            }
+        }
+    };
+    pre_count(PRE_DISCARDED);
+    crate::hostmem::heap_of_pieces_gone(Kind::Upload.place(), HEAP);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    {
+        let _diag = crate::stream_diag::Scope::new("heaps.upload_release_heap");
+        drop(heap);
+    }
+    // Reservation drops before the growth gate, after driver release.
+    result
 }
 
 /// Like upload_existing, but classify the miss under the same POOLS lock
@@ -852,6 +1035,42 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_precreation_rechecks_fit_refusal_and_cap() {
+        use PrecreateDecision::*;
+        assert_eq!(precreate_decision(true, false, 0, 2, false), Fit);
+        assert_eq!(precreate_decision(false, true, 0, 2, false), Refused);
+        assert_eq!(precreate_decision(false, false, 2, 2, false), Cap);
+        assert_eq!(precreate_decision(false, false, 1, 1, false), Cap);
+        assert_eq!(precreate_decision(false, false, 0, 2, true), Cap);
+        assert_eq!(precreate_decision(false, false, 0, 2, false), Make);
+        let mut free = Free::first_taken(HEAP, 0);
+        assert!(free.empty(HEAP));
+        assert_eq!(free.fit_policy(MOST, false), Some((0, HEAP)));
+        free.take(0, HEAP, MOST);
+        assert!(!free.empty(HEAP));
+    }
+
+    #[test]
+    fn optional_precreation_ram_reservation_and_busy_gate_are_bounded() {
+        assert!(!precreate_ram_ok(None, true));
+        assert!(!precreate_ram_ok(Some(EXTRA_UPLOAD_RAM_FLOOR + HEAP - 1), true));
+        assert!(precreate_ram_ok(Some(EXTRA_UPLOAD_RAM_FLOOR + HEAP), true));
+        assert!(!precreate_ram_ok(Some(EXTRA_UPLOAD_RAM_FLOOR - 1), false));
+        assert!(precreate_ram_ok(Some(EXTRA_UPLOAD_RAM_FLOOR), false));
+        assert_eq!(retained_empty_limit(2, true), 1);
+        assert_eq!(retained_empty_limit(2, false), 2);
+        assert_eq!(retained_empty_limit(1, true), 1);
+        let mut slots = [Some(0), Some(1), Some(0)];
+        assert_eq!(trim_spares(&mut slots, retained_empty_limit(2, true), |n| *n == 0), vec![0]);
+        assert_eq!(slots, [Some(0), Some(1), None]);
+        let gate = Mutex::new(());
+        let held = gate.lock().unwrap();
+        assert!(try_precreate_gate(&gate).is_none());
+        drop(held);
+        assert!(try_precreate_gate(&gate).is_some());
+    }
 
     #[test]
     fn growth_recheck_reuses_fit_and_respects_refusal() {

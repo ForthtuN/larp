@@ -1210,8 +1210,10 @@ static AHEAD_RECOVERING: AtomicBool = AtomicBool::new(false);
 // NoFit failures, hard failures, recovery requests, inline allocations
 // avoided by the second QUEUE/standby check.
 static AHEAD_V28_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// Optional precreation: attempts, prepared, NoFit, hard failures, arenas recovered.
+static AHEAD_PRECREATE_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AheadFailure {
     NoFit,
     Hard,
@@ -1301,24 +1303,78 @@ fn ahead_worker() {
     }
 }
 
-// Existing-heap-only allocation. A missing piece is a normal transient
-// condition; unknown RAM, driver/Map failure and pressure after creation
-// remain hard failures. No resource is dropped under AHEAD or QUEUE.
+// Only an authoritative no-fit may prepare a heap, and only once per
+// request. Even after successful preparation the arena must be obtained
+// through the normal existing-piece-only path, not assumed reserved.
+fn ahead_with_precreate<T>(
+    first: Result<T, AheadFailure>,
+    enabled: bool,
+    prepare: impl FnOnce() -> Result<(), AheadFailure>,
+    retry: impl FnOnce() -> Result<T, AheadFailure>,
+) -> Result<T, AheadFailure> {
+    match first {
+        Err(AheadFailure::NoFit) if enabled => {
+            prepare()?;
+            retry()
+        }
+        other => other,
+    }
+}
+
+fn classify_ahead_error(error: crate::heaps::UploadAheadError) -> AheadFailure {
+    match error {
+        crate::heaps::UploadAheadError::NoFit => AheadFailure::NoFit,
+        crate::heaps::UploadAheadError::Failed => AheadFailure::Hard,
+    }
+}
+
+// Unknown RAM, driver/Map failure and pressure after creation remain hard
+// failures. Called only by the single ahead worker while its slot is Creating.
+// No resource is allocated or dropped under AHEAD or QUEUE.
 fn make_ahead_v28() -> Result<Arena, AheadFailure> {
     if !ahead_ram_ok() {
         return Err(AheadFailure::Hard);
     }
     let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
     let host = crate::host::host().ok_or(AheadFailure::Hard)?;
-    let result = host.upload_buffer_ahead_v28(ARENA);
-    // Pressure can change even during a failed driver call.
-    if !ahead_ram_ok() {
-        return Err(AheadFailure::Hard);
-    }
-    let (buffer, data) = result.map_err(|error| match error {
-        crate::heaps::UploadAheadError::NoFit => AheadFailure::NoFit,
-        crate::heaps::UploadAheadError::Failed => AheadFailure::Hard,
-    })?;
+    let existing = || {
+        let result = host.upload_buffer_ahead_v28(ARENA);
+        // Pressure can change even during a failed driver call.
+        if !ahead_ram_ok() {
+            return Err(AheadFailure::Hard);
+        }
+        result.map_err(classify_ahead_error)
+    };
+    let first = existing();
+    let (buffer, data) = ahead_with_precreate(
+        first,
+        crate::perf_flags::heap_v28_precreate(),
+        || {
+            if !ahead_ram_ok() {
+                return Err(AheadFailure::Hard);
+            }
+            AHEAD_PRECREATE_COUNTS[0].fetch_add(1, Relaxed);
+            let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_prepare_heap");
+            let result = host.prepare_upload_heap_ahead(ARENA).map_err(classify_ahead_error);
+            let result = if ahead_ram_ok() { result } else { Err(AheadFailure::Hard) };
+            AHEAD_PRECREATE_COUNTS[match result {
+                Ok(()) => 1,
+                Err(AheadFailure::NoFit) => 2,
+                Err(AheadFailure::Hard) => 3,
+            }].fetch_add(1, Relaxed);
+            result
+        },
+        || {
+            if !ahead_ram_ok() {
+                return Err(AheadFailure::Hard);
+            }
+            let result = existing();
+            if result.is_ok() {
+                AHEAD_PRECREATE_COUNTS[4].fetch_add(1, Relaxed);
+            }
+            result
+        },
+    )?;
     crate::host::name(&buffer, || "texture events' standby upload memory".into());
     Ok(Arena { buffer, data, used: 0 })
 }
@@ -1341,6 +1397,16 @@ pub(crate) fn report_upload_ahead() {
                 inline_rechecks_saved = AHEAD_V28_COUNTS[3].load(Relaxed),
                 "texture upload-ahead V2.8 recovery cumulative"
             );
+            if crate::perf_flags::heap_v28_precreate() {
+                tracing::info!(
+                    attempts = AHEAD_PRECREATE_COUNTS[0].load(Relaxed),
+                    prepared = AHEAD_PRECREATE_COUNTS[1].load(Relaxed),
+                    no_fit = AHEAD_PRECREATE_COUNTS[2].load(Relaxed),
+                    hard_failures = AHEAD_PRECREATE_COUNTS[3].load(Relaxed),
+                    arenas_recovered = AHEAD_PRECREATE_COUNTS[4].load(Relaxed),
+                    "texture upload-ahead precreate cumulative"
+                );
+            }
         }
     }
 }
@@ -1466,6 +1532,46 @@ mod upload_ahead_tests {
         assert_eq!(ahead.take(), None);
         assert!(!ahead.request(retry + AHEAD_NOFIT_RETRY));
         assert!(ahead.request(retry + AHEAD_RETRY));
+    }
+
+    #[test]
+    fn precreate_is_opt_in_and_only_for_authoritative_no_fit() {
+        assert_eq!(
+            ahead_with_precreate(Ok(7), true, || panic!("already fits"), || panic!("already fits")),
+            Ok(7)
+        );
+        assert_eq!(
+            ahead_with_precreate::<u32>(
+                Err(AheadFailure::NoFit), false, || panic!("disabled"), || panic!("disabled"),
+            ),
+            Err(AheadFailure::NoFit)
+        );
+        assert_eq!(
+            ahead_with_precreate::<u32>(
+                Err(AheadFailure::Hard), true, || panic!("hard failure"), || panic!("hard failure"),
+            ),
+            Err(AheadFailure::Hard)
+        );
+    }
+
+    #[test]
+    fn successful_precreate_retries_once_and_preserves_retry_result() {
+        assert_eq!(
+            ahead_with_precreate(Err(AheadFailure::NoFit), true, || Ok(()), || Ok(42)),
+            Ok(42)
+        );
+        for failure in [AheadFailure::NoFit, AheadFailure::Hard] {
+            assert_eq!(
+                ahead_with_precreate::<u32>(Err(AheadFailure::NoFit), true, || Ok(()), || Err(failure)),
+                Err(failure)
+            );
+            assert_eq!(
+                ahead_with_precreate::<u32>(
+                    Err(AheadFailure::NoFit), true, || Err(failure), || panic!("prepare failed"),
+                ),
+                Err(failure)
+            );
+        }
     }
 }
 

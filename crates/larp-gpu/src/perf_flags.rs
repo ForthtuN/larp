@@ -114,6 +114,24 @@ pub(crate) fn heap_v28() -> bool {
     })
 }
 
+/// Optional V2.8 preparation of an upload backing heap on the ahead worker.
+#[inline]
+pub(crate) fn heap_v28_precreate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v28() && pr_5499_enabled(std::env::var("LARP_HEAP_V28_PRECREATE").ok().as_deref());
+        tracing::info!(on, "Heap V2.8 optional backing-heap preparation (LARP_HEAP_V28_PRECREATE)");
+        on
+    })
+}
+
+/// Record the title's existing measured intervals in bounded log batches.
+#[inline]
+pub(crate) fn frame_times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pr_5499_enabled(std::env::var("LARP_FRAME_TIMES").ok().as_deref()))
+}
+
 /// Isolated #5499 zero-copy sharpening (Forgejo 8b5790f); no O3 or MVFG changes.
 #[inline]
 pub(crate) fn pr_5499() -> bool {
