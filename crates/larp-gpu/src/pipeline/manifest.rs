@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 20] = [
+const RUNTIME_ONLY: [&str; 21] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -66,6 +66,7 @@ const RUNTIME_ONLY: [&str; 20] = [
     "LARP_WARM_MANIFEST",
     "LARP_TEXHEAP_COMPACT",
     "LARP_TEXHEAP_CACHE_TRIM",
+    "LARP_TEXHEAP_V24",
     "LARP_PERF_5496",
     "LARP_PERF_5498",
     // PR 5499 changes only the layer's directly-created runtime shaders,
@@ -644,6 +645,7 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_TEXHEAP_COMPACT", "0"),
             ("LARP_TEXHEAP_CACHE_TRIM", "1"),
+            ("LARP_TEXHEAP_V24", "1"),
             ("LARP_PERF_5496", "0"),
             ("LARP_PERF_5498", "1"),
             ("LARP_PERF_5499", "1"),
