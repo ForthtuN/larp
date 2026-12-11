@@ -6882,8 +6882,26 @@ fn touches_other(
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::JoinRanges);
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    scope.items(ranges.len());
     ranges.sort_unstable();
+    merge_sorted_ranges(ranges, crate::cpuflow::submit());
+}
+
+fn merge_sorted_ranges(ranges: &mut Vec<(usize, usize)>, in_place: bool) {
+    if in_place {
+        // dedup_by passes the later element first; retain the earlier one.
+        ranges.dedup_by(|next, last| {
+            if next.0 <= last.1 {
+                last.1 = last.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+        return;
+    }
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges.iter() {
         match out.last_mut() {
@@ -6899,8 +6917,25 @@ fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::JoinCopyRanges);
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    scope.items(ranges.len());
     ranges.sort_unstable();
+    merge_sorted_copy_ranges(ranges, crate::cpuflow::submit());
+}
+
+fn merge_sorted_copy_ranges(ranges: &mut Vec<(usize, usize, usize)>, in_place: bool) {
+    if in_place {
+        ranges.dedup_by(|next, last| {
+            if next.0 == last.0 && next.1 <= last.2 {
+                last.2 = last.2.max(next.2);
+                true
+            } else {
+                false
+            }
+        });
+        return;
+    }
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
     for &(owner, from, to) in ranges.iter() {
         match out.last_mut() {
@@ -6909,6 +6944,57 @@ fn join_copy_ranges(
         }
     }
     *ranges = out;
+}
+
+#[cfg(test)]
+mod cpuflow_join_tests {
+    use super::{merge_sorted_copy_ranges, merge_sorted_ranges};
+
+    #[test]
+    fn in_place_range_join_matches_original() {
+        let cases = [
+            vec![],
+            vec![(3, 5)],
+            vec![(9, 12), (1, 3), (3, 5), (1, 3), (2, 4), (7, 8), (5, 6)],
+            vec![(0, 0), (3, 1), (3, 5), (5, 5), (usize::MAX - 1, usize::MAX)],
+        ];
+        for mut input in cases {
+            input.sort_unstable();
+            let mut expected = input.clone();
+            merge_sorted_ranges(&mut expected, false);
+            let capacity = input.capacity();
+            merge_sorted_ranges(&mut input, true);
+            assert_eq!(input, expected);
+            assert_eq!(input.capacity(), capacity);
+        }
+        let mut input = vec![(9, 12), (1, 3), (3, 5), (1, 3), (2, 4), (7, 8), (5, 6)];
+        input.sort_unstable();
+        merge_sorted_ranges(&mut input, true);
+        assert_eq!(input, vec![(1, 6), (7, 8), (9, 12)]);
+    }
+
+    #[test]
+    fn in_place_copy_join_matches_original() {
+        let cases = [
+            vec![],
+            vec![(1, 3, 5)],
+            vec![(2, 0, 3), (1, 3, 5), (1, 1, 3), (1, 1, 3), (0, 1, 8), (2, 3, 4), (1, 7, 8)],
+            vec![(0, 0, 0), (1, 3, 1), (1, 3, 5), (1, 5, 5), (usize::MAX, usize::MAX - 1, usize::MAX)],
+        ];
+        for mut input in cases {
+            input.sort_unstable();
+            let mut expected = input.clone();
+            merge_sorted_copy_ranges(&mut expected, false);
+            let capacity = input.capacity();
+            merge_sorted_copy_ranges(&mut input, true);
+            assert_eq!(input, expected);
+            assert_eq!(input.capacity(), capacity);
+        }
+        let mut input = vec![(2, 0, 3), (1, 3, 5), (1, 1, 3), (0, 1, 8), (2, 3, 4), (1, 7, 8)];
+        input.sort_unstable();
+        merge_sorted_copy_ranges(&mut input, true);
+        assert_eq!(input, vec![(0, 1, 8), (1, 1, 5), (1, 7, 8), (2, 0, 4)]);
+    }
 }
 
 /// Whether anything is in the air.
@@ -7038,6 +7124,38 @@ fn blocked_by(
     None
 }
 
+/// Keep first-seen order, using a pointer index only for larger sets of
+/// live copies. The Arc in each span keeps its identity alive.
+fn push_stale_span<T>(
+    spans: &mut Vec<(std::sync::Arc<T>, usize, usize)>,
+    index: &mut Option<FastMap<usize, usize>>,
+    indexed: bool,
+    shadow: &std::sync::Arc<T>,
+    from: usize,
+    to: usize,
+) {
+    use std::sync::Arc;
+    const INDEX_FROM: usize = 16;
+    if indexed && index.is_none() && spans.len() >= INDEX_FROM {
+        *index = Some(spans.iter().enumerate().map(|(i, s)| (Arc::as_ptr(&s.0) as usize, i)).collect());
+    }
+    if let Some(index) = index {
+        let next = spans.len();
+        let i = *index.entry(Arc::as_ptr(shadow) as usize).or_insert(next);
+        if i == next {
+            spans.push((shadow.clone(), from, to));
+        } else {
+            let span = &mut spans[i];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        }
+    } else {
+        match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
+            Some(s) => (s.1, s.2) = (s.1.min(from), s.2.max(to)),
+            None => spans.push((shadow.clone(), from, to)),
+        }
+    }
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -7045,6 +7163,9 @@ fn blocked_by(
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
+    let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::StaleSpans);
+    let indexed = crate::cpuflow::submit();
+    let mut index = None;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
@@ -7061,19 +7182,58 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
-                }
+                push_stale_span(&mut spans, &mut index, indexed, shadow, *address, *address + *len);
             }
         }
     }
+    // Measure gathering only; merging below may perform actual uploads.
+    scope.items(spans.len());
+    drop(index);
+    drop(scope);
     // The title's bytes are put in beside the flights' writes; a settle is
     // still due where that could not be done. At most this many changed
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
     spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+}
+
+#[cfg(test)]
+mod cpuflow_stale_span_tests {
+    use super::push_stale_span;
+    use std::sync::Arc;
+
+    #[test]
+    fn adaptive_spans_preserve_pointer_identity_and_first_seen_order() {
+        // Distinct allocations with equal values must remain distinct.
+        let copies: Vec<_> = (0..24).map(|_| Arc::new(1u8)).collect();
+        let mut actual = Vec::new();
+        let mut index = None;
+        let mut expected = Vec::new();
+        let mut no_index = None;
+        let keys = (0..24).rev().chain((0..24).flat_map(|i| [i, 23 - i, i]));
+        for (n, key) in keys.enumerate() {
+            let from = (n * 17) % 101;
+            let to = from + (n % 11);
+            push_stale_span(&mut actual, &mut index, true, &copies[key], from, to);
+            push_stale_span(&mut expected, &mut no_index, false, &copies[key], from, to);
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!(Arc::ptr_eq(&a.0, &b.0));
+                assert_eq!((a.1, a.2), (b.1, b.2));
+            }
+            if n < 16 {
+                assert!(index.is_none());
+            } else {
+                assert!(index.is_some());
+            }
+            assert!(no_index.is_none());
+        }
+        assert_eq!(actual.len(), 24);
+        for (span, copy) in actual.iter().zip(copies.iter().rev()) {
+            assert!(Arc::ptr_eq(&span.0, copy));
+        }
+    }
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
