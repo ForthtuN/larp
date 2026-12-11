@@ -2235,7 +2235,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| (crate::perf_flags::heap_tuning() && view.met.load(Acquire)) || view.used.load(Relaxed) + IDLE_FRAMES < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));

@@ -5825,6 +5825,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    void GetBlockStatistics(NormalBlock* block, Statistics& stats);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8692,6 +8693,12 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+void BlockVector::GetBlockStatistics(NormalBlock* block, Statistics& stats)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    block->m_pMetadata->AddStatistics(stats);
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -9969,6 +9976,25 @@ ID3D12Heap* Allocation::GetHeap() const
     default:
         D3D12MA_ASSERT(0);
         return 0;
+    }
+}
+
+bool Allocation::GetContainingBlockStatistics(Statistics* stats) const
+{
+    if (!stats)
+        return false;
+    *stats = {};
+    switch (m_PackedData.GetType())
+    {
+    case TYPE_PLACED:
+        m_Placed.block->GetBlockVector()->GetBlockStatistics(m_Placed.block, *stats);
+        return true;
+    case TYPE_HEAP:
+        stats->BlockCount = stats->AllocationCount = 1;
+        stats->BlockBytes = stats->AllocationBytes = GetSize();
+        return true;
+    default:
+        return false;
     }
 }
 

@@ -88,8 +88,10 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::Ordering::{Acquire, Release};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -282,6 +284,9 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    if crate::host::perf_5498() {
+        BUDGET_SNAPSHOT.invalidate();
+    }
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -327,6 +332,146 @@ impl Drop for Locked {
     }
 }
 
+/// Sentinel for [`BudgetSnapshot::starved_frame`] meaning no locked refusal
+/// has published `g_mem_stream_starved = 1` for the current frame yet.
+const NO_STARVED_FRAME: u64 = u64::MAX;
+
+/// Synchronized Rust-atomic mirror of the title's stream pool budget state,
+/// updated exclusively while holding [`Locked`] (and on single-threaded
+/// initialization).
+///
+/// Protocol: the title's counters are only accessed under the original lock.
+/// Every mirrored write is bracketed by an odd/even sequence; readers reject
+/// any in-progress or overlapping publication. A decrease invalidates the
+/// starvation stamp. The stamp assumes that the title clears its starvation
+/// byte once per frame (the upstream optimization's runtime assumption).
+struct BudgetSnapshot {
+    version: AtomicU64,
+    ready: AtomicBool,
+    used: AtomicU64,
+    budget: AtomicU64,
+    starved_frame: AtomicU64,
+}
+
+impl BudgetSnapshot {
+    const fn new() -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            ready: AtomicBool::new(false),
+            used: AtomicU64::new(0),
+            budget: AtomicU64::new(0),
+            starved_frame: AtomicU64::new(NO_STARVED_FRAME),
+        }
+    }
+
+    // Writers are serialized by the title lock. The odd/even sequence and
+    // sequentially consistent fields ensure readers never accept a mixed
+    // snapshot or a snapshot crossing a completed free.
+    fn begin_write(&self) {
+        self.version.fetch_add(1, SeqCst);
+    }
+
+    fn end_write(&self) {
+        self.version.fetch_add(1, SeqCst);
+    }
+
+    fn invalidate(&self) {
+        self.begin_write();
+        self.ready.store(false, SeqCst);
+        self.starved_frame.store(NO_STARVED_FRAME, SeqCst);
+        self.end_write();
+    }
+
+    fn publish_locked(&self, used: u64, budget: u64) {
+        self.begin_write();
+        let prev = self.used.swap(used, SeqCst);
+        let old_budget = self.budget.swap(budget, SeqCst);
+        if used < prev || budget != old_budget {
+            self.starved_frame.store(NO_STARVED_FRAME, SeqCst);
+        }
+        self.ready.store(true, SeqCst);
+        self.end_write();
+    }
+
+    // Called with the sequence already odd, before publishing a title write.
+    fn update_used(&self, used: u64) {
+        let prev = self.used.swap(used, SeqCst);
+        if used < prev {
+            self.starved_frame.store(NO_STARVED_FRAME, SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_used_locked(&self, used: u64) {
+        self.begin_write();
+        self.update_used(used);
+        self.end_write();
+    }
+
+    fn publish_starved_locked(&self, used: u64, budget: u64, frame: u64) {
+        self.begin_write();
+        self.used.store(used, SeqCst);
+        self.budget.store(budget, SeqCst);
+        self.starved_frame.store(frame, SeqCst);
+        self.ready.store(true, SeqCst);
+        self.end_write();
+    }
+
+    #[inline]
+    fn try_fast_refuse(&self, total: u64, frame: u64) -> bool {
+        let version = self.version.load(SeqCst);
+        if version & 1 != 0 || !self.ready.load(SeqCst) || self.starved_frame.load(SeqCst) != frame {
+            return false;
+        }
+        let used = self.used.load(SeqCst);
+        let budget = self.budget.load(SeqCst);
+        self.version.load(SeqCst) == version && exceeds_budget(used, total, budget)
+    }
+}
+
+static BUDGET_SNAPSHOT: BudgetSnapshot = BudgetSnapshot::new();
+
+/// Sets the title's `g_mem_stream_starved` byte to 1 only if it is currently 0.
+/// Must ONLY be called while holding [`Locked`]. `starved` sits 8 bytes below
+/// `g_mem_stream_pool_used` (same 64-byte cache line), so skipping redundant
+/// stores avoids dirtying that shared cache line unnecessarily.
+#[inline]
+unsafe fn mark_starved_locked(starved: usize) {
+    let ptr = starved as *mut u8;
+    // SAFETY: caller holds `Locked` and `starved` is the title's live byte.
+    unsafe {
+        if ptr.read_volatile() == 0 {
+            ptr.write_volatile(1);
+        }
+    }
+}
+
+/// Returns whether adding `total` bytes to `used` exceeds `budget`, matching
+/// the title's wrapping arithmetic.
+#[inline]
+fn exceeds_budget(used: u64, total: u64, budget: u64) -> bool {
+    used.wrapping_add(total) > budget
+}
+
+/// Computes the title's pre-allocation budget estimate for a resource map of
+/// `count` chunks whose sizes come from `size(i)`.
+#[inline]
+fn estimate_map_total(count: usize, size: impl Fn(usize) -> u64) -> u64 {
+    // The title's estimate before any hand-out: blocks by their 64 KiB, the
+    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
+    // KiB pages they would fill together.
+    let (mut slots, mut blocks) = (0u32, 0u64);
+    for i in 0..count {
+        let s = size(i);
+        if s.wrapping_add(4095) < 0x10000 {
+            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        } else {
+            blocks = blocks.wrapping_add(round64k(s));
+        }
+    }
+    blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000))
+}
+
 impl Locked {
     fn used(&self) -> u64 {
         // SAFETY: the title's counter, eight bytes in its image; written
@@ -335,15 +480,26 @@ impl Locked {
     }
     fn set_used(&self, v: u64) {
         // SAFETY: as above.
-        unsafe { (self.0.used as *mut u64).write_volatile(v) }
+        if crate::host::perf_5498() {
+            BUDGET_SNAPSHOT.begin_write();
+            unsafe { (self.0.used as *mut u64).write_volatile(v) };
+            BUDGET_SNAPSHOT.update_used(v);
+            BUDGET_SNAPSHOT.end_write();
+        } else {
+            unsafe { (self.0.used as *mut u64).write_volatile(v) };
+        }
     }
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
     fn starve(&self) {
-        // SAFETY: the title's flag, a byte in its image.
-        unsafe { (self.0.starved as *mut u8).write_volatile(1) }
+        // SAFETY: holding `Locked`; `starved` is the title's live byte.
+        if crate::host::perf_5498() {
+            unsafe { mark_starved_locked(self.0.starved) };
+        } else {
+            unsafe { (self.0.starved as *mut u8).write_volatile(1) };
+        }
     }
     fn peak(&self) {
         let used = self.used();
@@ -819,29 +975,41 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
-    // SAFETY: the map's header and chunks, by the contract.
+    let optimized = crate::host::perf_5498();
+    // Legacy path takes the title lock before reading the map, as before.
+    let legacy_lock = if optimized { None } else { Some(Locked::take()) };
+    // SAFETY: the map's header and chunks, by the contract. `map` is
+    // caller-owned for this call, so compute its budget estimate before
+    // acquiring the title's global pager lock.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
-        t.starve();
+    let total = estimate_map_total(count, size);
+    // Lock-free fast-path refusal using ONLY our own synchronized atomic
+    // `BUDGET_SNAPSHOT` (never reading or writing title memory outside
+    // `Locked`). On the first refusal of each frame (or after any free),
+    // `starved_frame != frame`, so we take `Locked`, refresh `(used, budget)`,
+    // set `g_mem_stream_starved = 1` under `Locked`, and publish
+    // `starved_frame = frame`. Remaining refusals in the same frame fast-reject
+    // without contending on `g_xmem_pager_lock`.
+    let frame = if optimized { crate::frame::current() } else { 0 };
+    if optimized && BUDGET_SNAPSHOT.try_fast_refuse(total, frame) && crate::frame::current() == frame {
         refuse(REFUSED_BUDGET, total);
         return false;
+    }
+    let t = legacy_lock.unwrap_or_else(Locked::take);
+    let (used, budget) = (t.used(), t.budget());
+    if exceeds_budget(used, total, budget) {
+        t.starve();
+        if optimized && crate::frame::current() == frame {
+            BUDGET_SNAPSHOT.publish_starved_locked(used, budget, frame);
+        }
+        refuse(REFUSED_BUDGET, total);
+        return false;
+    }
+    if optimized {
+        BUDGET_SNAPSHOT.publish_locked(used, budget);
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
@@ -1482,6 +1650,234 @@ mod tests {
         assert_eq!(
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
+        );
+    }
+
+    #[test]
+    fn estimate_map_total_and_budget_check_match_title_rounding() {
+        // Two small chunks (100 B + 4096 B -> 2 x 4 KiB slots -> rounds up to 64 KiB)
+        // plus one 64 KiB+1 block (rounds up to 128 KiB) = 192 KiB.
+        let sizes = [100u64, 4096, 0x10001];
+        assert_eq!(estimate_map_total(sizes.len(), |i| sizes[i]), 192 << 10);
+        // Empty map costs 0.
+        assert_eq!(estimate_map_total(0, |_| 0), 0);
+        // Exact boundary fits; 1 byte over exceeds.
+        assert!(!exceeds_budget(1000, 500, 1500));
+        assert!(exceeds_budget(1000, 501, 1500));
+        // mark_starved_locked transitions 0 -> 1 and leaves 1 intact.
+        let mut starved: u8 = 0;
+        // SAFETY: stack variable is valid for the duration of the test.
+        unsafe {
+            mark_starved_locked(std::ptr::from_mut(&mut starved) as usize);
+            assert_eq!(starved, 1);
+            mark_starved_locked(std::ptr::from_mut(&mut starved) as usize);
+            assert_eq!(starved, 1);
+        }
+    }
+
+    #[test]
+    fn budget_snapshot_protocol_enforces_per_frame_starved_sync_and_free_invalidation() {
+        let snap = BudgetSnapshot::new();
+        // Uninitialized: never fast-refuses.
+        assert!(!snap.try_fast_refuse(1 << 20, 1));
+
+        // Published under budget: never fast-refuses while total fits.
+        snap.publish_locked(900 << 20, 1000 << 20);
+        assert!(!snap.try_fast_refuse(50 << 20, 1));
+        // Over budget, but starved not yet published for frame 1: must take lock.
+        assert!(!snap.try_fast_refuse(200 << 20, 1));
+
+        // First locked refusal in frame 1 publishes starved_frame = 1.
+        snap.publish_starved_locked(900 << 20, 1000 << 20, 1);
+        assert!(snap.try_fast_refuse(200 << 20, 1));
+        // Smaller request that still fits is never fast-refused.
+        assert!(!snap.try_fast_refuse(100 << 20, 1));
+        // Next frame (frame 2) requires one locked refusal to re-publish starved.
+        assert!(!snap.try_fast_refuse(200 << 20, 2));
+
+        // Freeing memory lowers `used` and invalidates `starved_frame` immediately.
+        snap.publish_starved_locked(950 << 20, 1000 << 20, 2);
+        assert!(snap.try_fast_refuse(100 << 20, 2));
+        snap.set_used_locked(800 << 20);
+        assert!(!snap.try_fast_refuse(100 << 20, 2));
+        assert!(!snap.try_fast_refuse(300 << 20, 2));
+    }
+
+    #[test]
+    fn budget_snapshot_never_refuses_during_free_publication() {
+        let snap = BudgetSnapshot::new();
+        snap.publish_starved_locked(900, 1000, 7);
+        assert!(snap.try_fast_refuse(200, 7));
+        snap.begin_write();
+        assert!(!snap.try_fast_refuse(200, 7));
+        snap.update_used(700);
+        assert!(!snap.try_fast_refuse(200, 7));
+        snap.end_write();
+        assert!(!snap.try_fast_refuse(200, 7));
+        snap.publish_starved_locked(900, 1000, 7);
+        snap.invalidate();
+        assert!(!snap.try_fast_refuse(200, 7));
+    }
+
+    #[test]
+    fn budget_snapshot_concurrent_refusals_frees_and_frame_ticks_stay_consistent() {
+        use std::sync::Arc;
+
+        struct FakeTitle {
+            used: u64,
+            budget: u64,
+            starved: u8,
+            starved_publishes: u64,
+        }
+
+        let lock = Arc::new(Mutex::new(FakeTitle {
+            used: 960 << 20,
+            budget: 1000 << 20,
+            starved: 0,
+            starved_publishes: 0,
+        }));
+        let snap = Arc::new(BudgetSnapshot::new());
+        let frame = Arc::new(AtomicU64::new(1));
+        let fast_refusals = Arc::new(AtomicU64::new(0));
+        let locked_refusals = Arc::new(AtomicU64::new(0));
+
+        let mut threads = Vec::new();
+        for _ in 0..6 {
+            let (lock, snap, frame, fast_refusals, locked_refusals) = (
+                Arc::clone(&lock),
+                Arc::clone(&snap),
+                Arc::clone(&frame),
+                Arc::clone(&fast_refusals),
+                Arc::clone(&locked_refusals),
+            );
+            threads.push(std::thread::spawn(move || {
+                for i in 0..20_000u64 {
+                    let f = frame.load(Acquire);
+                    let req = 64 << 20;
+                    if snap.try_fast_refuse(req, f) {
+                        fast_refusals.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    let mut guard = lock.lock().unwrap();
+                    if exceeds_budget(guard.used, req, guard.budget) {
+                        guard.starved = 1;
+                        guard.starved_publishes += 1;
+                        snap.publish_starved_locked(guard.used, guard.budget, f);
+                        locked_refusals.fetch_add(1, Relaxed);
+                    } else {
+                        guard.used += req;
+                        snap.set_used_locked(guard.used);
+                    }
+                    if i % 4000 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        // Concurrent frame-tick & occasional free/re-fill thread.
+        {
+            let (lock, snap, frame) = (Arc::clone(&lock), Arc::clone(&snap), Arc::clone(&frame));
+            threads.push(std::thread::spawn(move || {
+                for tick in 2..=25u64 {
+                    {
+                        let mut guard = lock.lock().unwrap();
+                        guard.starved = 0;
+                        if tick % 5 == 0 && guard.used >= (128 << 20) {
+                            guard.used -= 128 << 20;
+                            snap.set_used_locked(guard.used);
+                        }
+                    }
+                    frame.store(tick, Release);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        for t in threads {
+            t.join().expect("worker panicked");
+        }
+        let g = lock.lock().unwrap();
+        assert!(g.used <= g.budget, "budget invariant broken: {} > {}", g.used, g.budget);
+        assert!(fast_refusals.load(Relaxed) > 0, "expected lock-free fast refusals");
+        assert!(locked_refusals.load(Relaxed) > 0, "expected locked starved refreshes");
+        assert!(g.starved_publishes >= locked_refusals.load(Relaxed));
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_pager_budget_snapshot_vs_locked_refusal_storm() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+
+        const THREADS: usize = 4;
+        const ITERS_PER_THREAD: u64 = 250_000;
+        const REQ: u64 = 128 << 20;
+
+        // Baseline: every refusal acquires the global pager mutex.
+        let baseline_lock = Arc::new(Mutex::new((2477u64 << 20, 2478u64 << 20, 0u8)));
+        let t0 = Instant::now();
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let lock = Arc::clone(&baseline_lock);
+                std::thread::spawn(move || {
+                    let mut refused = 0u64;
+                    for _ in 0..ITERS_PER_THREAD {
+                        let mut g = lock.lock().unwrap();
+                        if exceeds_budget(g.0, REQ, g.1) {
+                            g.2 = 1;
+                            refused += 1;
+                        }
+                    }
+                    black_box(refused)
+                })
+            })
+            .collect();
+        for h in handles {
+            let _ = h.join().unwrap();
+        }
+        let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Optimized: BudgetSnapshot fast path (1 locked refusal per frame, rest lock-free).
+        let opt_lock = Arc::new(Mutex::new((2477u64 << 20, 2478u64 << 20, 0u8)));
+        let snap = Arc::new(BudgetSnapshot::new());
+        let lock_acqs = Arc::new(AtomicU64::new(0));
+        let t1 = Instant::now();
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (lock, snap, lock_acqs) = (Arc::clone(&opt_lock), Arc::clone(&snap), Arc::clone(&lock_acqs));
+                std::thread::spawn(move || {
+                    let mut refused = 0u64;
+                    for i in 0..ITERS_PER_THREAD {
+                        // Simulate ~30 frames over the 1M-refusal burst (~8333 refusals/frame/thread).
+                        let frame = i / 8_333;
+                        if snap.try_fast_refuse(REQ, frame) {
+                            refused += 1;
+                            continue;
+                        }
+                        lock_acqs.fetch_add(1, Relaxed);
+                        let mut g = lock.lock().unwrap();
+                        if exceeds_budget(g.0, REQ, g.1) {
+                            g.2 = 1;
+                            snap.publish_starved_locked(g.0, g.1, frame);
+                            refused += 1;
+                        }
+                    }
+                    black_box(refused)
+                })
+            })
+            .collect();
+        for h in handles {
+            let _ = h.join().unwrap();
+        }
+        let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let total = THREADS as u64 * ITERS_PER_THREAD;
+        let acqs = lock_acqs.load(Relaxed);
+        println!(
+            "pager refusal storm ({total} refusals across {THREADS} threads): locked={baseline_ms:.2} ms ({:.1}M/s) -> snapshot={opt_ms:.2} ms ({:.1}M/s, {:.2}x faster; lock acquisitions {total} -> {acqs})",
+            total as f64 / baseline_ms / 1000.0,
+            total as f64 / opt_ms / 1000.0,
+            baseline_ms / opt_ms,
         );
     }
 }

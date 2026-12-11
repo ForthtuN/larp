@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod stream_diag;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -31,6 +32,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 mod copyheaps;
 pub mod heapfeed;

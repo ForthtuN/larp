@@ -1,6 +1,6 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Existing optimizations default to ON; experiments with an explicit
+//! opt-in are documented at their switch.
 
 use std::sync::OnceLock;
 
@@ -73,10 +73,52 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+// Earlier custom buffer-heap and memory-retention policy experiments.
+// Keep upstream RC4 policy when the switch is absent or off.
+#[inline]
+pub(crate) fn heap_tuning() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_TUNING").ok().as_deref());
+        tracing::info!(on, "custom heap tuning (LARP_HEAP_TUNING)");
+        on
+    })
+}
+
+/// Isolated #5499 zero-copy sharpening (Forgejo 8b5790f); no O3 or MVFG changes.
+#[inline]
+pub(crate) fn pr_5499() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_PERF_5499").ok().as_deref());
+        tracing::info!(on, "perf: #5499 isolated zero-copy sharpening (LARP_PERF_5499), upstream 8b5790f");
+        on
+    })
+}
+
+fn pr_5499_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
     use std::ffi::OsStr;
+
+    #[test]
+    fn pr_5499_is_opt_in() {
+        use super::pr_5499_enabled;
+        assert!(!pr_5499_enabled(None));
+        for value in ["", "0", "off", "false", "invalid"] {
+            assert!(!pr_5499_enabled(Some(value)));
+        }
+        for value in ["1", "on", "TRUE", " 1 "] {
+            assert!(pr_5499_enabled(Some(value)));
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

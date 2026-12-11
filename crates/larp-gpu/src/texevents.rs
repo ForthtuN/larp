@@ -93,9 +93,10 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -425,14 +426,27 @@ const MIP_HANDLE: usize = 3;
 /// description. Placing a texture in a heap in the title's call took 3.5
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
+struct MadeTexture {
+    resource: ID3D12Resource,
+    bytes: u64,
+    heap_id: u64,
+    pool: u8,
+}
+
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture and its placement metadata once made (`None` outside: not
+    /// asked yet; `Some(None)`: host had no memory for it). Replaced in-place
+    /// when `texheap` compaction finishes a copy.
+    made: RwLock<Option<Option<MadeTexture>>>,
+    /// Bumped whenever a drain queues an upload or copy into this texture so an
+    /// in-flight compaction aborts cleanly if content changed mid-copy.
+    write_gen: AtomicU64,
+    /// True while a compaction copy for this texture is in flight on GPU.
+    relocating: AtomicBool,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -466,6 +480,60 @@ pub(crate) struct Hosted {
 unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
+
+// Prune the weak registry incrementally even without VRAM pressure.
+struct LiveHosted {
+    entries: Vec<Weak<Hosted>>,
+    prune_cursor: usize,
+}
+
+impl LiveHosted {
+    fn prune_some(&mut self, count: usize) {
+        for _ in 0..count.min(self.entries.len()) {
+            if self.entries.is_empty() {
+                self.prune_cursor = 0;
+                break;
+            }
+            self.prune_cursor %= self.entries.len();
+            if self.entries[self.prune_cursor].strong_count() == 0 {
+                self.entries.swap_remove(self.prune_cursor);
+            } else {
+                self.prune_cursor += 1;
+            }
+        }
+    }
+
+    // The prune cursor may swap a newer entry into a visited slot. Discovery
+    // is opportunistic, so a missed slot is retried on a later pass; absence
+    // from a sample never proves that an allocation or heap has disappeared.
+    fn sample(&self, cursor: &mut usize, limit: usize) -> Vec<Weak<Hosted>> {
+        let len = self.entries.len();
+        if len == 0 {
+            *cursor = 0;
+            return Vec::new();
+        }
+        let start = *cursor % len;
+        let count = limit.min(len);
+        let out = (0..count)
+            .map(|offset| self.entries[(start + offset) % len].clone())
+            .collect();
+        *cursor = (start + count) % len;
+        out
+    }
+}
+
+static LIVE_HOSTED: Mutex<LiveHosted> = Mutex::new(LiveHosted {
+    entries: Vec::new(), prune_cursor: 0,
+});
+
+fn register_live(h: &Arc<Hosted>) -> Arc<Hosted> {
+    if texheap_compact_enabled() {
+        let mut live = LIVE_HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+        live.prune_some(4);
+        live.entries.push(Arc::downgrade(h));
+    }
+    h.clone()
+}
 
 /// Host textures of the registry alive, and their bytes; made and retired
 /// by event kind (and those of mip handles), since the start.
@@ -512,7 +580,9 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: RwLock::new(None),
+            write_gen: AtomicU64::new(0),
+            relocating: AtomicBool::new(false),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -528,7 +598,8 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let h = Arc::new(Hosted::make(shape, MIP_HANDLE)?);
+        Some(register_live(&h))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -538,7 +609,8 @@ impl Hosted {
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        Some(Arc::new(hosted))
+        let h = Arc::new(hosted);
+        Some(register_live(&h))
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -568,62 +640,111 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
+    /// Marks this texture as having new GPU upload/copy work queued or sent.
+    pub(crate) fn note_written(&self) {
+        self.write_gen.fetch_add(1, Relaxed);
+    }
+
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+    pub(crate) fn texture(&self, by: Maker) -> Option<ID3D12Resource> {
+        {
+            let _diag = matches!(by, Maker::Drain)
+                .then(|| crate::stream_diag::Scope::new("texevents.hosted_read_drain"));
+            let guard = self.made.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(opt) = guard.as_ref() {
+                return opt.as_ref().map(|m| m.resource.clone());
+            }
+        }
+        let _diag = crate::stream_diag::Scope::new("texevents.hosted_write_or_create");
+        // Declare before the lock so the recording follows its release.
+        let _creation;
+        let mut guard = self.made.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(opt) = guard.as_ref() {
+            return opt.as_ref().map(|m| m.resource.clone());
+        }
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        if crate::host::host().is_none() {
+            *guard = Some(None);
+            return None;
+        }
+        _creation = crate::stream_diag::Scope::new(match by {
+            Maker::Thread => "texevents.hosted_create_thread",
+            Maker::Drain => "texevents.hosted_create_drain",
+            Maker::Slot => "texevents.hosted_create_slot",
+        });
+        let Some(placed) = crate::resource::placed_host_texture(&self.title) else {
+            NOT_MADE.fetch_add(1, Relaxed);
+            *guard = Some(None);
+            return None;
+        };
+        // The shim already obtained the exact allocation size. Avoid another
+        // driver allocation-info query on every streamed texture creation.
+        let bytes = placed.bytes;
+        let texture = placed.resource;
+        // SAFETY: plain query on a live resource.
+        let made = unsafe { texture.GetDesc() };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        let res = texture.clone();
+        *guard = Some(Some(MadeTexture {
+            resource: texture,
+            bytes,
+            heap_id: placed.heap_id,
+            pool: placed.pool,
+        }));
+        Some(res)
     }
 
     /// The texture if it was made.
-    pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+    pub(crate) fn made(&self) -> Option<ID3D12Resource> {
+        let _diag = crate::stream_diag::Scope::new("texevents.hosted_made");
+        self.made
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .as_ref()
+            .map(|m| m.resource.clone())
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .as_ref()
+            .map(|m| m.bytes)
+    }
+
+    /// The existing allocation's block, if it is a streamed texture.
+    pub(crate) fn heap_piece_stats(&self) -> Option<crate::texheap::PieceStats> {
+        let texture = self.made()?;
+        crate::texheap::piece_stats(&texture)
     }
 
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        matches!(self.made.read().unwrap_or_else(|e| e.into_inner()).as_ref(), Some(None))
     }
 
     /// An entry of the registry holds it from now on.
@@ -665,15 +786,15 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some(Some(m)) = self.made.get_mut().unwrap_or_else(|e| e.into_inner()).take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
-        let by = &ALIVE_BY[size_class(bytes)];
+        ALIVE[1].fetch_sub(m.bytes, Relaxed);
+        let by = &ALIVE_BY[size_class(m.bytes)];
         by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
+        by[1].fetch_sub(m.bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
-        crate::host::retire(texture);
+        crate::host::retire(m.resource);
     }
 }
 
@@ -850,8 +971,12 @@ impl Late {
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
+    let claim = by_drain.then(|| crate::stream_diag::Scope::new("texevents.late_claim_drain"));
+    let wait;
     {
         let mut state = late.state();
+        wait = (by_drain && matches!(*state, Bytes::Reading))
+            .then(|| crate::stream_diag::Scope::new("texevents.late_wait_worker"));
         while by_drain && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -860,6 +985,8 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         *state = Bytes::Reading;
     }
+    drop(wait);
+    drop(claim);
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -913,12 +1040,19 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &late.shape.runs));
-        }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
-    });
+    let (detiled, _missing) = {
+        let _diag = crate::stream_diag::Scope::new(if by_drain {
+            "texevents.late_read_detile_drain"
+        } else {
+            "texevents.late_read_detile_thread"
+        });
+        with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &late.shape.runs));
+            }
+            crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        })
+    };
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
         // Released while it was read: the bytes may be anything.
@@ -1026,6 +1160,7 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    let _diag = crate::stream_diag::Scope::new("texevents.upload_allocate");
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
@@ -1084,6 +1219,7 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
+        let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1095,6 +1231,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
     };
     let made = make_upload(want)?;
+    let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_install");
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1105,6 +1242,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(_diag);
     drop(spare);
     Some(r)
 }
@@ -1113,6 +1251,15 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Queue::default))
+}
+
+// Time acquisition separately from scanning/claiming on the drain path.
+// Scope drops only record into the nonblocking diagnostic buffer.
+fn with_drain_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
+    let wait = crate::stream_diag::Scope::new("texevents.drain_queue_lock");
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
     f(g.get_or_insert_with(Queue::default))
 }
 
@@ -1353,7 +1500,10 @@ pub(crate) fn placed(view: &View) {
         Some(h) => h,
         // (Described here; made by the first that needs it, [`Hosted`].)
         None => match Hosted::make(&shape, kind) {
-            Some(h) => Arc::new(h),
+            Some(h) => {
+                let h = Arc::new(h);
+                register_live(&h)
+            }
             None => {
                 add(REFUSED, 1);
                 with_registry(|r| r.unplace(address));
@@ -2176,6 +2326,7 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
+        let _diag = crate::stream_diag::Scope::new("texevents.descriptor_due");
         let mut held = held();
         due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
             |(&handle, h)| {
@@ -2224,6 +2375,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
+    let _diag = crate::stream_diag::Scope::new("texevents.descriptor_lingered");
     let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
@@ -2562,6 +2714,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
+    let _diag = crate::stream_diag::Scope::new("texevents.handle_sent");
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
         let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
@@ -2619,6 +2772,7 @@ pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
     if addresses.is_empty() {
         return Vec::new();
     }
+    let _diag = crate::stream_diag::Scope::new("texevents.slots_showing");
     with_registry(|r| collect_slots_showing(addresses, &r.by_address))
 }
 
@@ -3591,7 +3745,8 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    let _diag = crate::stream_diag::Scope::new("texevents.take_objects_queue");
+    with_drain_queue(|q| std::mem::take(&mut q.objects))
 }
 
 /// An upload a drain records.
@@ -3661,28 +3816,35 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
+        let unread: Vec<Arc<Late>> = {
+            let _diag = crate::stream_diag::Scope::new("texevents.take_queue_scan");
+            with_drain_queue(|q| {
+                let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+                q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            })
+        };
         for late in &unread {
             read_late(late, true);
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
-            }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
-            }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
-        });
+        let taken = {
+            let _diag = crate::stream_diag::Scope::new("texevents.take_queue_claim");
+            with_drain_queue(|q| {
+                if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+                    return None;
+                }
+                if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                    return Some(None);
+                }
+                q.bytes = 0;
+                Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            })
+        };
         match taken {
             Some(taken) => break taken?,
             None => continue,
         }
     };
+    let _diag = crate::stream_diag::Scope::new("texevents.take_finalize");
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
@@ -4954,5 +5116,1045 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+// ============================================================================
+// Incremental texheap compaction (`LARP_TEXHEAP_COMPACT`, default 0)
+// ============================================================================
+
+const COMPACT_MIN_FREE_BYTES: u64 = 192 << 20;
+const COMPACT_POOL_MIN_FREE_BYTES: u64 = 96 << 20;
+const COMPACT_POOL_HIGH_FREE_BYTES: u64 = 160 << 20;
+const COMPACT_VICTIM_MAX_LIVE_BYTES: u64 = 24 << 20;
+const COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK: u64 = 32 << 20;
+const COMPACT_BATCH_MAX_BYTES: u64 = 4 << 20;
+const COMPACT_BATCH_MAX_COUNT: usize = 8;
+const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 12;
+// Discovery and destination creation both run on the submission path. Bound
+// their work independently of the size of the live registry.
+const COMPACT_DISCOVERY_CHUNK: usize = 128;
+const COMPACT_VICTIM_MAX_MEMBERS: usize = 128;
+const COMPACT_DISCOVERY_MAX_PROBES: usize = 4;
+const COMPACT_DISCOVERY_MAX_STEPS: u32 = 64;
+const COMPACT_MAX_RELOCATE_ATTEMPTS: usize = 4;
+const COMPACT_SUBMISSION_STRIDE: u64 = 4;
+// Real-time gate, before querying DXGI/D3D12MA or walking the live registry.
+const COMPACT_MIN_PLAN_MS: u64 = 250;
+const COMPACT_EMPTY_PLAN_MS: u64 = 2000;
+const COMPACT_PLAN_BUSY: u64 = u64::MAX;
+const COMPACT_COST_MULTIPLIER: u64 = 50;
+const COMPACT_PUBLISH_TIMEOUT_MS: u64 = 2000;
+static COMPACT_NEXT_PLAN_MS: AtomicU64 = AtomicU64::new(0);
+static COMPACT_PENDING_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn compact_claim_slot(next_plan: &AtomicU64, now: u64) -> bool {
+    let next = next_plan.load(Relaxed);
+    next != COMPACT_PLAN_BUSY && now >= next
+        && next_plan.compare_exchange(next, COMPACT_PLAN_BUSY, Relaxed, Relaxed).is_ok()
+}
+
+fn compact_can_plan(number: u64, last_plan_sub: u64, pending_count: usize) -> bool {
+    pending_count == 0 && number >= last_plan_sub.saturating_add(COMPACT_SUBMISSION_STRIDE)
+}
+
+fn compact_under_pressure(used: u64, target: u64) -> bool {
+    target != 0 && used >= target
+}
+
+// Copy completion alone does not permit rewriting shader-visible slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactPublication { Defer, Publish, Discard }
+
+fn compact_publication(copy_sub: u64, finished: u64, last_started: u64, age_ms: u64) -> CompactPublication {
+    if finished < copy_sub {
+        CompactPublication::Defer
+    } else if finished >= last_started {
+        CompactPublication::Publish
+    } else if age_ms >= COMPACT_PUBLISH_TIMEOUT_MS {
+        CompactPublication::Discard
+    } else {
+        CompactPublication::Defer
+    }
+}
+
+// Only called after a copy has finished. A contended CPU registry must not
+// block the render thread or retain a second resource indefinitely.
+fn compact_registry_retry(age_ms: u64) -> CompactPublication {
+    if age_ms >= COMPACT_PUBLISH_TIMEOUT_MS {
+        CompactPublication::Discard
+    } else {
+        CompactPublication::Defer
+    }
+}
+
+fn compact_plan_delay_ms(elapsed_ms: u64, empty_under_pressure: bool) -> u64 {
+    let minimum = if empty_under_pressure { COMPACT_EMPTY_PLAN_MS } else { COMPACT_MIN_PLAN_MS };
+    minimum.max(elapsed_ms.saturating_mul(COMPACT_COST_MULTIPLIER))
+}
+
+// The submission path must never wait for another planner. The sentinel also
+// prevents overlapping attempts when a single scan takes longer than its period.
+struct PlanPermit {
+    began: Instant,
+    pressure: bool,
+    empty_under_pressure: bool,
+}
+impl PlanPermit {
+    fn claim(now: u64) -> Option<Self> {
+        if !compact_claim_slot(&COMPACT_NEXT_PLAN_MS, now) {
+            return None;
+        }
+        Some(Self { began: Instant::now(), pressure: false, empty_under_pressure: false })
+    }
+}
+impl Drop for PlanPermit {
+    fn drop(&mut self) {
+        let elapsed = self.began.elapsed();
+        let ms = elapsed.as_micros().div_ceil(1000).min(u64::MAX as u128) as u64;
+        COMPACT_NEXT_PLAN_MS.store(
+            crate::host::now_ms().saturating_add(compact_plan_delay_ms(ms, self.empty_under_pressure)).min(COMPACT_PLAN_BUSY - 1),
+            Relaxed,
+        );
+        record_compact_time(0, elapsed, self.pressure);
+    }
+}
+const COMPACT_BACKOFF_SECS: u64 = 30;
+const COMPACT_LOG_INTERVAL_SECS: u64 = 10;
+
+/// Controls whether incremental `texheap` compaction is active (`LARP_TEXHEAP_COMPACT`, default `0`).
+pub(crate) fn texheap_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = !crate::texheap::heap_fix_enabled() && matches!(
+            std::env::var("LARP_TEXHEAP_COMPACT")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true" | "on")
+        );
+        tracing::info!(
+            enabled,
+            "placed textures: incremental sparse-heap compaction (LARP_TEXHEAP_COMPACT)"
+        );
+        enabled
+    })
+}
+
+/// One GPU `CopyResource` queued by [`Host::texheap_compact`] for a relocation candidate.
+pub(crate) struct RelocationCopy {
+    pub(crate) hosted: Arc<Hosted>,
+    pub(crate) old_tex: ID3D12Resource,
+    pub(crate) new_tex: ID3D12Resource,
+    new_bytes: u64,
+    new_heap_id: u64,
+    new_pool: u8,
+    write_gen: u64,
+}
+
+struct PendingRelocation {
+    hosted: Arc<Hosted>,
+    old_tex: ID3D12Resource,
+    new_tex: ID3D12Resource,
+    new_bytes: u64,
+    new_heap_id: u64,
+    new_pool: u8,
+    copy_sub: u64,
+    queued_at_ms: u64,
+    write_gen: u64,
+}
+
+#[derive(Default)]
+struct CompactState {
+    discovery: CompactDiscovery,
+    backoff: HashMap<u64, Instant>,
+    pending: VecDeque<PendingRelocation>,
+    last_plan_sub: u64,
+    last_log: Option<Instant>,
+    last_logged_moved: u64,
+    total_moved: u64,
+    total_moved_bytes: u64,
+    total_aborted: u64,
+    publication_timeouts: u64,
+    publication_deferrals: u64,
+    placement_rejections: u64,
+    victims_exhausted: u64,
+    timing: [CompactTiming; 5],
+}
+
+#[derive(Default)]
+struct CompactDiscovery {
+    cursor: usize,
+    scan_remaining: usize,
+    probe_offset: usize,
+    victim: Option<CachedVictim>,
+}
+
+struct CachedVictim {
+    pool: u8,
+    heap: u64,
+    // Keep only weak references across plans. A retired texture must not
+    // remain alive merely because discovery once inspected it.
+    members: HashMap<usize, Weak<Hosted>>,
+    complete: bool,
+    steps: u32,
+}
+
+impl CachedVictim {
+    fn new(pool: u8, heap: u64) -> Self {
+        Self { pool, heap, members: HashMap::new(), complete: false, steps: 0 }
+    }
+
+    fn add(&mut self, weak: &Weak<Hosted>) -> bool {
+        let key = weak.as_ptr() as usize;
+        if self.members.contains_key(&key) {
+            return true;
+        }
+        if self.members.len() >= COMPACT_VICTIM_MAX_MEMBERS {
+            return false;
+        }
+        self.members.insert(key, weak.clone());
+        true
+    }
+}
+
+struct CompactLiveEntry {
+    hosted: Arc<Hosted>,
+    bytes: u64,
+    heap_id: u64,
+    pool: u8,
+}
+
+impl CompactLiveEntry {
+    fn pinned(&self) -> bool {
+        self.hosted.rest != SHADER_READ || self.bytes > COMPACT_BATCH_MAX_BYTES
+    }
+
+    fn ready(&self) -> bool {
+        self.hosted.ready() && self.hosted.queued.load(Relaxed) == 0
+            && !self.hosted.relocating.load(Relaxed)
+    }
+
+    fn current_texture(&self) -> Option<ID3D12Resource> {
+        let guard = match self.hosted.made.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        guard.as_ref().and_then(|o| o.as_ref())
+            .filter(|m| m.heap_id == self.heap_id && m.pool == self.pool && m.bytes == self.bytes)
+            .map(|m| m.resource.clone())
+    }
+}
+
+// Err means the streaming worker held the metadata lock. Keep cached weak
+// members in that case, and never count their bytes as validated.
+fn compact_live_entry(weak: &Weak<Hosted>) -> Result<Option<CompactLiveEntry>, ()> {
+    let Some(hosted) = weak.upgrade() else { return Ok(None) };
+    let meta = {
+        let guard = match hosted.made.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        };
+        guard.as_ref().and_then(|o| o.as_ref()).map(|m| (m.bytes, m.heap_id, m.pool))
+    };
+    Ok(meta.filter(|&(bytes, heap, pool)| bytes != 0 && heap != 0 && (pool == 0 || pool == 2))
+        .map(|(bytes, heap_id, pool)| CompactLiveEntry { hosted, bytes, heap_id, pool }))
+}
+
+fn compact_occupancy_matches(expected_live: u64, expected_count: usize, actual_live: u64, actual_count: u64) -> bool {
+    expected_count != 0 && expected_live == actual_live && expected_count as u64 == actual_count
+}
+
+fn compact_probe(entry: &CompactLiveEntry) -> Option<crate::texheap::PieceStats> {
+    let texture = entry.current_texture()?;
+    let stats = crate::texheap::piece_stats(&texture)?;
+    (stats.heap == entry.heap_id && stats.bytes == entry.bytes && stats.capacity == crate::texheap::BLOCK)
+        .then_some(stats)
+}
+
+fn compact_sparse(stats: &crate::texheap::PieceStats, max_live: u64) -> bool {
+    stats.allocated <= max_live && stats.count <= COMPACT_VICTIM_MAX_MEMBERS as u64
+}
+
+// The scan can discover a heap from a single member, but cannot authorize a
+// relocation until *all* its live allocations are accounted for. A native
+// occupancy check, repeated by the allocator at placement, closes the gap
+// between an opportunistic weak scan and real allocator state.
+fn compact_discover(
+    discovery: &mut CompactDiscovery,
+    backoff: &HashSet<u64>,
+    max_live_by_pool: [u64; 3],
+    skipped_busy: &mut u64,
+) -> (Option<Vec<CompactLiveEntry>>, bool) {
+    if discovery.victim.as_ref().is_some_and(|v| {
+        v.steps >= COMPACT_DISCOVERY_MAX_STEPS || backoff.contains(&v.heap)
+            || max_live_by_pool[usize::from(v.pool)] == 0
+    }) {
+        discovery.victim = None;
+    }
+
+    if discovery.victim.as_ref().is_none_or(|v| !v.complete) {
+        let (sample, len) = {
+            let mut live = match LIVE_HOSTED.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    discovery.scan_remaining = discovery.scan_remaining.max(1);
+                    return (None, false);
+                }
+            };
+            live.prune_some(4);
+            let len = live.entries.len();
+            (live.sample(&mut discovery.cursor, COMPACT_DISCOVERY_CHUNK), len)
+        };
+        // This is a scheduling hint only: swap-removal and concurrent
+        // streaming mean a revolution is not a complete snapshot.
+        if discovery.scan_remaining == 0 {
+            discovery.scan_remaining = len;
+            discovery.probe_offset = discovery.probe_offset.wrapping_add(1);
+        }
+        discovery.scan_remaining = discovery.scan_remaining.min(len).saturating_sub(sample.len());
+        let mut scanned = Vec::new();
+        for (i, weak) in sample.iter().enumerate() {
+            match compact_live_entry(weak) {
+                Ok(Some(entry)) => scanned.push((i, entry)),
+                Ok(None) => {}
+                Err(()) => *skipped_busy += 1,
+            }
+        }
+
+        if discovery.victim.is_none() {
+            let mut probed = HashSet::new();
+            // Shift the first probe on subsequent passes, while advancing a
+            // whole chunk each time. No expensive dense-heap probe can make
+            // the cursor crawl by only a few registry entries.
+            let first = discovery.probe_offset % scanned.len().max(1);
+            for offset in 0..scanned.len() {
+                let (_, entry) = &scanned[(first + offset) % scanned.len()];
+                let max_live = max_live_by_pool[usize::from(entry.pool)];
+                if max_live == 0 || entry.pinned() || !entry.ready() || backoff.contains(&entry.heap_id)
+                    || probed.contains(&entry.heap_id)
+                {
+                    continue;
+                }
+                if probed.len() == COMPACT_DISCOVERY_MAX_PROBES {
+                    break;
+                }
+                probed.insert(entry.heap_id);
+                if compact_probe(entry).is_some_and(|stats| compact_sparse(&stats, max_live)) {
+                    discovery.victim = Some(CachedVictim::new(entry.pool, entry.heap_id));
+                    break;
+                }
+            }
+        }
+
+        if let Some(victim) = discovery.victim.as_mut() {
+            for (i, entry) in &scanned {
+                if (entry.pool, entry.heap_id) == (victim.pool, victim.heap)
+                    && (entry.pinned() || !victim.add(&sample[*i]))
+                {
+                    discovery.victim = None;
+                    return (None, false);
+                }
+            }
+        }
+    }
+
+    let Some(victim) = discovery.victim.as_mut() else { return (None, false) };
+    victim.steps += 1;
+    let mut entries = Vec::with_capacity(victim.members.len());
+    let mut busy = false;
+    let (pool, heap) = (victim.pool, victim.heap);
+    victim.members.retain(|_, weak| match compact_live_entry(weak) {
+        Ok(Some(entry)) if (entry.pool, entry.heap_id) == (pool, heap) => {
+            entries.push(entry);
+            true
+        }
+        Err(()) => {
+            busy = true;
+            *skipped_busy += 1;
+            true
+        }
+        _ => false,
+    });
+    if victim.members.is_empty() {
+        discovery.victim = None;
+        // All cached members departed; that does not prove the heap was
+        // destroyed (the allocator may now contain other allocations).
+        return (None, true);
+    }
+    let expected_live = entries.iter().map(|e| e.bytes).sum::<u64>();
+    let max_live = max_live_by_pool[usize::from(pool)];
+    if expected_live > max_live || entries.iter().any(CompactLiveEntry::pinned) {
+        discovery.victim = None;
+        return (None, false);
+    }
+    if busy {
+        victim.complete = false;
+        return (None, false);
+    }
+
+    let Some(stats) = entries.first().and_then(compact_probe) else {
+        victim.complete = false;
+        return (None, false);
+    };
+    if !compact_sparse(&stats, max_live) {
+        discovery.victim = None;
+        return (None, false);
+    }
+    victim.complete = compact_occupancy_matches(expected_live, entries.len(), stats.allocated, stats.count);
+    if !victim.complete || !entries.iter().any(CompactLiveEntry::ready) {
+        return (None, false);
+    }
+    (Some(entries), false)
+}
+
+#[derive(Default)]
+struct CompactTiming {
+    since: Option<Instant>,
+    calls: u64,
+    pressure_checks: u64,
+    sum_us: u64,
+    max_us: u64,
+}
+
+// Wall time spent in the CPU-side stages, including lock waits. Not GPU time.
+fn record_compact_time(stage: usize, elapsed: Duration, pressure: bool) {
+    let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+    with_compact(|c| {
+        let t = &mut c.timing[stage];
+        let now = Instant::now();
+        let since = *t.since.get_or_insert(now);
+        t.calls += 1;
+        t.pressure_checks += u64::from(pressure);
+        t.sum_us = t.sum_us.saturating_add(us);
+        t.max_us = t.max_us.max(us);
+        if now.duration_since(since) >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS) {
+            tracing::info!(
+                stage = ["plan", "finish", "submit", "finish_registry", "finish_descriptors"][stage],
+                calls = t.calls,
+                pressure_checks = t.pressure_checks,
+                avg_us = t.sum_us / t.calls.max(1),
+                max_us = t.max_us,
+                total_us = t.sum_us,
+                interval_ms = now.duration_since(since).as_millis() as u64,
+                "texheap compact: CPU wall time"
+            );
+            *t = CompactTiming { since: Some(now), ..Default::default() };
+        }
+    });
+}
+
+pub(crate) struct CompactSubmitTimer(Instant);
+impl CompactSubmitTimer {
+    pub(crate) fn start() -> Self { Self(Instant::now()) }
+}
+fn compact_extend_cooldown(elapsed: Duration, empty: bool) {
+    let ms = elapsed.as_micros().div_ceil(1000).min(u64::MAX as u128) as u64;
+    let until = crate::host::now_ms().saturating_add(compact_plan_delay_ms(ms, empty)).min(COMPACT_PLAN_BUSY - 1);
+    COMPACT_NEXT_PLAN_MS.fetch_max(until, Relaxed);
+}
+impl Drop for CompactSubmitTimer {
+    fn drop(&mut self) {
+        let elapsed = self.0.elapsed();
+        compact_extend_cooldown(elapsed, false);
+        record_compact_time(2, elapsed, false);
+    }
+}
+
+static COMPACT: Mutex<Option<CompactState>> = Mutex::new(None);
+
+fn with_compact<R>(f: impl FnOnce(&mut CompactState) -> R) -> R {
+    let mut g = COMPACT.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(CompactState::default))
+}
+
+/// Maximum live occupancy allowed in a victim heap for the given pool free slack.
+fn pool_victim_max_live(pool_free_bytes: u64) -> u64 {
+    if pool_free_bytes >= COMPACT_POOL_HIGH_FREE_BYTES {
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK
+    } else if pool_free_bytes >= COMPACT_POOL_MIN_FREE_BYTES {
+        COMPACT_VICTIM_MAX_LIVE_BYTES
+    } else {
+        0
+    }
+}
+
+fn desc_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Alignment, a.Layout, a.Flags)
+        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Alignment, b.Layout, b.Flags)
+}
+
+#[derive(Default)]
+struct CompactBindings {
+    lingering: bool,
+    addrs: Vec<u64>,
+    slots: HashSet<u64>,
+}
+
+// Called with REGISTRY held. All refusal paths precede mutation; no rollback
+// can publish a replacement which has already been rejected.
+fn try_finish_relocation(item: &PendingRelocation) -> Option<u64> {
+    let mut guard = match item.hosted.made.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let cur = guard.as_mut()?.as_mut()?;
+    if item.hosted.write_gen.load(Relaxed) != item.write_gen
+        || item.hosted.queued.load(Relaxed) != 0
+        || !item.hosted.relocating.load(Relaxed)
+        || windows::core::Interface::as_raw(&cur.resource) != windows::core::Interface::as_raw(&item.old_tex)
+    {
+        return None;
+    }
+    let old_bytes = cur.bytes;
+    cur.resource = item.new_tex.clone();
+    cur.bytes = item.new_bytes;
+    cur.heap_id = item.new_heap_id;
+    cur.pool = item.new_pool;
+    Some(old_bytes)
+}
+
+/// Stage 2: only publish at a naturally quiescent submission boundary.
+/// Caller holds the submission mutex, before preparing the next lists.
+pub(crate) fn finish_compaction() {
+    if COMPACT_PENDING_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let finished_sub = crate::host::finished();
+    let last_started = crate::host::started();
+    let now = crate::host::now_ms();
+    let (ready, discarded) = with_compact(|c| {
+        let mut out = Vec::new();
+        let mut discarded = Vec::new();
+        let mut i = 0;
+        while i < c.pending.len() {
+            let item = &c.pending[i];
+            match compact_publication(item.copy_sub, finished_sub, last_started, now.saturating_sub(item.queued_at_ms)) {
+                CompactPublication::Defer => i += 1,
+                CompactPublication::Publish => {
+                    if let Some(item) = c.pending.swap_remove_front(i) { out.push(item); }
+                }
+                CompactPublication::Discard => {
+                    if let Some(item) = c.pending.swap_remove_front(i) { discarded.push(item); }
+                }
+            }
+        }
+        COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
+        (out, discarded)
+    });
+    if !discarded.is_empty() {
+        let count = discarded.len() as u64;
+        for item in discarded {
+            item.hosted.relocating.store(false, Relaxed);
+            crate::host::retire(item.new_tex);
+        }
+        let total = with_compact(|c| {
+            c.total_aborted += count;
+            c.publication_timeouts += count;
+            c.publication_timeouts
+        });
+        compact_extend_cooldown(Duration::ZERO, true);
+        tracing::info!(count, total, "texheap compact: discarded completed copies; no safe publication window");
+    }
+    if ready.is_empty() {
+        return;
+    }
+
+    let began = Instant::now();
+    // The copy is complete and all older GPU readers are done, but the
+    // registry may be busy with streaming. Never wait for its mutex on this
+    // optional path. Requeue unchanged copies or discard after the deadline.
+    let mut registry = match REGISTRY.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let expired = with_compact(|c| {
+                let mut expired = Vec::new();
+                for item in ready {
+                    if compact_registry_retry(now.saturating_sub(item.queued_at_ms)) == CompactPublication::Discard {
+                        expired.push(item);
+                    } else {
+                        c.pending.push_back(item);
+                    }
+                }
+                c.publication_deferrals += 1;
+                c.total_aborted += expired.len() as u64;
+                c.publication_timeouts += expired.len() as u64;
+                COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
+                expired
+            });
+            if !expired.is_empty() {
+                let count = expired.len();
+                for item in expired {
+                    item.hosted.relocating.store(false, Relaxed);
+                    crate::host::retire(item.new_tex);
+                }
+                compact_extend_cooldown(Duration::ZERO, true);
+                tracing::info!(count, "texheap compact: discarded completed copies; registry busy");
+            }
+            record_compact_time(1, began.elapsed(), false);
+            return;
+        }
+    };
+    let registry_began = Instant::now();
+    let mut moved = 0u64;
+    let mut moved_bytes = 0u64;
+    let mut aborted = 0u64;
+
+    // The host serializes texture_send, including this finish stage and all
+    // planning/submission/commit work, with its submitted mutex.
+    // Registry readers decide which resource a descriptor names under this lock.
+    // Build the reverse lookup once, and never publish a resource which we
+    // already know has a lingering slot. Never wait for a made write lock
+    // while holding the registry; a busy texture can simply be retried later.
+    let mut lookups: HashMap<usize, CompactBindings> = ready.iter()
+        .map(|item| (Arc::as_ptr(&item.hosted) as usize, CompactBindings::default()))
+        .collect();
+    let mut old_sizes = Vec::with_capacity(ready.len());
+    {
+        let r = registry.get_or_insert_with(Registry::default);
+        for (_, h) in r.lingering.values() {
+            if let Some(b) = lookups.get_mut(&(Arc::as_ptr(h) as usize)) {
+                b.lingering = true;
+            }
+        }
+        for (&addr, entry) in &r.entries {
+            if let Some(b) = lookups.get_mut(&(Arc::as_ptr(&entry.hosted) as usize)) {
+                b.addrs.push(addr);
+                if let Some(bound) = r.by_address.get(&addr) {
+                    for (slot, h) in bound {
+                        if Arc::ptr_eq(h, &entry.hosted) {
+                            b.slots.insert(*slot);
+                        }
+                    }
+                }
+            }
+        }
+        for item in &ready {
+            let key = Arc::as_ptr(&item.hosted) as usize;
+            let old_bytes = if lookups.get(&key).is_some_and(|b| !b.lingering) {
+                try_finish_relocation(item)
+            } else {
+                None
+            };
+            old_sizes.push(old_bytes);
+        }
+    }
+    drop(registry);
+    let registry_elapsed = registry_began.elapsed();
+    let descriptors_began = Instant::now();
+
+    for (item, old_bytes) in ready.into_iter().zip(old_sizes) {
+        let Some(old_bytes) = old_bytes else {
+            item.hosted.relocating.store(false, Relaxed);
+            crate::host::retire(item.new_tex);
+            aborted += 1;
+            continue;
+        };
+        let key = Arc::as_ptr(&item.hosted) as usize;
+        let bindings = lookups.remove(&key).unwrap_or_default();
+
+        if old_bytes != item.new_bytes {
+            if item.new_bytes > old_bytes {
+                ALIVE[1].fetch_add(item.new_bytes - old_bytes, Relaxed);
+            } else {
+                ALIVE[1].fetch_sub(old_bytes - item.new_bytes, Relaxed);
+            }
+            let old_cls = &ALIVE_BY[size_class(old_bytes)];
+            old_cls[0].fetch_sub(1, Relaxed);
+            old_cls[1].fetch_sub(old_bytes, Relaxed);
+            let new_cls = &ALIVE_BY[size_class(item.new_bytes)];
+            new_cls[0].fetch_add(1, Relaxed);
+            new_cls[1].fetch_add(item.new_bytes, Relaxed);
+        }
+
+        for addr in bindings.addrs {
+            crate::descriptor::stage::changed(addr, addr + 1);
+        }
+        for slot in bindings.slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        crate::host::retire(item.old_tex);
+        item.hosted.relocating.store(false, Relaxed);
+        moved += 1;
+        moved_bytes += item.new_bytes;
+    }
+
+    with_compact(|c| {
+        c.total_moved += moved;
+        c.total_moved_bytes += moved_bytes;
+        c.total_aborted += aborted;
+    });
+    let elapsed = began.elapsed();
+    compact_extend_cooldown(elapsed, false);
+    record_compact_time(1, elapsed, false);
+    record_compact_time(3, registry_elapsed, false);
+    record_compact_time(4, descriptors_began.elapsed(), false);
+}
+
+/// Stage 1: inspects sparse non-RT `texheap` heaps and allocates up to [`COMPACT_BATCH_MAX_COUNT`] /
+/// [`COMPACT_BATCH_MAX_BYTES`] destination textures inside denser existing heaps.
+pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
+    if !texheap_compact_enabled() || COMPACT_PENDING_COUNT.load(Relaxed) != 0 {
+        return Vec::new();
+    }
+    let Some(mut permit) = PlanPermit::claim(crate::host::now_ms()) else { return Vec::new() };
+    let Some(f) = crate::cardmem::figures() else { return Vec::new() };
+    if !compact_under_pressure(f.used, f.target()) {
+        return Vec::new();
+    }
+    permit.pressure = true;
+    // Do not add relocation work while earlier submissions are backed up.
+    if crate::host::finished() < number.saturating_sub(1) {
+        return Vec::new();
+    }
+    let batch = plan_compaction_under_pressure(number);
+    permit.empty_under_pressure = batch.is_empty()
+        && !with_compact(|c| c.discovery.victim.is_some() || c.discovery.scan_remaining != 0);
+    batch
+}
+
+fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
+    let Some([all, taken]) = crate::texheap::bytes() else { return Vec::new() };
+    if all.saturating_sub(taken) < COMPACT_MIN_FREE_BYTES {
+        return Vec::new();
+    }
+    let Some(pool_stats) = crate::texheap::pool_stats() else { return Vec::new() };
+    let max_live_by_pool: [u64; 3] = std::array::from_fn(|i| {
+        if i == 1 || pool_stats[i].blocks < 2 {
+            return 0;
+        }
+        pool_victim_max_live(pool_stats[i].block_bytes.saturating_sub(pool_stats[i].alloc_bytes))
+    });
+    if !max_live_by_pool.iter().any(|&m| m > 0) {
+        return Vec::new();
+    }
+
+    let planning = with_compact(|c| {
+        // One batch at a time; don't refill the heap we are still evacuating.
+        if !compact_can_plan(number, c.last_plan_sub, c.pending.len()) {
+            return None;
+        }
+        c.last_plan_sub = number;
+        let now = Instant::now();
+        c.backoff.retain(|_, &mut until| until > now);
+        Some((std::mem::take(&mut c.discovery), c.backoff.keys().copied().collect::<HashSet<u64>>()))
+    });
+    let Some((mut discovery, backoff_heaps)) = planning else {
+        return Vec::new();
+    };
+    let mut skipped_busy = 0u64;
+    let (entries, exhausted) = compact_discover(&mut discovery, &backoff_heaps, max_live_by_pool, &mut skipped_busy);
+    let victim = discovery.victim.as_ref().map(|v| (v.pool, v.heap));
+    with_compact(|c| {
+        c.discovery = discovery;
+        c.victims_exhausted += u64::from(exhausted);
+    });
+    let (Some((victim_pool, victim_heap)), Some(entries)) = (victim, entries) else { return Vec::new() };
+    // Keep the existing lingering-slot restriction. Only check this registry
+    // when discovery has proved a victim eligible, not for each weak sample.
+    let lingering_ptrs: HashSet<usize> = {
+        let registry = match REGISTRY.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
+        registry.as_ref().map(|r| {
+            r.lingering.values().map(|(_, h)| Arc::as_ptr(h) as usize).collect()
+        }).unwrap_or_default()
+    };
+    let Some(host) = crate::host::host() else { return Vec::new() };
+    let max_batch_count = if victim_pool == 2 {
+        COMPACT_BATCH_MAX_COUNT_SMALL
+    } else {
+        COMPACT_BATCH_MAX_COUNT
+    };
+    let expected_live = entries.iter().map(|e| e.bytes).sum::<u64>();
+    let expected_count = entries.len() as u64;
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0u64;
+    let mut hit_backoff = false;
+    let mut attempts = 0usize;
+
+    for entry in &entries {
+        if !entry.ready() || lingering_ptrs.contains(&(Arc::as_ptr(&entry.hosted) as usize)) {
+            continue;
+        }
+        if batch.len() >= max_batch_count || attempts >= COMPACT_MAX_RELOCATE_ATTEMPTS {
+            break;
+        }
+        if batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES {
+            continue;
+        }
+        // Only clone a COM resource for a selected, still matching victim entry.
+        // Revalidate the snapshot before allocating its destination.
+        let write_gen = entry.hosted.write_gen.load(Relaxed);
+        if !entry.hosted.ready() || entry.hosted.queued.load(Relaxed) != 0 {
+            continue;
+        }
+        let Some(old_tex) = entry.current_texture() else { continue };
+        attempts += 1;
+        let Some(placed) = crate::texheap::relocate(
+            host, &old_tex, victim_heap, victim_pool, entry.bytes, expected_live, expected_count,
+        ) else {
+            hit_backoff = true;
+            break;
+        };
+        // The shim checks real occupancy before creating a resource and
+        // preserves the actual allocation size, alignment and pool.
+        let new_bytes = placed.bytes;
+        // SAFETY: plain queries on live resources.
+        let (old_desc, new_desc) = unsafe { (old_tex.GetDesc(), placed.resource.GetDesc()) };
+        if placed.pool != victim_pool || new_bytes != entry.bytes || !desc_compatible(&old_desc, &new_desc) {
+            crate::host::retire(placed.resource);
+            hit_backoff = true;
+            break;
+        }
+        if entry.hosted.write_gen.load(Relaxed) != write_gen
+            || entry.hosted.queued.load(Relaxed) != 0
+            || entry.hosted.relocating.swap(true, Relaxed)
+        {
+            crate::host::retire(placed.resource);
+            continue;
+        }
+        batch_bytes += entry.bytes;
+        batch.push(RelocationCopy {
+            hosted: entry.hosted.clone(),
+            old_tex,
+            new_tex: placed.resource,
+            new_bytes,
+            new_heap_id: placed.heap_id,
+            new_pool: placed.pool,
+            write_gen,
+        });
+    }
+
+    if hit_backoff {
+        with_compact(|c| {
+            c.placement_rejections += 1;
+            c.backoff.insert(victim_heap, Instant::now() + Duration::from_secs(COMPACT_BACKOFF_SECS));
+            if c.discovery.victim.as_ref().is_some_and(|v| (v.pool, v.heap) == (victim_pool, victim_heap)) {
+                c.discovery.victim = None;
+            }
+        });
+    } else if !batch.is_empty() {
+        with_compact(|c| {
+            if let Some(v) = c.discovery.victim.as_mut() {
+                v.steps = 0;
+            }
+        });
+    }
+
+    with_compact(|c| {
+        let should_log = (c.total_moved > c.last_logged_moved || hit_backoff)
+            && c.last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(COMPACT_LOG_INTERVAL_SECS));
+        if should_log {
+            c.last_log = Some(Instant::now());
+            c.last_logged_moved = c.total_moved;
+            let mb = |b: u64| b >> 20;
+            tracing::info!(
+                moved = c.total_moved,
+                moved_mb = mb(c.total_moved_bytes),
+                aborted = c.total_aborted,
+                publication_timeouts = c.publication_timeouts,
+                publication_deferrals = c.publication_deferrals,
+                placement_rejections = c.placement_rejections,
+                skipped_busy_metadata = skipped_busy,
+                victims_exhausted = c.victims_exhausted,
+                pool0_blocks = pool_stats[0].blocks,
+                pool0_block_mb = mb(pool_stats[0].block_bytes),
+                pool0_free_mb = mb(pool_stats[0].block_bytes.saturating_sub(pool_stats[0].alloc_bytes)),
+                pool2_blocks = pool_stats[2].blocks,
+                pool2_block_mb = mb(pool_stats[2].block_bytes),
+                pool2_free_mb = mb(pool_stats[2].block_bytes.saturating_sub(pool_stats[2].alloc_bytes)),
+                texheap_all_mb = mb(all),
+                texheap_free_mb = mb(all.saturating_sub(taken)),
+                "texheap compact: incremental sparse-heap evacuation"
+            );
+        }
+    });
+
+    batch
+}
+
+pub(crate) fn commit_compaction(number: u64, copies: Vec<RelocationCopy>) {
+    with_compact(|c| {
+        for item in copies {
+            c.pending.push_back(PendingRelocation {
+                hosted: item.hosted,
+                old_tex: item.old_tex,
+                new_tex: item.new_tex,
+                new_bytes: item.new_bytes,
+                new_heap_id: item.new_heap_id,
+                new_pool: item.new_pool,
+                copy_sub: number,
+                queued_at_ms: crate::host::now_ms(),
+                write_gen: item.write_gen,
+            });
+        }
+        COMPACT_PENDING_COUNT.store(c.pending.len() as u64, Relaxed);
+    });
+}
+
+pub(crate) fn abort_compaction(copies: Vec<RelocationCopy>) {
+    for item in copies {
+        item.hosted.relocating.store(false, Relaxed);
+        crate::host::retire(item.new_tex);
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::{
+        COMPACT_POOL_HIGH_FREE_BYTES, COMPACT_POOL_MIN_FREE_BYTES, COMPACT_VICTIM_MAX_LIVE_BYTES,
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live,
+        compact_under_pressure, compact_plan_delay_ms, COMPACT_MIN_PLAN_MS,
+        compact_claim_slot, compact_can_plan, COMPACT_PLAN_BUSY, LiveHosted,
+        compact_occupancy_matches, compact_sparse, CachedVictim, COMPACT_VICTIM_MAX_MEMBERS,
+    };
+    use std::sync::{Weak, atomic::{AtomicU64, Ordering::Relaxed}};
+
+    #[test]
+    fn relocation_publication_waits_for_all_earlier_readers_without_blocking() {
+        use super::{compact_publication, CompactPublication::*, COMPACT_PUBLISH_TIMEOUT_MS};
+        assert_eq!(compact_publication(100, 99, 102, 3000), Defer);
+        assert_eq!(compact_publication(100, 100, 102, 100), Defer);
+        assert_eq!(compact_publication(100, 101, 102, 100), Defer);
+        assert_eq!(compact_publication(100, 102, 102, 100), Publish);
+        assert_eq!(compact_publication(100, 100, 102, COMPACT_PUBLISH_TIMEOUT_MS), Discard);
+        assert_eq!(compact_publication(100, 102, 102, COMPACT_PUBLISH_TIMEOUT_MS), Publish);
+    }
+
+    #[test]
+    fn busy_registry_defers_completed_copies_without_unbounded_retention() {
+        use super::{compact_registry_retry, CompactPublication::*, COMPACT_PUBLISH_TIMEOUT_MS};
+        assert_eq!(compact_registry_retry(0), Defer);
+        assert_eq!(compact_registry_retry(COMPACT_PUBLISH_TIMEOUT_MS - 1), Defer);
+        assert_eq!(compact_registry_retry(COMPACT_PUBLISH_TIMEOUT_MS), Discard);
+    }
+
+    #[test]
+    fn planning_waits_until_previous_batch_is_finished() {
+        assert!(!compact_can_plan(200, 100, 1));
+        assert!(!compact_can_plan(103, 100, 0));
+        assert!(compact_can_plan(104, 100, 0));
+        assert!(compact_can_plan(200, 100, 0));
+    }
+
+    #[test]
+    fn planner_slot_is_exclusive_and_respects_cooldown() {
+        let next = AtomicU64::new(100);
+        assert!(!compact_claim_slot(&next, 99));
+        assert!(compact_claim_slot(&next, 100));
+        assert_eq!(next.load(Relaxed), COMPACT_PLAN_BUSY);
+        assert!(!compact_claim_slot(&next, 10000));
+        next.store(350, Relaxed);
+        assert!(!compact_claim_slot(&next, 349));
+        assert!(compact_claim_slot(&next, 350));
+    }
+
+    #[test]
+    fn weak_registry_prunes_a_bounded_batch_and_wraps() {
+        let mut live = LiveHosted {
+            entries: (0..8).map(|_| Weak::new()).collect(),
+            prune_cursor: 7,
+        };
+        live.prune_some(4);
+        assert_eq!(live.entries.len(), 4);
+        live.prune_some(8);
+        assert!(live.entries.is_empty());
+        live.prune_some(4);
+        live.entries.push(Weak::new());
+        live.prune_some(4);
+        assert!(live.entries.is_empty());
+    }
+
+    #[test]
+    fn weak_discovery_samples_only_a_bounded_chunk_and_wraps() {
+        let mut live = LiveHosted {
+            entries: (0..8).map(|_| Weak::new()).collect(),
+            prune_cursor: 0,
+        };
+        let mut cursor = 7;
+        assert_eq!(live.sample(&mut cursor, 3).len(), 3);
+        assert_eq!(cursor, 2);
+        assert_eq!(live.entries.len(), 8);
+        assert_eq!(live.sample(&mut cursor, 100).len(), 8);
+        assert_eq!(cursor, 2);
+        live.prune_some(8);
+        assert!(live.sample(&mut cursor, 3).is_empty());
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn cached_victim_deduplicates_and_bounds_weak_members() {
+        let mut victim = CachedVictim::new(0, 123);
+        let weak = Weak::new();
+        assert!(victim.add(&weak));
+        assert!(victim.add(&weak));
+        assert_eq!(victim.members.len(), 1);
+        // Distinct synthetic keys avoid needing a live D3D12 device just to
+        // exercise the capacity guard. Production keys are weak Arc pointers.
+        victim.members.clear();
+        for key in 0..COMPACT_VICTIM_MAX_MEMBERS {
+            victim.members.insert(key, Weak::new());
+        }
+        assert!(!victim.add(&weak));
+        assert_eq!(victim.members.len(), COMPACT_VICTIM_MAX_MEMBERS);
+    }
+
+    #[test]
+    fn compaction_requires_real_pressure_and_backs_off_when_expensive() {
+        assert!(!compact_under_pressure(100, 0));
+        assert!(!compact_under_pressure(999, 1000));
+        assert!(compact_under_pressure(1000, 1000));
+        assert!(compact_under_pressure(1001, 1000));
+        assert_eq!(compact_plan_delay_ms(0, false), COMPACT_MIN_PLAN_MS);
+        assert_eq!(compact_plan_delay_ms(5, false), COMPACT_MIN_PLAN_MS);
+        assert_eq!(compact_plan_delay_ms(20, false), 1000);
+        assert_eq!(compact_plan_delay_ms(80, false), 4000);
+        assert_eq!(compact_plan_delay_ms(1, true), 2000);
+        assert_eq!(compact_plan_delay_ms(20, true), 2000);
+        assert_eq!(compact_plan_delay_ms(80, true), 4000);
+    }
+
+    #[test]
+    fn pool_victim_max_live_scales_up_under_high_pool_slack() {
+        assert_eq!(pool_victim_max_live(0), 0);
+        assert_eq!(pool_victim_max_live(COMPACT_POOL_MIN_FREE_BYTES - 1), 0);
+        assert_eq!(pool_victim_max_live(COMPACT_POOL_MIN_FREE_BYTES), COMPACT_VICTIM_MAX_LIVE_BYTES);
+        assert_eq!(
+            pool_victim_max_live(COMPACT_POOL_HIGH_FREE_BYTES - 1),
+            COMPACT_VICTIM_MAX_LIVE_BYTES
+        );
+        assert_eq!(
+            pool_victim_max_live(COMPACT_POOL_HIGH_FREE_BYTES),
+            COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK
+        );
+    }
+
+    #[test]
+    fn partial_or_stale_discovery_cannot_authorize_relocation() {
+        assert!(compact_occupancy_matches(4096, 1, 4096, 1));
+        assert!(!compact_occupancy_matches(0, 0, 0, 0));
+        assert!(!compact_occupancy_matches(4096, 1, 8192, 2));
+        assert!(!compact_occupancy_matches(8192, 2, 8192, 1));
+        assert!(!compact_occupancy_matches(8192, 1, 4096, 1));
+        let mut stats = crate::texheap::PieceStats {
+            heap: 1, bytes: 4096, capacity: 64 << 20, allocated: 8 << 20, count: 32,
+        };
+        assert!(compact_sparse(&stats, 24 << 20));
+        assert!(!compact_sparse(&stats, 0));
+        stats.allocated = 25 << 20;
+        assert!(!compact_sparse(&stats, 24 << 20));
+        stats.allocated = 8 << 20;
+        stats.count = COMPACT_VICTIM_MAX_MEMBERS as u64 + 1;
+        assert!(!compact_sparse(&stats, 24 << 20));
     }
 }

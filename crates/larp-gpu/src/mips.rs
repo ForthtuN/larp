@@ -508,7 +508,11 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let wait = crate::stream_diag::Scope::new("mips.lock_wait");
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
+    // Inclusive: work under MIPS, including trim, resource drops and nested locks.
+    let _work = crate::stream_diag::Scope::new("mips.lock_work");
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -535,13 +539,20 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+fn lock_ops() -> std::sync::MutexGuard<'static, Vec<Op>> {
+    let wait = crate::stream_diag::Scope::new("mips.ops_lock_wait");
+    let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(wait);
+    queued
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    lock_ops().extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *lock_ops())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -674,6 +685,8 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    // Inclusive: the record's resource drops and registry removal.
+    let _scope = crate::stream_diag::Scope::new("mips.free_record");
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -1530,7 +1543,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = lock_ops();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
 }
@@ -1586,6 +1599,174 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+// Only inspect a bounded number of old cache entries periodically and only
+// under memory pressure. Normal deferred retirement remains authoritative.
+const RECLAIM_SCAN: usize = 256;
+const RECLAIM_INTERVAL: u64 = 30;
+const RECLAIM_BLOCKS: usize = 4;
+
+fn heap_trim_enabled() -> bool {
+    crate::texheap::heap_fix_enabled()
+}
+
+// Independent of the legacy experiment (which also changes allocator pools).
+// A/B this policy against the normal trim; remove the switch or promote it
+// only after measuring cache hits, frame times and actual budget excursions.
+fn cache_trim_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_TEXHEAP_CACHE_TRIM").ok().is_some_and(|v| v.trim() == "1");
+        tracing::info!(enabled, "kept texture cache trim experiment (LARP_TEXHEAP_CACHE_TRIM)");
+        enabled
+    })
+}
+
+// Reproduce the V2.4 cache policy from 530a422 for an isolated A/B test.
+// Keep the V2.4 compaction and cache-trim switches enabled. The newer
+// credit/cooldown policy remains the default; remove this test switch
+// once the regression is isolated.
+fn cache_v24_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LARP_TEXHEAP_V24").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(enabled, "V2.4 cache policy A/B (LARP_TEXHEAP_V24)");
+        enabled
+    })
+}
+
+// A target miss is not a failed placement. At moderate pressure, spare
+// physical budget and already-reserved free pieces can coexist with a
+// constantly emptied cache. Give the isolated-eviction reserve a small,
+// bounded credit, but never use that credit to release whole blocks.
+// The credit is NOT an allocation allowance: may_grow and the allocator's
+// mandatory fallback are unchanged. Any fallback/failure restores V2.4's
+// reserve at the next trim look and keeps it for a short run of title frames.
+const TRIM_HEADROOM_FLOOR: u64 = 256 << 20;
+const TRIM_MAX_CREDIT: u64 = 256 << 20;
+const TRIM_SHORTAGE_FRAMES: u64 = 120;
+static TRIM_SHORTAGE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_trim_shortage() {
+    if !cache_trim_enabled() || cache_v24_enabled() {
+        return;
+    }
+    TRIM_SHORTAGE_UNTIL.fetch_max(crate::frame::current().saturating_add(TRIM_SHORTAGE_FRAMES), Relaxed);
+}
+
+fn trim_shortage_active(frame: u64, until: u64) -> bool {
+    frame < until
+}
+
+fn trim_shortage(frame: u64) -> bool {
+    trim_shortage_active(frame, TRIM_SHORTAGE_UNTIL.load(Relaxed))
+}
+
+// Return the required streaming slack and whether whole-block reclamation is
+// appropriate. At or above the hard budget, and with the experiment off,
+// the previous policy (including the old flag) is exactly unchanged.
+fn trim_pressure(f: crate::cardmem::Figures, legacy: bool, cache: bool, shortage: bool) -> (u64, bool) {
+    let target = f.target();
+    let reserve = f.reserve();
+    let reclaim = (legacy && f.used >= f.budget)
+        || (cache && f.used > target && f.used < f.budget);
+    let mut needed = if reclaim { reserve } else { f.used.saturating_add(reserve).saturating_sub(target) };
+    if cache && f.used < f.budget && !shortage {
+        let headroom = f.budget - f.used;
+        let credit = (headroom.saturating_sub(TRIM_HEADROOM_FLOOR) / 2)
+            .min(TRIM_MAX_CREDIT).min(reserve / 2);
+        // Cap the existing request, rather than subtracting credit from a
+        // small request far below the target. No step at the target.
+        needed = needed.min(reserve.saturating_sub(credit));
+    }
+    (needed, reclaim)
+}
+
+// V2.4 never discounts the reserve. On every reclaim branch its requested
+// slack is exactly f.reserve(), so the existing full-reserve reclaim path
+// is also identical to V2.4.
+fn trim_pressure_for_policy(f: crate::cardmem::Figures, legacy: bool, cache: bool, shortage: bool, v24: bool) -> (u64, bool) {
+    trim_pressure(f, legacy, cache, shortage || v24)
+}
+
+fn current_trim_pressure(f: crate::cardmem::Figures, frame: u64) -> (u64, bool) {
+    let legacy = heap_trim_enabled();
+    let cache = cache_trim_enabled();
+    if !legacy && !cache {
+        return (f.used.saturating_add(f.reserve()).saturating_sub(f.target()), false);
+    }
+    trim_pressure_for_policy(f, legacy, cache, cache && trim_shortage(frame), cache && cache_v24_enabled())
+}
+
+// Snapshot for the existing periodic memory line, not a new per-frame log
+// or allocator query. This is the current policy, not a count of evictions.
+pub(crate) fn cache_trim_status(f: crate::cardmem::Figures) -> String {
+    if !cache_trim_enabled() {
+        return String::new();
+    }
+    let shortage = trim_shortage(crate::frame::current());
+    let v24 = cache_v24_enabled();
+    let (needed, reclaim) = trim_pressure_for_policy(f, heap_trim_enabled(), true, shortage, v24);
+    format!(
+        "; cache trim: isolated reserve {} MB (full reserve {} MB), shortage cooldown {}, whole-block reclaim {}, V2.4 policy {}",
+        needed >> 20, f.reserve() >> 20, shortage, reclaim, v24
+    )
+}
+
+struct ReclaimHeap {
+    sample: crate::texheap::PieceStats,
+    bytes: u64,
+    ticks: Vec<u64>,
+    consistent: bool,
+}
+
+impl ReclaimHeap {
+    fn new(sample: crate::texheap::PieceStats) -> Self {
+        Self { sample, bytes: 0, ticks: Vec::new(), consistent: true }
+    }
+
+    fn add(&mut self, tick: u64, piece: crate::texheap::PieceStats) {
+        self.consistent &= self.sample.heap == piece.heap
+            && self.sample.capacity == piece.capacity
+            && self.sample.allocated == piece.allocated
+            && self.sample.count == piece.count;
+        self.bytes = self.bytes.saturating_add(piece.bytes);
+        self.ticks.push(tick);
+    }
+
+    fn complete(&self) -> bool {
+        self.consistent && !self.ticks.is_empty()
+            && self.ticks.len() as u64 == self.sample.count
+            && self.bytes == self.sample.allocated
+    }
+}
+
+// Return cache ticks to discard and conservative remaining free pool space.
+// A released block takes its already-free space with it. Samples can age:
+// a new allocation can prevent the heap from disappearing, so no reclaimed
+// VRAM is assumed in the budget. The normal cache ceiling remains in force.
+fn reclaim_plan(mut groups: Vec<ReclaimHeap>, mut free: u64, reserve: u64, mut excess: u64)
+    -> (Vec<u64>, u64)
+{
+    groups.retain(ReclaimHeap::complete);
+    groups.sort_unstable_by_key(|g| (g.bytes, g.ticks[0]));
+    let mut ticks = Vec::new();
+    let mut selected = 0;
+    for group in groups {
+        if excess == 0 || selected == RECLAIM_BLOCKS {
+            break;
+        }
+        let spare = group.sample.capacity.saturating_sub(group.sample.allocated);
+        if free < spare || free - spare < reserve {
+            continue;
+        }
+        free -= spare;
+        excess = excess.saturating_sub(group.sample.capacity);
+        ticks.extend(group.ticks);
+        selected += 1;
+    }
+    (ticks, free)
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1600,6 +1781,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// Last bounded whole-block reclamation attempt.
+    reclaimed_at: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -1651,6 +1834,8 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
+        // Includes destruction of a superseded stored texture.
+        let _scope = crate::stream_diag::Scope::new("mips.store_insert");
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         true
     }
@@ -1665,6 +1850,7 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
+            let _scope = crate::stream_diag::Scope::new("mips.drop_unmade");
             self.by_name.remove(&name);
             return;
         };
@@ -1686,6 +1872,8 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
+        // Inclusive: limit enforcement, memory queries, reclaim and drops.
+        let _scope = crate::stream_diag::Scope::new("mips.trim");
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
@@ -1694,7 +1882,11 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let figures = {
+            let _scope = crate::stream_diag::Scope::new("mips.cardmem_figures");
+            crate::cardmem::figures()
+        };
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
@@ -1711,14 +1903,53 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let mut pool_free = heaps.saturating_sub(taken);
+        let (needed, reclaim) = current_trim_pressure(f, frame);
+        let reclaim_reserve = f.reserve();
+        // Below the hard budget don't scan blocks if even the existing
+        // reserve is missing: the planner cannot safely release any then.
+        if reclaim && (f.used >= f.budget || pool_free >= reclaim_reserve) {
+            if self.reclaimed_at.is_none_or(|last| frame.saturating_sub(last) >= RECLAIM_INTERVAL) {
+                self.reclaimed_at = Some(frame);
+                pool_free = self.reclaim_blocks(frame, pool_free, reclaim_reserve, f.used.saturating_sub(f.target()));
+            }
+        }
+        let mut free = pool_free.saturating_add(going);
+        // Inclusive of drop_at; captures many individually short evictions.
+        let _scope = crate::stream_diag::Scope::new("mips.evict_pressure");
+        while free < needed {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            free = free.saturating_add(bytes);
         }
     }
 
+    fn reclaim_blocks(&mut self, frame: u64, free: u64, reserve: u64, excess: u64) -> u64 {
+        // Scan and planning only; individual drops are measured separately.
+        let scan = crate::stream_diag::Scope::new("mips.reclaim_scan");
+        let mut groups = HashMap::new();
+        for (&tick, name) in self.kept.iter().take(RECLAIM_SCAN) {
+            let Some(s) = self.by_name.get(name) else { continue };
+            if s.users != 0 || Arc::strong_count(&s.hosted) != 1 {
+                continue;
+            }
+            let Some(piece) = s.hosted.heap_piece_stats() else { continue };
+            groups.entry(piece.heap).or_insert_with(|| ReclaimHeap::new(piece)).add(tick, piece);
+        }
+        let (ticks, remaining) = reclaim_plan(groups.into_values().collect(), free, reserve, excess);
+        drop(scan);
+        // Inclusive of drop_at, separate from the scan/plan above.
+        let _scope = crate::stream_diag::Scope::new("mips.reclaim_drop");
+        for tick in ticks {
+            // A whole heap may disappear: its freed pieces must not inflate
+            // the predicted space available for future texture allocations.
+            self.drop_at(tick, frame, false);
+        }
+        remaining
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
+        // Inclusive of drop_at.
+        let _scope = crate::stream_diag::Scope::new("mips.trim_limit");
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
                 break;
@@ -1730,14 +1961,174 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_name(name, frame, true)
+    }
+
+    fn drop_at(&mut self, tick: u64, frame: u64, going: bool) -> Option<u64> {
+        let name = self.kept.remove(&tick)?;
+        self.drop_name(name, frame, going)
+    }
+
+    fn drop_name(&mut self, name: Name, frame: u64, going: bool) -> Option<u64> {
+        // Includes dropping the local Stored (and its last resource reference)
+        // at function exit; nested in trim, so do not sum both durations.
+        let _scope = crate::stream_diag::Scope::new("mips.drop_at");
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        if going {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+#[cfg(test)]
+mod heap_reclaim_tests {
+    use super::*;
+    use crate::texheap::PieceStats;
+
+    #[test]
+    fn v24_switch_matches_original_policy_and_leaves_newer_policy_unchanged() {
+        const MB: u64 = 1 << 20;
+        for budget in [0, MB, 4096 * MB, 13_264 * MB, 14_400 * MB] {
+            let mut f = crate::cardmem::Figures { budget, system: budget, used: 0 };
+            let target = f.target();
+            let reserve = f.reserve();
+            for used in [0, target.saturating_sub(reserve), target, target.saturating_add(1),
+                budget.saturating_sub(256 * MB), budget.saturating_sub(1), budget, budget + 128 * MB] {
+                f.used = used;
+                for legacy in [false, true] {
+                    for cache in [false, true] {
+                        // Original V2.4 (530a422) decision, without reserve credit.
+                        let reclaim = (legacy && used >= budget)
+                            || (cache && used > target && used < budget);
+                        let needed = if reclaim { reserve } else {
+                            used.saturating_add(reserve).saturating_sub(target)
+                        };
+                        for shortage in [false, true] {
+                            assert_eq!(trim_pressure_for_policy(f, legacy, cache, shortage, true), (needed, reclaim));
+                            assert_eq!(trim_pressure_for_policy(f, legacy, cache, shortage, false),
+                                trim_pressure(f, legacy, cache, shortage));
+                        }
+                        if reclaim {
+                            assert_eq!(needed, reserve);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_trim_off_and_shortage_fallback_preserve_previous_policy() {
+        const MB: u64 = 1 << 20;
+        let mut f = crate::cardmem::Figures { budget: 14_400 * MB, system: 14_400 * MB, used: 0 };
+        let target = f.target();
+        let reserve = f.reserve();
+        for used in [0, target - reserve, target, target + 1, target + 450 * MB, f.budget - 1, f.budget, f.budget + 128 * MB] {
+            f.used = used;
+            let asked = used.saturating_add(reserve).saturating_sub(target);
+            assert_eq!(trim_pressure(f, false, false, false), (asked, false));
+            assert_eq!(trim_pressure(f, false, false, true), (asked, false));
+            let expected = if used > target && used < f.budget { (reserve, true) } else { (asked, false) };
+            assert_eq!(trim_pressure(f, false, true, true), expected);
+            let legacy = if used >= f.budget { (reserve, true) } else { (asked, false) };
+            assert_eq!(trim_pressure(f, true, false, false), legacy);
+            assert_eq!(trim_pressure(f, true, true, true), if used >= f.budget { legacy } else { expected });
+            if used >= f.budget {
+                assert_eq!(trim_pressure(f, false, true, false), (asked, false));
+                assert_eq!(trim_pressure(f, true, true, false), legacy);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_trim_retains_reusable_textures_when_streaming_reserve_is_already_available() {
+        const MB: u64 = 1 << 20;
+        let f = crate::cardmem::Figures { budget: 14_400 * MB, system: 14_400 * MB, used: 13_950 * MB };
+        let free = 1_000 * MB;
+        let (old_needed, _) = trim_pressure(f, false, false, false);
+        let (v24_needed, _) = trim_pressure(f, false, true, true);
+        let (new_needed, reclaim) = trim_pressure(f, false, true, false);
+        assert_eq!(old_needed.saturating_sub(free), 350 * MB);
+        assert_eq!(new_needed.saturating_sub(free), 0);
+        assert!(reclaim);
+        assert_eq!(v24_needed, 900 * MB);
+        assert_eq!(new_needed, 803 * MB);
+        // A genuine streaming reserve shortage still requires eviction.
+        assert_eq!(new_needed.saturating_sub(800 * MB), 3 * MB);
+    }
+
+    #[test]
+    fn moderate_pressure_credit_is_bounded_and_restores_full_reserve_near_budget() {
+        const MB: u64 = 1 << 20;
+        let mut f = crate::cardmem::Figures { budget: 13_264 * MB, system: 13_264 * MB, used: 12_624 * MB };
+        let reserve = f.reserve();
+        let (needed, reclaim) = trim_pressure(f, false, true, false);
+        assert_eq!(needed, reserve - 192 * MB);
+        assert!(reclaim);
+        assert_eq!(trim_pressure(f, false, true, true), (reserve, true));
+        f.used = f.budget - 256 * MB;
+        assert_eq!(trim_pressure(f, false, true, false), (reserve, true));
+        f.used = f.target();
+        let (at, _) = trim_pressure(f, false, true, false);
+        f.used += 1;
+        let (above, _) = trim_pressure(f, false, true, false);
+        assert!(at.abs_diff(above) <= 1);
+        assert!(reserve - above <= TRIM_MAX_CREDIT);
+        f.used = 0;
+        assert_eq!(trim_pressure(f, false, true, false), (0, false));
+    }
+
+    #[test]
+    fn shortage_cooldown_does_not_activate_at_start_and_expires() {
+        assert!(!trim_shortage_active(0, 0));
+        assert!(trim_shortage_active(100, 220));
+        assert!(trim_shortage_active(219, 220));
+        assert!(!trim_shortage_active(220, 220));
+    }
+
+    fn group(heap: u64, capacity: u64, allocated: u64, count: u64, pieces: &[u64]) -> ReclaimHeap {
+        let sample = PieceStats { heap, capacity, allocated, count, bytes: 1 };
+        let mut group = ReclaimHeap::new(sample);
+        for (i, &bytes) in pieces.iter().enumerate() {
+            group.add(heap * 100 + i as u64, PieceStats { bytes, ..sample });
+        }
+        group
+    }
+
+    #[test]
+    fn only_a_complete_block_can_repay_the_budget() {
+        let partial = group(1, 64, 16, 2, &[8]);
+        let complete = group(2, 64, 16, 2, &[8, 8]);
+        let (ticks, free) = reclaim_plan(vec![partial, complete], 128, 64, 32);
+        assert_eq!(ticks, vec![200, 201]);
+        assert_eq!(free, 80);
+    }
+
+    #[test]
+    fn leaves_the_streaming_reserve_and_rejects_changed_snapshots() {
+        let complete = group(1, 64, 16, 2, &[8, 8]);
+        let (ticks, free) = reclaim_plan(vec![complete], 96, 64, 64);
+        assert!(ticks.is_empty());
+        assert_eq!(free, 96);
+
+        let mut changed = group(2, 64, 16, 2, &[8]);
+        changed.add(201, PieceStats { heap: 2, bytes: 8, capacity: 64, allocated: 24, count: 3 });
+        assert!(!changed.complete());
+    }
+
+    #[test]
+    fn chooses_less_cached_data_first_and_stops_at_deficit() {
+        let a = group(1, 64, 32, 1, &[32]);
+        let b = group(2, 64, 8, 1, &[8]);
+        let (ticks, free) = reclaim_plan(vec![a, b], 256, 64, 64);
+        assert_eq!(ticks, vec![200]);
+        assert_eq!(free, 200);
     }
 }
 
@@ -2013,7 +2404,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = lock_ops();
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
@@ -2147,7 +2538,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 }
             });
             add(OBJECTS_MADE, 1);
-            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+            AtHandle::Loaded(texture, hosted.rest().0 as u32)
         }
         None => {
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
@@ -2341,7 +2732,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let began = std::time::Instant::now();
     let read = crate::host::host()
         .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+        .and_then(|(host, texture)| host.read_now(&texture, &plan.parts, plan.total));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
@@ -2759,7 +3150,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        current_trim_pressure(f, crate::frame::current()).0 >> 20
                     )
                 });
                 format!(
