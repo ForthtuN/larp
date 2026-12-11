@@ -6456,6 +6456,8 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 /// a flight's writes now.
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
+    let mut cpuflow = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PlanCardOrder);
+    cpuflow.items(runs.len());
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().clear());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
@@ -6926,6 +6928,8 @@ fn flying() -> bool {
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
+    let mut cpuflow = crate::cpuflow::Scope::new(crate::cpuflow::Phase::LateBlocked);
+    cpuflow.items(runs.len());
     let (written, by_copy) = {
         let line = line();
         if line.written.is_empty() {
@@ -8713,6 +8717,7 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let _cpuflow = crate::cpuflow::Scope::new(crate::cpuflow::Phase::TextureSend);
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
@@ -15280,7 +15285,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
-            crate::cpuflow::report();
+            crate::cpuflow::report(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

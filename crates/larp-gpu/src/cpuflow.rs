@@ -57,16 +57,19 @@ pub(crate) fn submit() -> bool { flags().submit }
 /// Optional aggregate wall-time diagnostics (not exclusive CPU time).
 /// The hot path does not query the clock when diagnostics are disabled.
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges }
+pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked, TextureSend }
 
 impl Phase {
-    const ALL: [Self; 4] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges];
+    const ALL: [Self; 7] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges, Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend];
     fn name(self) -> &'static str {
         match self {
             Self::MipRecord => "mip_record",
             Self::StaleSpans => "stale_spans",
             Self::JoinRanges => "join_ranges",
             Self::JoinCopyRanges => "join_copy_ranges",
+            Self::PlanCardOrder => "plan_card_order",
+            Self::LateBlocked => "late_blocked",
+            Self::TextureSend => "texture_send",
         }
     }
 }
@@ -116,7 +119,7 @@ impl Drop for Scope {
 
 /// Called once per existing FPS report. Counters are approximate when a
 /// concurrent scope completes during the report, not synchronized tracing.
-pub(crate) fn report() {
+pub(crate) fn report(frames: f64) {
     if !flags().diag { return }
     for phase in Phase::ALL {
         let s = &STATS[phase as usize];
@@ -124,8 +127,8 @@ pub(crate) fn report() {
         let items = s.items.swap(0, Ordering::Relaxed);
         let total_us = s.total_us.swap(0, Ordering::Relaxed);
         let max_us = s.max_us.swap(0, Ordering::Relaxed);
-        if calls != 0 || total_us != 0 {
-            tracing::info!(phase = phase.name(), calls, items, total_us, max_us, "CPUFlow interval wall time");
+        if calls != 0 || items != 0 || total_us != 0 || max_us != 0 {
+            tracing::info!(phase = phase.name(), frames, calls, items, total_us, max_us, "CPUFlow interval wall time");
         }
     }
 }
