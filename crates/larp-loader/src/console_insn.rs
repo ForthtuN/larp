@@ -1219,3 +1219,6 @@ mod resident_tests {
         assert_eq!(writable_end_with(fixed.end(), || false), None);
     }
 }
+
+#[cfg(all(test, windows))]
+mod perflab_mixed;
