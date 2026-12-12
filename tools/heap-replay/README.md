@@ -5,6 +5,8 @@ Python 3.9+ (standard library only). From the repository root:
     python tools/heap-replay/heap_replay.py capture.jsonl > replay.json
     python tools/heap-replay/heap_replay.py capture.jsonl --physical-only
     python tools/heap-replay/heap_replay.py capture.jsonl.gz --sealed-prefix
+    python tools/heap-replay/heap_replay.py capture.jsonl.initial.htr --physical-only
+    python tools/heap-replay/heap_replay.py capture.jsonl.spike-0.htr
     python -m unittest discover -s tools/heap-replay -p "test_*.py"
 
 Run tests through GitHub Actions for this project. The tool does not launch the
@@ -12,6 +14,83 @@ game, load D3D12, modify the trace, or import the runtime. An invalid trace exit
 2 and writes the reason to stderr. A valid physical prefix with insufficient
 logical inputs returns a JSON report with logical_model.status = unavailable
 and explicit reasons, not fabricated numbers.
+
+## V3.1 continuous, bounded recording
+
+V3.1 trace is an independent opt-in; it supersedes V3.0 trace when both
+are enabled. The existing LARP_HEAP_TRACE_PATH must name a new file.
+V3.1 creates a small manifest at that path and companion binary files:
+
+- .initial.htr: the first segment, retained permanently for empty-start replay.
+- .recent-0.htr / .recent-1.htr: latest two representative segments, at most
+  one saved every 60 seconds after the initial segment.
+- .spike-0.htr / .spike-1.htr: latest two saved spike segments, at most one
+  per 30 seconds; a spike already retained in the initial segment needs no copy.
+- .loss.htr: an explicitly invalid segment when recording loses continuity.
+
+The producer ring stays bounded at 131,072 records. The writer consumes
+every published event, including events in discarded segments, into a
+physical-state tracker and reusable buffers. It saves only selected
+segments; gaps in the retained files are intentional. Each segment holds
+at most 262,144 raw records or about five seconds of writer time, whichever
+comes first. A writer-observed demand/driver duration or source wait of
+at least 25 ms triggers a capture, collecting up to 65,536 subsequent
+records or two seconds, subject to the segment cap. Pre/post context can
+be zero at a boundary; the report gives actual record counts and timestamps.
+This is a heap latency trigger, not a frame-time trigger. Shorter windows
+are expected under heavy event load. The writer may skip a representative
+or spike save when ring backlog is at least one quarter of capacity.
+Writer-observed maximum backlog, saves and pressure-skips appear in the
+heap trace progress log. Skipped captures and cooldown gaps are not recovered.
+
+The state cap is 131,072 tracked entries including open demand/driver IDs;
+exceeding it or losing producer records permanently ends continuity. Fixed
+buffers hold 21 MiB of records and snapshot bytes; the producer ring is
+approximately 9 MiB on x64, plus bounded map allocations and writer
+overhead. Each segment is at most 21 MiB plus 128 bytes of framing. Six
+file slots (including a loss or in-flight replacement file) bound normal
+storage to approximately 126 MiB per capture; replacement writes use a
+temporary file and then rename. This excludes small manifest/log files.
+The normal maximum sustained writes are three segments per minute (~63 MiB
+per minute before filesystem overhead); actual sizes can be much smaller.
+There is no full-session archive, and a process exit may lose the unsaved
+in-memory segment. A prior sealed file can remain valid for its own range,
+even when the manifest later reports loss. It never certifies later activity.
+
+The initial segment runs the existing full validator from an empty state.
+Later segments seed physical heaps, occupied ranges, pending fit/cut pairs
+and refusal latches from the writer-maintained snapshot. They validate
+subsequent physical installs, removes, allocations, frees and probes.
+Discarded prehistory cannot be independently checked. All raw event
+types (including logical, arena, driver, fence and reservation events)
+remain in retained segment files, but later snapshots do not reconstruct
+their complete cross-boundary state. The reader explicitly disables full
+logical replay and counterfactual simulation for those segments. Neither
+the initial nor a later segment is a complete session. Do not concatenate
+noncontiguous retained segments or treat seeded cuts as new allocations.
+
+Binary format: little-endian 72-byte header (8-byte magic LARPH31 plus NUL,
+then eight u64 values: first producer sequence, snapshot record count,
+best-fit flag, config bits, trigger sequence plus one or zero, trigger
+duration ns, trigger event code, trigger source/heap kind). Snapshot records
+precede raw records. Each record is 56 bytes: u64 timestamp ns, u32 thread,
+u8 event code, three zero padding bytes and five u64 arguments. Codes are
+the append-only BINARY_EVENTS order in heap_replay.py. Code 255 is the
+terminal marker with arguments lost, overflow, sealed=1, absolute next
+producer sequence, 0. Producer sequences are implicit and contiguous within
+each raw segment. The reader rejects missing/partial seals, count mismatches,
+unknown codes, invalid physical state and any loss marker. No partial binary
+prefix recovery is attempted. Files have no cryptographic integrity proof.
+
+V3.1 diagnostics supersedes V3.0 diagnostics independently of trace.
+Request counts, bytes, outcome counts, growth/miss/wait counters are still
+counted. Timing for hot logical sources 1/5 samples every 64th request;
+other sources keep exact per-request timing. CPU cycle measurements remain
+sampled every 512 requests. The cumulative source log includes timing_stride
+and timing_samples. For stride 64, inclusive_ns, max_ns and histogram
+percentiles describe only sampled requests and are not full totals or a
+guaranteed maximum; deterministic sampling can miss periodic workloads.
+Compare diagnostics OFF, V3.0 ON, V3.1 ON independently of trace in CI.
 
 ## Wire format (v1)
 

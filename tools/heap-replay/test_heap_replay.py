@@ -5,7 +5,8 @@ import unittest
 
 from heap_replay import (
     HEAP, MIB, STEP, InvalidTrace, Policy, Request, logical_requests,
-    read_trace, read_sealed_prefix, report, simulate,
+    read_trace, read_sealed_prefix, report, simulate, read_binary_segment,
+    BINARY_HEADER, BINARY_MAGIC, BINARY_RECORD, BINARY_EVENTS,
 )
 
 UPLOAD_HEAP = 1 << 32
@@ -35,6 +36,60 @@ def fixture(*rows):
 START = ("trace_start", 1, 0, 0, 0, 0)
 SEAL = ("checkpoint", 0, 0, 1)
 END = ("trace_end", 0, 0, 1)
+
+
+def binary_record(event, *args, time=0, thread=1):
+    code = 255 if event == "trace_end" else BINARY_EVENTS.index(event)
+    return BINARY_RECORD.pack(time, thread, code, *(list(args) + [0] * (5-len(args))))
+
+
+def binary_fixture(first, snapshot, records, *, trigger=(0, 0, 0, 0), lost=0, next_seq=None):
+    header = BINARY_HEADER.pack(BINARY_MAGIC, first, len(snapshot), 0, 0, *trigger)
+    seal = binary_record("trace_end", lost, 0, 1,
+                         first + len(records) if next_seq is None else next_seq, 0, thread=0)
+    return io.BytesIO(header + b"".join(snapshot + records) + seal)
+
+
+class BinarySegmentTests(unittest.TestCase):
+    def test_initial_segment_full_validator(self):
+        rows = [binary_record("heap_install", UPLOAD_HEAP, HEAP, 1),
+                binary_record("alloc", UPLOAD_HEAP, 0, STEP),
+                binary_record("free", UPLOAD_HEAP, 0, STEP)]
+        result = read_binary_segment(binary_fixture(0, [], rows), physical_only=True)
+        self.assertEqual(result["physical"]["live_heap_cuts"], 0)
+        self.assertFalse(result["segment"]["full_session_claim"])
+
+    def test_late_segment_restores_live_ranges_and_pending_fit(self):
+        seed = [binary_record("heap_install", UPLOAD_HEAP, HEAP, 1, thread=0),
+                binary_record("alloc", UPLOAD_HEAP, 0, STEP, thread=0),
+                binary_record("probe", 1, STEP, 1, UPLOAD_HEAP, STEP, thread=7)]
+        rows = [binary_record("alloc", UPLOAD_HEAP, STEP, STEP, 99, thread=7),
+                binary_record("free", UPLOAD_HEAP, 0, STEP),
+                binary_record("free", UPLOAD_HEAP, STEP, STEP),
+                binary_record("heap_remove", UPLOAD_HEAP, 1)]
+        result = read_binary_segment(binary_fixture(100, seed, rows))
+        self.assertEqual(result["segment"]["baseline"]["live_cuts"], 1)
+        self.assertEqual(result["physical"]["live_heap_cuts_at_seal"], 0)
+        self.assertEqual(result["physical"]["open_probe_alloc_pairs"], 0)
+        self.assertEqual(result["logical_model"]["status"], "unavailable")
+
+    def test_cross_boundary_trigger_metadata(self):
+        rows = [binary_record("driver_end", 77, 1, HEAP, 0, 1, time=100_000_000)]
+        result = read_binary_segment(binary_fixture(10, [], rows, trigger=(11, 50_000_000, 6, 1)))
+        self.assertEqual(result["segment"]["writer_trigger"]["elapsed_ns"], 50_000_000)
+        self.assertEqual(result["segment"]["writer_trigger"]["post_trigger_records"], 0)
+        self.assertEqual(result["segment"]["spike_count_visible_within_segment"], 0)
+
+    def test_fail_closed(self):
+        for file in (binary_fixture(0, [], [], lost=1),
+                     binary_fixture(4, [], [], next_seq=5),
+                     io.BytesIO(binary_fixture(0, [], []).getvalue()[:-1]),
+                     io.BytesIO(binary_fixture(0, [], []).getvalue()+b"x"),
+                     binary_fixture(1, [], [binary_record("free", UPLOAD_HEAP, 0, STEP)]),
+                     binary_fixture(1, [], [binary_record("source_wait", 0, 0, 30_000_000)],
+                                    trigger=(2, 31_000_000, 17, 0))):
+            with self.assertRaises(InvalidTrace):
+                read_binary_segment(file)
 
 
 def valid_rows():
