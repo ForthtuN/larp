@@ -3391,3 +3391,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod perflab_warp;
