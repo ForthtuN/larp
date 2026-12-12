@@ -72,10 +72,10 @@ pub(crate) fn overlap() -> bool { flags().overlap }
 /// Optional aggregate wall-time diagnostics (not exclusive CPU time).
 /// The hot path does not query the clock when diagnostics are disabled.
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked, TextureSend }
+pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked, TextureSend, PlanIndexBuild, OverlapIndexBuild }
 
 impl Phase {
-    const ALL: [Self; 7] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges, Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend];
+    const ALL: [Self; 9] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges, Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend, Self::PlanIndexBuild, Self::OverlapIndexBuild];
     fn name(self) -> &'static str {
         match self {
             Self::MipRecord => "mip_record",
@@ -85,6 +85,8 @@ impl Phase {
             Self::PlanCardOrder => "plan_card_order",
             Self::LateBlocked => "late_blocked",
             Self::TextureSend => "texture_send",
+            Self::PlanIndexBuild => "plan_index_build",
+            Self::OverlapIndexBuild => "overlap_index_build",
         }
     }
 }
