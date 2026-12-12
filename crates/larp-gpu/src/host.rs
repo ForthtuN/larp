@@ -9787,6 +9787,7 @@ impl Host {
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
+        let counts = crate::cpuflow::MipCounts::default();
         let mut cpuflow_recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::MipRecord);
         cpuflow_recording.items(ops.len());
         let sent = unsafe {
@@ -9803,6 +9804,7 @@ impl Host {
                     let i = copy.dest;
                     match copy.op {
                         Op::Upload { buffer, copies, .. } => {
+                            counts.copy(copies.len());
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -9819,6 +9821,7 @@ impl Host {
                         }
                         Op::Copy { subresources, .. } => {
                             let f = copy.source.expect("resolved mip source");
+                            counts.copy(subresources.len());
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -9838,6 +9841,7 @@ impl Host {
                 };
                 let emit_barriers = |barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if !barriers.is_empty() {
+                        counts.barrier(barriers.len());
                         if optimized || waves {
                             list.ResourceBarrier(barriers);
                             barriers.clear();
@@ -9848,6 +9852,7 @@ impl Host {
                 };
                 let flush = |wave: &mut MipWave<CopyOp<'_>>, seen: &[Seen], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     emit_barriers(barriers);
+                    if !wave.pending.is_empty() { counts.wave(); }
                     for copy in wave.drain() {
                         record_copy(copy, seen);
                     }
@@ -9906,6 +9911,7 @@ impl Host {
                     move_to(&mut seen, i, rest, &mut barriers);
                 }
                 if !barriers.is_empty() {
+                    counts.barrier(barriers.len());
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
@@ -9918,6 +9924,7 @@ impl Host {
             })()
         };
         drop(cpuflow_recording);
+        counts.report(waves);
         drop(index);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));

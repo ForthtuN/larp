@@ -268,10 +268,45 @@ impl PrepTrace {
     }
 }
 
+// Mip recording work counts, collected per batch rather than timing every
+// barrier or CopyTextureRegion call. No shared atomics in the recording loop.
+#[derive(Default)]
+pub(crate) struct MipCounts {
+    calls: std::cell::Cell<u64>,
+    transitions: std::cell::Cell<u64>,
+    copies: std::cell::Cell<u64>,
+    waves: std::cell::Cell<u64>,
+}
+
+static MIP_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+impl MipCounts {
+    #[inline]
+    pub(crate) fn barrier(&self, n: usize) {
+        self.calls.set(self.calls.get() + 1);
+        self.transitions.set(self.transitions.get() + n as u64);
+    }
+    #[inline]
+    pub(crate) fn copy(&self, n: usize) { self.copies.set(self.copies.get() + n as u64); }
+    #[inline]
+    pub(crate) fn wave(&self) { self.waves.set(self.waves.get() + 1); }
+
+    pub(crate) fn report(&self, batched: bool) {
+        if !flags().diag { return }
+        for (c, n) in MIP_COUNTS.iter().zip([self.calls.get(), self.transitions.get(), self.copies.get(), self.waves.get(), u64::from(batched)]) {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Called once per existing FPS report. Counters are approximate when a
 /// concurrent scope completes during the report, not synchronized tracing.
 pub(crate) fn report(frames: f64) {
     if !flags().diag { return }
+    let [barrier_calls, transitions, copy_regions, waves, wave_batches] = MIP_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if barrier_calls != 0 || copy_regions != 0 || wave_batches != 0 {
+        tracing::info!(frames, barrier_calls, transitions, copy_regions, waves, wave_batches, "CPUFlow mip recording work");
+    }
     for phase in Phase::ALL {
         let s = &STATS[phase as usize];
         let calls = s.calls.swap(0, Ordering::Relaxed);
