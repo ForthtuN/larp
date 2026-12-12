@@ -227,6 +227,26 @@ jobs:
             cargo test --locked -p larp-gpu --lib $filter -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: V3.1 real writer to Python replay, restored live allocation
+        if: github.ref_name == 'work/heap-v31'
+        env:
+          LARP_HEAP_V30_TRACE: '0'
+          LARP_HEAP_V31_TRACE: '1'
+          LARP_HEAP_V30_DIAG: '0'
+          LARP_HEAP_V31_DIAG: '0'
+        shell: pwsh
+        run: |
+          $env:LARP_HEAP_TRACE_PATH = Join-Path $env:RUNNER_TEMP "heap-v31-fixture-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          cargo test --locked --release -p larp-gpu --lib heap_v31_writer_fixture -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $initial = python tools/heap-replay/heap_replay.py "$env:LARP_HEAP_TRACE_PATH.initial.htr" --physical-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $recent = python tools/heap-replay/heap_replay.py "$env:LARP_HEAP_TRACE_PATH.recent-0.htr" --physical-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $initial = ($initial -join "`n") | ConvertFrom-Json
+          $recent = ($recent -join "`n") | ConvertFrom-Json
+          if ($initial.physical.live_heap_cuts -ne 1 -or $recent.segment.baseline.live_cuts -ne 1 -or $recent.physical.live_heap_cuts_at_seal -ne 0 -or $recent.physical.live_heaps_at_seal -ne 0) { throw 'Restored physical allocation did not match writer fixture' }
+          Write-Host 'Real Rust writer / Python reader: live cut survived rotation and was freed correctly'
       - name: V3 feature isolation (each disabled separately)
         shell: pwsh
         run: |

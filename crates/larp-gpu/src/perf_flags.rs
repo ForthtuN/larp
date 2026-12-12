@@ -352,6 +352,75 @@ mod tests {
         }
     }
 
+    // Cross-language fixture: the real Rust writer records a live heap cut,
+    // then a later segment frees that cut using its restored physical state.
+    // The CI step validates both files with the Python reader.
+    #[test]
+    #[ignore = "CI-only real writer fixture"]
+    fn heap_v31_writer_fixture() {
+        use crate::heaps::trace::{self, Event, Scope, Source};
+        use std::{io::{Read, Seek, SeekFrom}, path::PathBuf, time::{Duration, Instant}};
+        assert!(super::heap_v31_trace() && !super::heap_v30_trace());
+        let base = std::env::var_os("LARP_HEAP_TRACE_PATH").expect("CI trace path");
+        let path = |suffix: &str| { let mut p = base.clone(); p.push(suffix); PathBuf::from(p) };
+        let wait_sealed = |suffix: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(!path(".loss.htr").exists(), "writer reported lost events");
+                if let Ok(mut f) = std::fs::File::open(path(suffix)) {
+                    let mut tail = [0u8;56];
+                    if f.seek(SeekFrom::End(-56)).is_ok() && f.read_exact(&mut tail).is_ok() && tail[12] == 255 { break; }
+                }
+                assert!(Instant::now() < deadline, "no sealed {suffix} from actual writer");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let heap = 1u64 << 32;
+        let len = 64 * 1024;
+        let mut first = Scope::with_flags(Source::Physical, len, 1 | (1 << 8));
+        let parent = trace::current_id();
+        assert_ne!(parent, 0);
+        trace::event(Event::HeapInstall, heap, 128 * 1024 * 1024, 1, 0, 0);
+        trace::event(Event::Alloc, heap, 0, len, parent, 1);
+        first.success();
+        wait_sealed(".initial.htr");
+
+        trace::event(Event::Free, heap, 0, len, 0, 0);
+        trace::event(Event::HeapRemove, heap, 1, 0, 0, 0);
+        let batch = |n: u64| {
+            for _ in 0..n {
+                let mut scope = Scope::new(Source::HeapfeedLogical, 96);
+                let parent = trace::current_id();
+                let cut = trace::id();
+                trace::event(Event::LogicalCut, parent, cut, 0, 96, 6);
+                trace::event(Event::LogicalCutEnd, cut, 1, 0, 0, 0);
+                scope.success();
+            }
+        };
+        std::thread::scope(|s| { for _ in 0..4 { s.spawn(|| batch(1000)); } });
+        wait_sealed(".recent-0.htr");
+        println!("real writer generated initial and restored-state segments");
+
+        // Informational throughput stress; shared runner speed is not an FPS
+        // guarantee. Record any loss separately from the functional fixture.
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let start = Instant::now();
+                    for i in 1..=50 {
+                        batch(1000);
+                        let deadline = start + Duration::from_millis(i * 20);
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                });
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        println!("heap_writer_stress logical_requests=200000 wall_ms={} loss_file={} (informational)",
+            began.elapsed().as_millis(), path(".loss.htr").exists());
+    }
+
     #[test]
     fn pr_5499_is_opt_in() {
         use super::pr_5499_enabled;
