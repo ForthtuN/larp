@@ -5,7 +5,7 @@ import statistics
 import sys
 
 rows = list(csv.DictReader(pathlib.Path(sys.argv[1]).open(encoding="utf-8")))
-policies = ("first_fit_v28_model", "best_fit_v28_model", "best_fit_v29_model")
+policies = ("first_fit_v28_model", "best_fit_v28_model", "best_fit_v29_model", "fast_best_fit_v29_model")
 workloads = ("streaming", "fragmented", "burst_idle", "pressure")
 seeds = {17, 103, 20261212}
 expected = {(w, p, s) for w in workloads for p in policies for s in seeds}
@@ -18,6 +18,11 @@ for w in workloads:
         for key in ("allocations", "peak_live_mib"):
             if len({r[key] for r in group}) != 1:
                 raise SystemExit(f"unpaired workload {w}/{seed}: {key}")
+        old = next(r for r in group if r["policy"] == policies[2])
+        fast = next(r for r in group if r["policy"] == policies[3])
+        for key in old.keys() - {"policy", "replay_ms"}:
+            if old[key] != fast[key]:
+                raise SystemExit(f"fast fit changed deterministic metric {w}/{seed}: {key}")
 
 lines = [
     "## Heap CPU-only laboratory",
@@ -55,6 +60,16 @@ for w in workloads:
             for seed in seeds
         )
     lines.append(f"| {w} | {delta('avg_pc_mib'):+.1f} | {delta('avg_card_mib'):+.1f} | {delta('creates'):+.0f} |")
+lines += [
+    "",
+    "### Exact-equivalent pruned search vs original V2.9",
+    "",
+    "| Workload | Median replay speedup | Per-seed range | Deterministic metrics |",
+    "|---|---:|---:|---|",
+]
+for w in workloads:
+    ratios = [float(index[w, policies[2], s]["replay_ms"]) / float(index[w, policies[3], s]["replay_ms"]) for s in seeds]
+    lines.append(f"| {w} | {statistics.median(ratios):.2f}x | {min(ratios):.2f}–{max(ratios):.2f}x | identical |")
 lines += [
     "",
     "No wall-clock thresholds: shared runners vary. Replay time includes model accounting",

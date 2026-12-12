@@ -47,12 +47,14 @@ struct Policy {
     name: &'static str,
     best_fit: bool,
     cold_trim: bool,
+    fast_fit: bool,
 }
 
-const POLICIES: [Policy; 3] = [
-    Policy { name: "first_fit_v28_model", best_fit: false, cold_trim: false },
-    Policy { name: "best_fit_v28_model", best_fit: true, cold_trim: false },
-    Policy { name: "best_fit_v29_model", best_fit: true, cold_trim: true },
+const POLICIES: [Policy; 4] = [
+    Policy { name: "first_fit_v28_model", best_fit: false, cold_trim: false, fast_fit: false },
+    Policy { name: "best_fit_v28_model", best_fit: true, cold_trim: false, fast_fit: false },
+    Policy { name: "best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: false },
+    Policy { name: "fast_best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: true },
 ];
 
 struct Rng(u64);
@@ -191,11 +193,16 @@ impl Model {
         let pool = &mut self.pools[kind as usize];
         // Same fullest-heap selection as probe_piece. The heap lifecycle
         // below is a model; the piece operations are production Rust.
-        let fit = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+        let fit = if self.policy.fast_fit {
+            fullest_fit_fast(
+                pool.heaps.iter().enumerate().filter_map(|(i, h)| Some((i, &h.as_ref()?.free))),
+                len, self.policy.best_fit,
+            )
+        } else { pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             let h = h.as_ref()?;
             let (at, hole) = h.free.fit_policy(len, self.policy.best_fit)?;
             Some((h.free.bytes, i, at, hole))
-        }).min_by_key(|&(free, ..)| free);
+        }).min_by_key(|&(free, ..)| free) };
         let (heap, at) = if let Some((_, i, at, hole)) = fit {
             let h = pool.heaps[i].as_mut().unwrap();
             h.free.take(at, hole, len);
@@ -428,6 +435,7 @@ mod lab_tests {
                         };
                         let actual = free.fit_policy(len, best_fit);
                         assert_eq!(actual, expected);
+                        assert_eq!(free.fit_fast(len, best_fit), expected);
                         if let Some((at, hole)) = actual {
                             let range = &mut occupied[(at / STEP) as usize..((at + len) / STEP) as usize];
                             assert!(range.iter().all(|&b| !b));
@@ -495,6 +503,44 @@ mod lab_tests {
                 let first = replay(&trace, policy, 1);
                 let second = replay(&trace, policy, 7);
                 assert_eq!(first, second);
+            }
+            assert_eq!(replay(&trace, POLICIES[2], 7), replay(&trace, POLICIES[3], 7));
+        }
+    }
+
+    #[test]
+    fn fast_fullest_fit_matches_original_with_ties_and_fragmentation() {
+        let mut rng = Rng(17);
+        for _ in 0..10_000 {
+            let heaps: Vec<Option<Free>> = (0..16).map(|_| {
+                if rng.next(5) == 0 { return None; }
+                let mut free = Free::first_taken(HEAP, 0);
+                let mut live = Vec::new();
+                for _ in 0..24 {
+                    let len = (1 + rng.next(MOST / STEP)) * STEP;
+                    if let Some((at, hole)) = free.fit_policy(len, true) {
+                        free.take(at, hole, len);
+                        live.push((at, len));
+                    }
+                }
+                for (at, len) in live {
+                    if rng.next(2) == 0 { free.give_back(at, len); }
+                }
+                Some(free)
+            }).collect();
+            for best_fit in [false, true] {
+                for len in [STEP, 16 * STEP, 128 * STEP, MOST, HEAP] {
+                    let original = heaps.iter().enumerate().filter_map(|(i, h)| {
+                        let h = h.as_ref()?;
+                        let (at, n) = h.fit_policy(len, best_fit)?;
+                        Some((h.bytes, i, at, n))
+                    }).min_by_key(|&(bytes, ..)| bytes);
+                    let fast = fullest_fit_fast(
+                        heaps.iter().enumerate().filter_map(|(i, h)| Some((i, h.as_ref()?))),
+                        len, best_fit,
+                    );
+                    assert_eq!(original, fast);
+                }
             }
         }
     }
