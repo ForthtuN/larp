@@ -231,6 +231,63 @@ fn coalesce_on() -> bool {
     crate::cpuflow::feed_coalesce()
 }
 
+/// Conservative submission-local predictor. Probe 32 small successful
+/// direct snapshots, then freeze the decision until the next drain.
+/// Adjacent/disjoint ranges cannot count as overlap, and a tiny overlap
+/// must not trigger buffering of mostly independent data.
+struct OverlapPredictor {
+    previous: Option<(u64, u64)>,
+    seen: u8,
+    hits: u8,
+}
+
+impl OverlapPredictor {
+    const PROBE: u8 = 32;
+    const HITS: u8 = 24;
+
+    const fn new() -> Self {
+        Self { previous: None, seen: 0, hits: 0 }
+    }
+
+    #[inline]
+    fn buffering(&self) -> bool {
+        self.seen == Self::PROBE && self.hits >= Self::HITS
+    }
+
+    /// Only call after a successful direct snapshot, never on a failed cut.
+    #[inline]
+    fn observe(&mut self, at: u64, len: usize) {
+        if self.seen == Self::PROBE {
+            return;
+        }
+        if len == 0 || len > SMALL_MAX {
+            self.previous = None;
+            return;
+        }
+        let end = at + len as u64;
+        if let Some((a, b)) = self.previous {
+            let overlap = end.min(b).saturating_sub(at.max(a));
+            let threshold = ((b - a).max(len as u64) + 3) / 4;
+            if overlap >= threshold {
+                self.hits += 1;
+            }
+        }
+        self.previous = Some((at, end));
+        self.seen += 1;
+    }
+
+    fn finish_submission(&mut self, pending: bool) {
+        // A failed flush must retain its old buffered path until its
+        // remaining snapshots can be emitted in chronological order.
+        if pending {
+            self.seen = Self::PROBE;
+            self.hits = Self::HITS;
+        } else {
+            *self = Self::new();
+        }
+    }
+}
+
 /// Whether a small write of `next` bytes must flush first: the buffered
 /// metadata (write count) or the snapshot scratch (payload bytes) would exceed
 /// its cap. Both are bounded independently of how small the writes are.
@@ -601,6 +658,7 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
+    overlap_predictor: OverlapPredictor,
     pending_min_at: u64,
     pending_max_end: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
@@ -627,6 +685,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     pending_small: Vec::new(),
+    overlap_predictor: OverlapPredictor::new(),
     pending_min_at: u64::MAX,
     pending_max_end: 0,
     coalesced_blocks: Vec::new(),
@@ -881,7 +940,9 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        let enabled = coalesce_on();
+        let adaptive = enabled && crate::cpuflow::feed_adaptive();
+        if enabled && (!adaptive || self.overlap_predictor.buffering()) && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
@@ -932,10 +993,16 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            if adaptive {
+                self.overlap_predictor.observe(rel_from, byte_len);
+            }
             return Ok(());
         }
         take(from, data, byte_len);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        if adaptive {
+            self.overlap_predictor.observe(rel_from, byte_len);
+        }
         Ok(())
     }
 }
@@ -2313,6 +2380,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
+        // No pending snapshots: use the original direct drain path. In
+        // particular do not start a timer/flush for sparse probe submissions.
+        if crate::cpuflow::feed_adaptive() && made.is_none() && guard.pending_small.is_empty() {
+            return take_queued_locked(&mut guard, number);
+        }
         let held = std::time::Instant::now();
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
@@ -2346,6 +2418,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 }
 
 fn take_queued_locked(guard: &mut Feed, number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    if crate::cpuflow::feed_adaptive() {
+        guard.overlap_predictor.finish_submission(!guard.pending_small.is_empty());
+    }
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     if guard.queued.is_empty() {
         return None;
@@ -2400,6 +2475,45 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn adaptive_probe_requires_substantial_overlap_and_resets_at_drain() {
+        for (stride, expected) in [(0, true), (1024, true), (1536, true), (1537, false), (2048, false), (2112, false)] {
+            let mut p = OverlapPredictor::new();
+            for i in 0..OverlapPredictor::PROBE {
+                assert!(!p.buffering());
+                p.observe(u64::from(i) * stride, 2048);
+            }
+            assert_eq!(p.buffering(), expected, "stride {stride}");
+            // Once classified, keep the same path for this submission.
+            p.observe(1 << 30, 2048);
+            assert_eq!(p.buffering(), expected);
+            p.finish_submission(false);
+            assert!(!p.buffering());
+            assert_eq!(p.seen, 0);
+        }
+        let mut p = OverlapPredictor::new();
+        // Exactly 23 versus 24 substantial pairs in the 32-write probe.
+        for hits in [23, 24] {
+            p.finish_submission(false);
+            for i in 0..32 {
+                let at = if i <= hits { 0 } else { i * 8192 };
+                p.observe(at, 2048);
+            }
+            assert_eq!(p.buffering(), hits == 24);
+        }
+        p.finish_submission(false);
+        for _ in 0..32 {
+            p.observe(0, 2048);
+            p.observe(0, SMALL_MAX + 1);
+        }
+        assert!(!p.buffering(), "large writes break probe continuity");
+        p.finish_submission(true);
+        assert!(p.buffering(), "failed drain retains buffered mode");
+        p.finish_submission(false);
+        assert!(!p.buffering());
+        assert!(std::mem::size_of::<OverlapPredictor>() <= 32);
+    }
 
     #[test]
     fn snapshot_scratch_reuse_preserves_live_prefix_and_retry_compaction() {
@@ -3276,6 +3390,8 @@ mod tests {
         struct Sink {
             fast: bool,
             reuse_scratch: bool,
+            adaptive: bool,
+            predictor: OverlapPredictor,
             pending: Vec<SmallWrite>,
             blocks: Vec<CoalescedBlock>,
             scratch: SnapshotScratch,
@@ -3296,6 +3412,8 @@ mod tests {
                 Self {
                     fast,
                     reuse_scratch,
+                    adaptive: false,
+                    predictor: OverlapPredictor::new(),
                     pending: Vec::new(),
                     blocks: Vec::new(),
                     scratch: SnapshotScratch::new(),
@@ -3394,7 +3512,7 @@ mod tests {
 
             fn announce(&mut self, at: usize, payload: &[u8], candidate: bool) {
                 let len = payload.len();
-                if candidate {
+                if candidate && (!self.adaptive || self.predictor.buffering()) {
                     assert!(len <= SMALL_MAX);
                     if pending_over_cap(self.pending.len(), self.scratch.len(), len) {
                         self.flush();
@@ -3411,6 +3529,9 @@ mod tests {
                     let offset = self.cut(len);
                     self.staging[offset..offset + len].copy_from_slice(payload);
                     self.push(at as u64, offset, len);
+                    if self.adaptive {
+                        self.predictor.observe(at as u64, len);
+                    }
                 }
             }
 
@@ -3435,6 +3556,9 @@ mod tests {
                         }
                     }
                     self.flush();
+                    if self.adaptive {
+                        self.predictor.finish_submission(false);
+                    }
                     self.metrics.staging_bytes = self.metrics.staging_bytes.max(self.used);
                     let queue = std::mem::take(&mut self.queue);
                     self.metrics.copies += queue.len();
@@ -3502,19 +3626,21 @@ mod tests {
                     if pattern == "scratch_cap" && batch != count {
                         continue; // Only the full batch exercises the payload cap.
                     }
-                    for prefix in ["feed_mock", "feed_opt", "feed_scratch"] {
+                    for prefix in ["feed_mock", "feed_opt", "feed_scratch", "feed_adaptive"] {
                         // Keep the original isolated comparisons; feed_scratch
                         // holds the bulk-copy optimization fixed in both arms.
-                        let compare_opt = prefix != "feed_mock";
+                        let adaptive = prefix == "feed_adaptive";
+                        let compare_opt = prefix != "feed_mock" && !adaptive;
                         let compare_scratch = prefix == "feed_scratch";
                         let case = format!("{prefix}_{pattern}{size_label}_{count}_batch_{batch}");
                         let mut arms = [
                             Sink::new(batch, fixture.len, compare_scratch, false),
-                            Sink::new(batch, fixture.len, true, compare_scratch),
+                            Sink::new(batch, fixture.len, true, compare_scratch || adaptive),
                         ];
+                        arms[1].adaptive = adaptive;
                         let baseline = arms[0].run(&fixture, batch, compare_opt, true);
                         let candidate = arms[1].run(&fixture, batch, true, true);
-                        if write_size.is_some() && batch * fixture.len > SCRATCH_CAP {
+                        if !adaptive && write_size.is_some() && batch * fixture.len > SCRATCH_CAP {
                             assert!(candidate.flushes > count.div_ceil(batch));
                             assert!(candidate.scratch_bytes >= SCRATCH_CAP);
                         }
@@ -3529,9 +3655,17 @@ mod tests {
                                 assert_eq!(candidate.copies, count);
                                 assert_eq!(candidate.bytes, baseline.bytes);
                             }
-                            if pattern == "scratch_cap" {
+                            if !adaptive && pattern == "scratch_cap" {
                                 assert!(candidate.flushes >= 2);
                                 assert_eq!(candidate.scratch_bytes, SCRATCH_CAP);
+                            }
+                            if adaptive {
+                                if pattern == "overlap" {
+                                    assert!(candidate.copies < baseline.copies);
+                                    assert!(candidate.bytes < baseline.bytes);
+                                } else {
+                                    assert_eq!(baseline, candidate);
+                                }
                             }
                         }
 
