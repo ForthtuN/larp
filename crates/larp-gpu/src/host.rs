@@ -139,6 +139,7 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 /// Count of objects currently stored in [`RETIRED`] and [`RETIRED_RELEASE`],
 /// updated under their mutexes so [`retired_waiting`] can return `0` lock-free
 /// when truly idle.
@@ -309,6 +310,7 @@ impl SubmitWindow {
 }
 
 static SUBMIT_WINDOW: Mutex<SubmitWindow> = Mutex::new(SubmitWindow::new());
+static SUBMIT_WINDOW_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 
 struct DisarmRegisteringOnDrop;
 
@@ -327,7 +329,7 @@ impl ActiveGuard {
         let token = self.token.take().expect("active submit guard already consumed");
         let _disarm = DisarmRegisteringOnDrop;
         let (number, ready_retired, ready_release) = {
-            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
             let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
             win.complete_token(token);
             let (ready_retired, ready_release) = win.drain_ready();
@@ -345,7 +347,7 @@ impl Drop for ActiveGuard {
         };
         let _disarm = DisarmRegisteringOnDrop;
         let (stamp, ready_retired, ready_release) = {
-            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
             win.complete_token(token);
             let stamp = STARTED.load(Ordering::SeqCst);
             let (ready_retired, ready_release) = win.drain_ready();
@@ -437,7 +439,7 @@ fn enter_submit_guard() -> ActiveGuard {
     let guard = ActiveGuard { token: Some(token) };
     #[cfg(test)]
     run_enter_submit_guard_hook(GuardHookStage::BeforeLock);
-    let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(test)]
     run_enter_submit_guard_hook(GuardHookStage::AfterLock);
     win.active.push(token);
@@ -454,7 +456,7 @@ fn stamp_ready_retirements(
 ) {
     if !ready_retired.is_empty() {
         let drop_now = {
-            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = RETIRED_OWNER.wait(crate::cpuflow::locks::Kind::Retired).acquired(RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
             if stamp <= FINISHED.load(Ordering::SeqCst) {
                 ready_retired
             } else {
@@ -514,6 +516,27 @@ static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 /// ([`FINISHED`]), which its queue ran behind the list's copies.
 type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+static COPY_LISTS_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
+
+// Keep the first finished list exactly as the original position() did,
+// while releasing every eligible lease in the same single scan.
+fn take_finished_copy_list<L, T>(
+    pool: &mut Vec<(u64, Option<L>, T)>, finished: u64, leases: &mut Vec<L>,
+) -> Option<T> {
+    let mut first = None;
+    for (i, (number, lease, _)) in pool.iter_mut().enumerate() {
+        if *number <= finished {
+            if first.is_none() { first = Some(i); }
+            if let Some(lease) = lease.take() { leases.push(lease); }
+        }
+    }
+    first.map(|i| pool.swap_remove(i).2)
+}
+
+thread_local! {
+    static COPY_RELEASE_SCRATCH: std::cell::RefCell<Vec<crate::allocators::Lease>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
@@ -525,8 +548,10 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
 fn keep_copy(number: u64, (lease, list): Small) {
+    let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::CopyKeep);
     lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+    COPY_LISTS_OWNER.wait(crate::cpuflow::locks::Kind::CopyLists)
+        .acquired(COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner())).push((number, Some(lease), list));
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -654,7 +679,9 @@ fn copy_runs(n: usize, get: impl Fn(usize) -> (usize, u64, u64), fast: bool) -> 
     {
         return vec![run];
     }
-    copy_runs_core(n, get)
+    if crate::cpuflow::v5_copy_repack() && crate::perf_flags::opt_copy_batch() {
+        copy_runs_core_mode(n, get, true)
+    } else { copy_runs_core(n, get) }
 }
 
 /// One run is enough if the writes to each destination are increasing and
@@ -837,6 +864,10 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
 }
 
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+    copy_runs_core_mode(n, get, false)
+}
+
+fn copy_runs_core_mode(n: usize, get: impl Fn(usize) -> (usize, u64, u64), repack: bool) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
     }
@@ -999,7 +1030,13 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 if runs.is_empty() {
                     runs.push(Vec::new());
                 }
-                runs.last_mut().unwrap().push(i);
+                // State 1 is globally disjoint from other surviving
+                // destinations. Upload sources remain immutable through the
+                // submission; move only these writes into the first run to
+                // allow contiguous source/destination joins across old splits.
+                // Zero-sized writes keep the original run sequence.
+                if repack && !any_zero { runs[0].push(i); }
+                else { runs.last_mut().unwrap().push(i); }
                 continue;
             }
             let (to, at, len) = get(i);
@@ -1260,6 +1297,59 @@ mod copy_runs_tests {
             let actual = copy_runs_core(case.len(), |i| case[i]);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
         }
+    }
+
+    #[test]
+    fn copy_runs_v5_repack_matches_final_bytes_and_never_overlaps_a_run() {
+        let mut seed = 0x7d7a_813du64;
+        for trial in 0..2000 {
+            let mut copies = Vec::new();
+            for i in 0..(trial % 64) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let dst = if i % 3 == 0 { 0 } else { (seed as usize % 3) + 1 };
+                let at = if dst == 0 { i as u64 * 2 } else { (seed >> 20) % 80 };
+                copies.push((dst, at, if dst == 0 { 2 } else { 1 + seed % 16 }));
+            }
+            let mut expected = std::collections::BTreeMap::new();
+            for (i, &(dst, at, len)) in copies.iter().enumerate() {
+                for byte in at..at+len { expected.insert((dst, byte), i); }
+            }
+            let old = copy_runs_core(copies.len(), |i| copies[i]);
+            let new = copy_runs_core_mode(copies.len(), |i| copies[i], true);
+            assert_eq!(old.len(), new.len());
+            let mut actual = std::collections::BTreeMap::new();
+            for run in new {
+                let mut written = std::collections::BTreeSet::new();
+                for i in run {
+                    let (dst, at, len) = copies[i];
+                    for byte in at..at+len {
+                        assert!(written.insert((dst, byte)));
+                        actual.insert((dst, byte), i);
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+        let case = [(0, 0, 4), (1, 0, 6), (1, 4, 6), (0, 4, 4)];
+        assert_eq!(copy_runs_core(4, |i| case[i]), vec![vec![0, 1], vec![2, 3]]);
+        assert_eq!(copy_runs_core_mode(4, |i| case[i], true), vec![vec![0, 1, 3], vec![2]]);
+    }
+
+    #[test]
+    fn copy_runs_v5_pool_selection_preserves_pending_and_ready_leases() {
+        let mut pool = vec![(3, Some("a"), 10), (9, Some("b"), 20), (1, Some("c"), 30), (2, None, 40)];
+        let mut leases = Vec::new();
+        assert_eq!(take_finished_copy_list(&mut pool, 3, &mut leases), Some(10));
+        assert_eq!(leases, ["a", "c"]);
+        assert_eq!(pool, [(2, None, 40), (9, Some("b"), 20), (1, None, 30)]);
+        leases.clear();
+        assert_eq!(take_finished_copy_list(&mut pool, 3, &mut leases), Some(40));
+        assert!(leases.is_empty());
+        assert_eq!(take_finished_copy_list(&mut pool, 0, &mut leases), None);
+        assert_eq!(take_finished_copy_list(&mut pool, 10, &mut leases), Some(30));
+        assert_eq!(leases, ["b"]);
     }
 }
 
@@ -1802,6 +1892,7 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::Retire);
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
@@ -1810,7 +1901,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     let started = {
-        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1825,7 +1916,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     let drop_now = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED_OWNER.wait(crate::cpuflow::locks::Kind::Retired).acquired(RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
@@ -1860,7 +1951,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     let started = {
-        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1926,7 +2017,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = RETIRED_OWNER.wait(crate::cpuflow::locks::Kind::Retired).acquired(RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
         if retired.is_empty() {
             Vec::new()
         } else {
@@ -2039,10 +2130,10 @@ pub(crate) fn retired_waiting() -> usize {
     {
         0
     } else {
-        let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
         win.pending_retired.len() + win.pending_release.len()
     };
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let retired = RETIRED_OWNER.wait(crate::cpuflow::locks::Kind::Retired).acquired(RETIRED.lock().unwrap_or_else(|e| e.into_inner())).len();
     let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
     retired + release + pending
 }
@@ -8412,6 +8503,7 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::RelayWait);
     let mut line = line();
     if done(&line) {
         return;
@@ -9834,19 +9926,40 @@ impl Host {
     fn copy_list(&self) -> Option<Small> {
         let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyList, 1);
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
+        let fast = crate::cpuflow::v5_copy();
+        let mut dropped_leases = if fast {
+            COPY_RELEASE_SCRATCH.try_with(|v| std::mem::take(&mut *v.borrow_mut())).unwrap_or_default()
+        } else { Vec::new() };
         let kept = {
-            let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pool = COPY_LISTS_OWNER.wait(crate::cpuflow::locks::Kind::CopyLists)
+                .acquired(COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::CopyListScanned, pool.len() as u64);
             // Those whose submission has finished give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
+            if fast {
+                take_finished_copy_list(&mut pool, finished, &mut dropped_leases)
+            } else {
+                for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                    if let Some(l) = lease.take() { dropped_leases.push(l); }
                 }
+                pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
-        drop(dropped_leases);
+        crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::CopyListLeases, dropped_leases.len() as u64);
+        crate::cpuflow::locks::count(if kept.is_some() {
+            crate::cpuflow::locks::Counter::CopyListHit
+        } else { crate::cpuflow::locks::Counter::CopyListMiss }, 1);
+        if fast {
+            // A lease can call into allocator retirement; never hold a
+            // RefCell borrow or the pool lock while releasing it.
+            dropped_leases.clear();
+            if dropped_leases.capacity() <= 256 {
+                let _ = COPY_RELEASE_SCRATCH.try_with(|v| {
+                    let mut v = v.borrow_mut();
+                    if v.capacity() < dropped_leases.capacity() { *v = dropped_leases; }
+                });
+            }
+        } else { drop(dropped_leases); }
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -9877,7 +9990,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        if crate::cpuflow::buffer_copy_fast() {
+        if crate::cpuflow::buffer_copy_fast() || crate::cpuflow::v5_copy() {
             self.copy_send_indexed(number, copies.len(), |i| CopyRef::of(&copies[i]));
             return;
         }
@@ -9892,6 +10005,7 @@ impl Host {
     fn copy_send_indexed<'a>(&self, number: u64, n: usize, get: impl Fn(usize) -> CopyRef<'a>) {
         let _zone = larp_tracy::zone!("copy_send");
         crate::record_stats::requested(n);
+        crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::CopyRequested, n as u64);
         if n == 0 {
             return;
         }
@@ -9964,6 +10078,7 @@ impl Host {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         for r_idx in 0..count {
                             if r_idx > 0 {
+                                let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::CopyBarrier);
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, r_idx, &mut local);
@@ -9983,6 +10098,10 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                if crate::cpuflow::locks::enabled() {
+                    crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::CopyEmitted,
+                        local.chunks_exact(2).map(|v| v[0]).sum());
+                }
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -10020,6 +10139,10 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            if crate::cpuflow::locks::enabled() {
+                crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::CopyEmitted,
+                    local.chunks_exact(2).map(|v| v[0]).sum());
+            }
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -11929,6 +12052,8 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::HostExecute);
+        let _cpu = crate::stream_diag::Scope::new_cpu("host.execute.total");
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -12423,6 +12548,8 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::HostExecute);
+        let _cpu = crate::stream_diag::Scope::new_cpu("host.execute_late.total");
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -12633,6 +12760,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::HostSubmit);
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -12653,7 +12781,10 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = {
+            let _wait = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::SubmitWait);
+            self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+        };
         drop(cpuflow_lock);
         let cpuflow_before = crate::cpuflow::Scope::new(crate::cpuflow::Phase::BeforePrepare);
         #[cfg(feature = "diagnostics")]
@@ -18109,7 +18240,7 @@ mod execute_own_retirement_tests {
             let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
             let prev_registering = REGISTERING.swap(0, Ordering::SeqCst);
             let retired_contiguous = {
-                let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
                 let prev = win.retired_contiguous;
                 win.retired_contiguous = 0;
                 win.retired_out_of_order.clear();
@@ -18119,7 +18250,7 @@ mod execute_own_retirement_tests {
                 prev
             };
             {
-                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut retired = RETIRED_OWNER.wait(crate::cpuflow::locks::Kind::Retired).acquired(RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
                 retired.clear();
                 release.clear();
@@ -18139,14 +18270,14 @@ mod execute_own_retirement_tests {
         fn drop(&mut self) {
             Self::clear_thread_hooks();
             {
-                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut retired = RETIRED_OWNER.wait(crate::cpuflow::locks::Kind::Retired).acquired(RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
                 retired.clear();
                 release.clear();
                 RETIRED_QUEUED.store(0, Ordering::SeqCst);
             }
             {
-                let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                let mut win = SUBMIT_WINDOW_OWNER.wait(crate::cpuflow::locks::Kind::SubmitWindow).acquired(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()));
                 win.active.clear();
                 win.retired_out_of_order.clear();
                 win.pending_retired.clear();
@@ -19235,6 +19366,8 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::Present);
+        let _cpu = crate::stream_diag::Scope::new_cpu("host.present.total");
         if parallel_streamline::configured() {
             return self.present_parallel(shown, over, frame);
         }

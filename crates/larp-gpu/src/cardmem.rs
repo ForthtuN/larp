@@ -148,6 +148,8 @@ struct Look {
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
+static PLACEMENTS_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 
 /// Opt in to the entire #5496 scratch VRAM budget experiment.
 pub(crate) fn perf_5496_enabled() -> bool {
@@ -177,7 +179,8 @@ fn with_look<R>(read: impl FnOnce(Option<Figures>, u64) -> R) -> R {
     };
     let experiment = perf_5496_enabled();
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut l = LOOK_OWNER.wait(crate::cpuflow::locks::Kind::Look)
+        .acquired(LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return read(l.figures, l.heaps);
     }
@@ -185,15 +188,22 @@ fn with_look<R>(read: impl FnOnce(Option<Figures>, u64) -> R) -> R {
         // Reset committed bytes before querying DXGI. In-flight allocations
         // survive the reset; one committing during the query is charged to
         // the new interval (conservatively, if DXGI already saw it).
-        PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refresh();
+        PLACEMENTS_OWNER.wait(crate::cpuflow::locks::Kind::Placements)
+            .acquired(PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).refresh();
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.figures = {
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::VideoMemory);
+        host.video_memory().map(|[system, used, ..]| Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+        })
+    };
+    l.heaps = {
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::Texheap);
+        crate::texheap::bytes().map_or(0, |[heaps, _]| heaps)
+    };
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -212,7 +222,9 @@ pub(crate) fn figures() -> Option<Figures> {
 /// Last available sample for logging. Calling look here could refresh the
 /// budget and reset the allocation counters just to produce a report.
 pub(crate) fn last_figures() -> Option<Figures> {
-    LOOK.try_lock().ok()?.figures
+    let wait = LOOK_OWNER.wait(crate::cpuflow::locks::Kind::Look);
+    let value = wait.acquired(LOOK.try_lock().ok()?).figures;
+    value
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -278,7 +290,8 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     if perf_5496_enabled() {
         return with_look(|figures, _| {
             let Some(f) = figures else { return true };
-            let mut placed = PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut placed = PLACEMENTS_OWNER.wait(crate::cpuflow::locks::Kind::Placements)
+                .acquired(PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             // Share the same admission ledger with scratch reservations.
             placed.admit_committed(f.used, bytes, f.budget / 10 * 8)
         });
@@ -341,7 +354,8 @@ impl PlacedGuard<'_> {
     /// Commits the reservation so dropping the guard retains the accounted bytes.
     pub(crate) fn commit(mut self) {
         if self.bytes > 0 {
-            let mut placed = self.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut placed = PLACEMENTS_OWNER.wait(crate::cpuflow::locks::Kind::Placements)
+                .acquired(self.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             placed.pending -= self.bytes;
             placed.committed = placed.committed.saturating_add(self.bytes);
         }
@@ -352,7 +366,8 @@ impl PlacedGuard<'_> {
 impl Drop for PlacedGuard<'_> {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            let mut placed = self.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut placed = PLACEMENTS_OWNER.wait(crate::cpuflow::locks::Kind::Placements)
+                .acquired(self.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             placed.pending -= self.bytes;
         }
     }
@@ -386,7 +401,8 @@ fn reserve_under_target_in<'a>(
         return Some(PlacedGuard { placed, bytes: 0 });
     };
     let ceiling = f.target().saturating_sub(margin);
-    let mut state = placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = PLACEMENTS_OWNER.wait(crate::cpuflow::locks::Kind::Placements)
+        .acquired(placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if !state.fits(f.used, bytes, ceiling) {
         return None;
     }
@@ -410,7 +426,8 @@ pub(crate) fn reserve_under_target(bytes: u64, margin: u64) -> Option<PlacedGuar
 #[cfg(test)]
 pub(crate) fn would_fit_target(bytes: u64, margin: u64) -> bool {
     with_look(|figures, _| {
-        let placed = PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let placed = PLACEMENTS_OWNER.wait(crate::cpuflow::locks::Kind::Placements)
+            .acquired(PLACEMENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         fits_target(figures, &placed, bytes, margin)
     })
 }
@@ -418,7 +435,8 @@ pub(crate) fn would_fit_target(bytes: u64, margin: u64) -> bool {
 /// Forces the next [`figures`] call to re-query DXGI and [`ASKED`].
 #[cfg(test)]
 pub(crate) fn refresh_for_test() {
-    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).at = None;
+    LOOK_OWNER.wait(crate::cpuflow::locks::Kind::Look)
+        .acquired(LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).at = None;
 }
 
 /// Whether the card's memory use is currently past [`Figures::target`].

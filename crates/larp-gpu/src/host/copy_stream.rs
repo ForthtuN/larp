@@ -65,12 +65,32 @@ fn emit(
     copy: impl FnMut(usize, u64),
 ) {
     if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
+        let _span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::CopySort);
+        let skipped = sort_for_emit(run, &info, crate::cpuflow::v5_copy());
+        crate::cpuflow::locks::count(if skipped { crate::cpuflow::locks::Counter::CopySortedSkip }
+            else { crate::cpuflow::locks::Counter::CopySorted }, 1);
     }
     send(run.iter().copied(), info, batch, copy);
+}
+
+fn sort_for_emit(run: &mut [usize], info: &impl Fn(usize) -> Info, skip_ordered: bool) -> bool {
+    let key = |i| {
+            let c = info(i);
+            (c.0, c.1, c.2)
+    };
+    if skip_ordered {
+        let mut keys = run.iter().copied().map(&key);
+        if let Some(mut previous) = keys.next() {
+            // Strict order: equal keys use the exact legacy unstable sort.
+            if keys.all(|next| {
+                let ordered = previous < next;
+                previous = next;
+                ordered
+            }) { return true; }
+        }
+    }
+    run.sort_unstable_by_key(|&i| key(i));
+    false
 }
 
 // Fold adjacent source and destination spans only within the same barrier
@@ -111,6 +131,33 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v5_skip_ordered_keeps_exact_legacy_emission_order() {
+        let info = |i: usize| (i / 64, i / 16, (i * 4) as u64, 0, 4, 0);
+        let mut seed = 0x1234_5678u64;
+        for n in [3, 16, 64, 512, 4096] {
+            let mut input: Vec<usize> = (0..n).collect();
+            let mut ordered = input.clone();
+            assert!(sort_for_emit(&mut ordered, &info, true));
+            assert_eq!(ordered, input);
+            for i in (1..n).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                input.swap(i, seed as usize % (i + 1));
+            }
+            let mut expected = input.clone();
+            sort_for_emit(&mut expected, &info, false);
+            sort_for_emit(&mut input, &info, true);
+            assert_eq!(input, expected);
+        }
+        let tied = |_: usize| (1, 1, 0, 0, 0, 0);
+        let mut a = vec![3, 2, 1, 0];
+        let mut b = a.clone();
+        assert!(!sort_for_emit(&mut a, &tied, true));
+        sort_for_emit(&mut b, &tied, false);
+        assert_eq!(a, b);
+    }
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
         let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
         let mut p = if fast {

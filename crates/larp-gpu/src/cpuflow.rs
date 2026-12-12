@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub(crate) mod sample;
+pub(crate) mod locks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Flags {
@@ -84,6 +85,69 @@ fn flag(value: Option<&str>, default: bool) -> bool {
         _ => default,
     }
 }
+
+// V5 is independent of the earlier experiment bundles. Each group can be
+// disabled in the same binary; the WC experiment starts off by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct V5Flags {
+    enabled: bool,
+    copy: bool,
+    mips: bool,
+    mirror: bool,
+    feed: bool,
+    wc_threshold: usize,
+}
+
+impl V5Flags {
+    fn resolve(master: bool, values: [Option<&str>; 6]) -> Self {
+        let [v5, copy, mips, mirror, feed, wc] = values;
+        let enabled = master && flag(v5, false);
+        let feed = enabled && flag(feed, true);
+        let wc_threshold = if feed {
+            wc.and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|n| matches!(*n, 4 | 8 | 16 | 32)).unwrap_or(0)
+        } else { 0 };
+        Self { enabled, copy: enabled && flag(copy, true), mips: enabled && flag(mips, true),
+            mirror: enabled && flag(mirror, true), feed, wc_threshold }
+    }
+}
+
+fn v5_flags() -> &'static V5Flags {
+    static V5: OnceLock<V5Flags> = OnceLock::new();
+    V5.get_or_init(|| {
+        let f = V5Flags::resolve(flags().enabled, [
+            std::env::var("LARP_CPUFLOW_V5").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_V5_COPY").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_V5_MIPS").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_V5_MIRROR").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_V5_FEED").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_V5_WC_THRESHOLD").ok().as_deref(),
+        ]);
+        tracing::info!(enabled = f.enabled, copy = f.copy, mips = f.mips, mirror = f.mirror, feed = f.feed,
+            wc_threshold = f.wc_threshold, "CPUFlow V5 requested group flags (independent of V2-V4)");
+        f
+    })
+}
+#[inline]
+pub(crate) fn v5_copy() -> bool { v5_flags().copy }
+/// Experimental cross-run packing of globally disjoint destination ranges.
+/// Keep separate from the pool/sort fixes for controlled A/B comparisons.
+pub(crate) fn v5_copy_repack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = v5_copy() && flag(std::env::var("LARP_CPUFLOW_V5_COPY_REPACK").ok().as_deref(), false);
+        tracing::info!(enabled, "CPUFlow V5 copy repack (LARP_CPUFLOW_V5_COPY_REPACK)");
+        enabled
+    })
+}
+#[inline]
+pub(crate) fn v5_mips() -> bool { v5_flags().mips }
+#[inline]
+pub(crate) fn v5_mirror() -> bool { v5_flags().mirror }
+#[inline]
+pub(crate) fn v5_feed() -> bool { v5_flags().feed }
+#[inline]
+pub(crate) fn v5_wc_threshold() -> usize { v5_flags().wc_threshold }
 
 impl Flags {
     fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>, v2: [Option<&str>; 4], v3: [Option<&str>; 2], v4: [Option<&str>; 5]) -> Self {
@@ -389,6 +453,8 @@ impl MipCounts {
 /// Called once per existing FPS report. Counters are approximate when a
 /// concurrent scope completes during the report, not synchronized tracing.
 pub(crate) fn report(frames: f64) {
+    let _ = v5_flags();
+    locks::report();
     sample::report(frames);
     if !flags().diag { return }
     let [barrier_calls, transitions, copy_regions, waves, wave_batches] = MIP_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -410,6 +476,23 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpuflow_v5_independent_groups_and_wc_bounds() {
+        let all = [Some("1"), None, None, None, None, None];
+        assert_eq!(V5Flags::resolve(false, all), V5Flags::default());
+        assert_eq!(V5Flags::resolve(true, [None; 6]), V5Flags::default());
+        let f = V5Flags::resolve(true, all);
+        assert!(f.enabled && f.copy && f.mips && f.mirror && f.feed);
+        assert_eq!(f.wc_threshold, 0);
+        let f = V5Flags::resolve(true, [Some("1"), Some("0"), Some("0"), Some("0"), Some("1"), Some("8")]);
+        assert!(f.enabled && !f.copy && !f.mips && !f.mirror && f.feed);
+        assert_eq!(f.wc_threshold, 8);
+        for n in ["-1", "3", "7", "64", "999999999999999999999"] {
+            assert_eq!(V5Flags::resolve(true, [Some("1"), None, None, None, None, Some(n)]).wc_threshold, 0);
+        }
+        assert_eq!(V5Flags::resolve(true, [Some("1"), None, None, None, Some("0"), Some("16")]).wc_threshold, 0);
+    }
 
     #[test]
     fn cpuflow_defaults_and_master_gate() {

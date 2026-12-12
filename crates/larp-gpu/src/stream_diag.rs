@@ -36,7 +36,7 @@ impl Drop for Submission {
 static LOST: AtomicU64 = AtomicU64::new(0);
 static EVENTS: Mutex<Events> = Mutex::new(Events::new());
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("LARP_STREAM_DIAG").ok().is_some_and(|s| s.trim() == "1"))
 }
 
@@ -61,6 +61,11 @@ impl Event {
 
 fn micros(d: Duration) -> u64 {
     d.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+/// Shared monotonic epoch for correlation with CPUFlow owner events.
+pub(crate) fn clock_us() -> u64 {
+    micros(EPOCH.get_or_init(Instant::now).elapsed())
 }
 
 struct Events {
@@ -91,7 +96,7 @@ impl Events {
     }
 }
 
-fn record(e: Event) {
+fn record_global(e: Event) {
     if e.us() < MIN_US {
         return;
     }
@@ -103,6 +108,42 @@ fn record(e: Event) {
         }
         Err(_) => { LOST.fetch_add(1, Relaxed); }
     }
+}
+
+// Keep the slow event buffer local while an instrumented operational lock
+// is held. The longest events still win; no diagnostic mutex in that path.
+struct LocalEvents(Events);
+impl LocalEvents {
+    fn flush(&mut self) {
+        if self.0.len == 0 { return; }
+        if let Ok(mut events) = EVENTS.try_lock() {
+            for e in self.0.items[..self.0.len].iter_mut().filter_map(Option::take) {
+                if events.push(e) { LOST.fetch_add(1, Relaxed); }
+            }
+            self.0.len = 0;
+        }
+    }
+}
+impl Drop for LocalEvents {
+    fn drop(&mut self) {
+        self.flush();
+        if self.0.len != 0 { LOST.fetch_add(self.0.len as u64, Relaxed); }
+    }
+}
+thread_local! {
+    static LOCAL_EVENTS: std::cell::RefCell<LocalEvents> = const { std::cell::RefCell::new(LocalEvents(Events::new())) };
+}
+fn record(e: Event) {
+    if e.us() < MIN_US { return; }
+    if crate::cpuflow::locks::in_lock() {
+        if LOCAL_EVENTS.try_with(|local| local.borrow_mut().0.push(e)).unwrap_or(true) {
+            LOST.fetch_add(1, Relaxed);
+        }
+    } else { record_global(e); }
+}
+pub(crate) fn flush_local() {
+    if !enabled() || crate::cpuflow::locks::in_lock() { return; }
+    let _ = LOCAL_EVENTS.try_with(|local| local.borrow_mut().flush());
 }
 
 pub(crate) struct Scope {
@@ -137,7 +178,7 @@ impl Scope {
     /// from per-resource and lock-wait timers.
     pub(crate) fn new_cpu(stage: &'static str) -> Self {
         let mut scope = Self::new(stage);
-        if scope.start.is_some() {
+        if scope.start.is_some() && !crate::cpuflow::locks::in_lock() {
             scope.cpu_start = thread_cpu_us();
         }
         scope
@@ -167,7 +208,8 @@ impl Drop for Scope {
         }
         // SAFETY: reads the calling OS thread's identifier.
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        let cpu_us = self.cpu_start.and_then(|start| thread_cpu_us().map(|end| end.saturating_sub(start)));
+        let cpu_us = self.cpu_start.filter(|_| !crate::cpuflow::locks::in_lock())
+            .and_then(|start| thread_cpu_us().map(|end| end.saturating_sub(start)));
         let submission = SUBMISSION.with(|s| s.get());
         record(Event { stage: self.stage, began, ended, frame, end_frame: crate::frame::current(), thread, submission, cpu_us, units: self.units });
     }
@@ -269,6 +311,7 @@ pub(crate) fn report() {
     if !on {
         return;
     }
+    flush_local();
     report_system();
     let mut batch = match EVENTS.try_lock() {
         Ok(mut events) => std::mem::replace(&mut *events, Events::new()),
