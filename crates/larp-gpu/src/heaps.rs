@@ -130,6 +130,11 @@ impl Free {
         self.fit_policy(len, crate::perf_flags::heap_tuning())
     }
 
+    // Existence checks never need the tightest hole or its address.
+    fn has_fit(&self, len: u64) -> bool {
+        self.bytes >= len && self.pieces.values().any(|&n| n >= len)
+    }
+
     fn fit_policy(&self, len: u64, best_fit: bool) -> Option<(u64, u64)> {
         self.fit_policy_counted::<false>(len, best_fit, &mut SearchWork::default())
     }
@@ -287,6 +292,86 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 // tries it. Never acquire it with POOLS held; existing allocations, piece
 // returns and trimming do not take it.
 static UPLOAD_GROWTH: Mutex<()> = Mutex::new(());
+// In the opt-in experiment the optional creator may release the mandatory
+// gate after reserving capacity. It retains this independent gate and the
+// reservation until installation or discard, bounding concurrency to 1+1.
+static OPTIONAL_GROWTH: Mutex<()> = Mutex::new(());
+static MANDATORY_PENDING: AtomicU32 = AtomicU32::new(0);
+static OPTIONAL_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+// Deferred optional starts, mandatory overlap, redundant mandatory makes,
+// failed mandatory makes recovered from capacity that appeared meanwhile.
+static PRIORITY_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+struct PendingMandatory<'a>(Option<&'a AtomicU32>);
+impl<'a> PendingMandatory<'a> {
+    fn new(counter: &'a AtomicU32, enabled: bool) -> Self {
+        if enabled {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Some(counter))
+        } else { Self(None) }
+    }
+}
+impl Drop for PendingMandatory<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.0 { counter.fetch_sub(1, Ordering::SeqCst); }
+    }
+}
+
+fn priority_ram_ok(available: Option<u64>, before: bool, priority: bool) -> bool {
+    let floor = EXTRA_UPLOAD_RAM_FLOOR + if before { HEAP } else { 0 }
+        + if priority { HEAP } else { 0 };
+    available.is_some_and(|bytes| bytes >= floor)
+}
+
+fn optional_deferred(priority: bool) -> bool {
+    if priority && MANDATORY_PENDING.load(Ordering::SeqCst) != 0 {
+        PRIORITY_STATS[0].fetch_add(1, Ordering::Relaxed);
+        true
+    } else { false }
+}
+
+// Best-effort owner at the instant a waiter first encounters contention,
+// not a claim that the same thread held the gate throughout the wait.
+static GROWTH_OWNER: AtomicU64 = AtomicU64::new(0);
+static GROWTH_WAIT_BY_OWNER: [[AtomicU64; 3]; 3] =
+    [const { [const { AtomicU64::new(0) }; 3] }; 3];
+static GROWTH_LOG_BUDGET: AtomicU32 = AtomicU32::new(16);
+
+struct GrowthGuard<'a> {
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    tracking: bool,
+    waited: Option<(u64, u64, u32)>,
+}
+
+impl<'a> GrowthGuard<'a> {
+    fn new(guard: std::sync::MutexGuard<'a, ()>, tracking: bool, optional: bool, waited: Option<(u64, u64, u32)>) -> Self {
+        if tracking {
+            // SAFETY: reads the current thread identifier.
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let role = if optional { 2u64 } else { 1u64 };
+            GROWTH_OWNER.store((role << 32) | u64::from(tid), Ordering::Release);
+        }
+        Self { guard: Some(guard), tracking, waited }
+    }
+}
+
+impl Drop for GrowthGuard<'_> {
+    fn drop(&mut self) {
+        if self.tracking { GROWTH_OWNER.store(0, Ordering::Release); }
+        drop(self.guard.take());
+        if let Some((owner, us, waiter)) = self.waited {
+            let role = ((owner >> 32) as usize).min(2);
+            let s = &GROWTH_WAIT_BY_OWNER[role];
+            s[0].fetch_add(1, Ordering::Relaxed);
+            s[1].fetch_add(us, Ordering::Relaxed);
+            s[2].fetch_max(us, Ordering::Relaxed);
+            if us >= 2000 && GROWTH_LOG_BUDGET.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                tracing::info!(initial_owner_role = role, initial_owner_thread = owner as u32,
+                    waiter_thread = waiter, wait_us = us, "heap growth gate contention");
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct GrowthStats {
@@ -331,6 +416,22 @@ fn pre_count(index: usize) {
 /// Cumulative bounded counters, read without the growth or pool locks.
 pub(crate) fn report_upload_growth() {
     search_diag::report();
+    if crate::perf_flags::heap_lock_diag() {
+        GROWTH_LOG_BUDGET.store(16, Ordering::Relaxed);
+        for (role, s) in GROWTH_WAIT_BY_OWNER.iter().enumerate() {
+            let [waits, wait_us, max_wait_us] = s.each_ref().map(|n| n.load(Ordering::Relaxed));
+            if waits != 0 {
+                tracing::info!(initial_owner_role = role, waits, wait_us, max_wait_us,
+                    "heap growth gate owner cumulative");
+            }
+        }
+    }
+    if crate::perf_flags::heap_priority_growth() {
+        let [deferred, mandatory_overlap, redundant_makes, failure_reused] =
+            PRIORITY_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(deferred, mandatory_overlap, redundant_makes, failure_reused,
+            "heap priority growth cumulative");
+    }
     if !crate::perf_flags::heap_v28() { return; }
     let s = &UPLOAD_GROWTH_STATS;
     tracing::info!(
@@ -363,7 +464,7 @@ enum Probe<T> {
 enum GrowthPermit<'a, T> {
     Fit(T),
     Refused,
-    Create(std::sync::MutexGuard<'a, ()>),
+    Create(GrowthGuard<'a>),
 }
 
 /// A slow-path caller rechecks after acquiring the gate. The creator must
@@ -375,20 +476,29 @@ fn singleflight<'a, T>(
     probe: impl FnOnce() -> Probe<T>,
 ) -> GrowthPermit<'a, T> {
     stats.misses.fetch_add(1, Ordering::Relaxed);
+    let tracking = std::ptr::eq(stats, &UPLOAD_GROWTH_STATS) && crate::perf_flags::heap_lock_diag();
+    let mut waited = None;
     let guard = match gate.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             stats.contended.fetch_add(1, Ordering::Relaxed);
+            let owner = if tracking { GROWTH_OWNER.load(Ordering::Acquire) } else { 0 };
             let began = std::time::Instant::now();
             let _diag = crate::stream_diag::Scope::new("heaps.upload_growth_wait");
             let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
             let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             stats.wait_us.fetch_add(us, Ordering::Relaxed);
             stats.max_wait_us.fetch_max(us, Ordering::Relaxed);
+            if tracking {
+                // SAFETY: current thread identifier.
+                let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                waited = Some((owner, us, tid));
+            }
             guard
         }
     };
+    let guard = GrowthGuard::new(guard, tracking, false, waited);
     match probe() {
         Probe::Fit(piece) => {
             stats.recheck_hits.fetch_add(1, Ordering::Relaxed);
@@ -466,7 +576,10 @@ fn precreate_decision(fit: bool, refused: bool, empty: usize, limit: usize, rese
 
 impl Pool {
     fn precreate_decision(&self, len: u64, reserved: bool) -> PrecreateDecision {
-        let fit = self.heaps.iter().flatten().any(|h| h.free.fit(len).is_some());
+        let fast_exists = crate::perf_flags::heap_fast_exists();
+        let fit = self.heaps.iter().flatten().any(|h| {
+            if fast_exists { h.free.has_fit(len) } else { h.free.fit(len).is_some() }
+        });
         let empty = self.heaps.iter().flatten().filter(|h| h.empty()).count();
         precreate_decision(fit, self.refused, empty,
             empty_limit(Kind::Upload as usize, self.keep_extra_empty, false), reserved)
@@ -549,6 +662,7 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
         Probe::Miss => {}
     }
     if kind == Kind::Upload && crate::perf_flags::heap_v28() {
+        let _pending = PendingMandatory::new(&MANDATORY_PENDING, crate::perf_flags::heap_priority_growth());
         match singleflight(
             &UPLOAD_GROWTH,
             &UPLOAD_GROWTH_STATS,
@@ -622,7 +736,38 @@ fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
 
 #[track_caller]
 fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let Some(heap) = make_heap(device, kind) else {
+    let priority = kind == Kind::Upload && crate::perf_flags::heap_priority_growth();
+    if priority && OPTIONAL_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        PRIORITY_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    let created = make_heap(device, kind);
+    // A speculative make may have published capacity during the mandatory
+    // driver call. Reuse it instead of installing an unnecessary heap.
+    if priority {
+        let existing = {
+            let mut pools = upload_measured_pools(true);
+            let pool = &mut pools[Kind::Upload as usize];
+            let choice = choose_piece(pool, len, crate::perf_flags::heap_v29_fast_fit());
+            choice.and_then(|(_, i, at, n)| {
+                let h = pool.heaps[i].as_mut()?;
+                h.free.take(at, n, len);
+                Some((h.heap.clone(), i, at))
+            })
+        };
+        if let Some(piece) = existing {
+            if let Some(heap) = created {
+                PRIORITY_STATS[2].fetch_add(1, Ordering::Relaxed);
+                crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+                COUNT[3].fetch_add(1, Ordering::Relaxed);
+                let _diag = crate::stream_diag::Scope::new("heaps.upload_release_redundant");
+                drop(heap);
+            } else {
+                PRIORITY_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(piece);
+        }
+    }
+    let Some(heap) = created else {
         let mut pools = upload_measured_pools(kind == Kind::Upload);
         let pool = &mut pools[kind as usize];
         if !pool.refused {
@@ -643,6 +788,11 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
 /// optional paths. Only the mandatory caller can set the refusal latch.
 #[track_caller]
 fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+    make_heap_with_origin(device, kind, false)
+}
+
+#[track_caller]
+fn make_heap_with_origin(device: &ID3D12Device, kind: Kind, optional: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -663,6 +813,9 @@ fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = {
         let _diag = (kind == Kind::Upload).then(|| crate::stream_diag::Scope::new("heaps.upload_create_heap"));
+        let _origin = crate::perf_flags::heap_lock_diag().then(|| crate::stream_diag::Scope::new(
+            if optional { "heaps.create_optional" } else { "heaps.create_mandatory" }
+        ));
         let began = crate::perf_flags::heap_search_diag().then(std::time::Instant::now);
         let result = unsafe { device.CreateHeap(&desc, &mut heap) };
         if let Some(began) = began {
@@ -901,11 +1054,23 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         return Err(Failed);
     }
     let len = piece_len(size).ok_or(Failed)?;
-    let Some(_gate) = try_precreate_gate(&UPLOAD_GROWTH) else {
+    let priority = crate::perf_flags::heap_priority_growth();
+    // Keep an independent optional gate until the reservation is completed.
+    let _optional = if priority {
+        let Some(guard) = try_precreate_gate(&OPTIONAL_GROWTH) else {
+            pre_count(PRE_BUSY);
+            return Err(NoFit);
+        };
+        Some(guard)
+    } else { None };
+    if optional_deferred(priority) { return Err(NoFit); }
+    let Some(raw_gate) = try_precreate_gate(&UPLOAD_GROWTH) else {
         pre_count(PRE_BUSY);
         return Err(NoFit);
     };
-    if !precreate_ram_ok(crate::host::available_physical_ram(), true) {
+    let mut gate = Some(GrowthGuard::new(raw_gate, crate::perf_flags::heap_lock_diag(), true, None));
+    if optional_deferred(priority) { return Err(NoFit); }
+    if !priority_ram_ok(crate::host::available_physical_ram(), true, priority) {
         pre_count(PRE_PRESSURE);
         return Err(Failed);
     }
@@ -924,12 +1089,17 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     let mut reservation = PrecreateReservation(true);
     // The table lock may have been contended; sample again just before
     // entering the driver, without holding POOLS.
-    if !precreate_ram_ok(crate::host::available_physical_ram(), true) {
+    if priority { drop(gate.take()); }
+    if !priority_ram_ok(crate::host::available_physical_ram(), true, priority) {
         pre_count(PRE_PRESSURE);
         return Err(Failed);
     }
+    if optional_deferred(priority) { return Err(NoFit); }
+    // No quiet-period delay. A demand arriving after this point can enter
+    // the mandatory gate, but still only one mandatory create is allowed.
+    let _in_flight = PendingMandatory::new(&OPTIONAL_IN_FLIGHT, priority);
     pre_count(PRE_ATTEMPT);
-    let Some(heap) = make_heap(device, Kind::Upload) else {
+    let Some(heap) = make_heap_with_origin(device, Kind::Upload, true) else {
         pre_count(PRE_FAILED);
         return Err(Failed);
     };
@@ -937,7 +1107,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     let result = {
         let mut pools = upload_measured_pools(true);
         let pool = &mut pools[Kind::Upload as usize];
-        if !precreate_ram_ok(available, false) {
+        if !priority_ram_ok(available, false, priority) {
             pre_count(PRE_PRESSURE);
             Err(Failed)
         } else {
@@ -963,7 +1133,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         let _diag = crate::stream_diag::Scope::new("heaps.upload_release_heap");
         drop(heap);
     }
-    // Reservation drops before the growth gate, after driver release.
+    // Reservation drops before the remaining gate(s), after driver release.
     result
 }
 

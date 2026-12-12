@@ -147,6 +147,47 @@ pub(crate) fn heap_search_diag() -> bool {
     })
 }
 
+/// Independent experiments: never silently enable concurrent driver growth.
+#[inline]
+pub(crate) fn heap_priority_growth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && pr_5499_enabled(std::env::var("LARP_HEAP_PRIORITY_GROWTH").ok().as_deref());
+        tracing::info!(on, "Heap bounded priority growth (LARP_HEAP_PRIORITY_GROWTH)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn heap_split_pools() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && pr_5499_enabled(std::env::var("LARP_HEAP_SPLIT_POOLS").ok().as_deref());
+        tracing::info!(on, "Heap independent pool locks (LARP_HEAP_SPLIT_POOLS)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn heap_lock_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_LOCK_DIAG").ok().as_deref());
+        tracing::info!(on, "Heap lock attribution diagnostics (LARP_HEAP_LOCK_DIAG)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn heap_fast_exists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && flag_on(std::env::var_os("LARP_HEAP_FAST_EXISTS").as_deref());
+        tracing::info!(on, "Heap short-circuit existence check (LARP_HEAP_FAST_EXISTS)");
+        on
+    })
+}
+
 /// Optional V2.8 preparation of an upload backing heap on the ahead worker.
 #[inline]
 pub(crate) fn heap_v28_precreate() -> bool {
@@ -211,6 +252,10 @@ mod tests {
         assert_eq!(heap_v28_precreate(), v28 && enabled("LARP_HEAP_V28_PRECREATE"));
         assert_eq!(heap_v29_fast_fit(), v29 && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref()));
         assert_eq!(heap_search_diag(), enabled("LARP_HEAP_SEARCH_DIAG"));
+        assert_eq!(super::heap_priority_growth(), v29 && enabled("LARP_HEAP_PRIORITY_GROWTH"));
+        assert_eq!(super::heap_split_pools(), v29 && enabled("LARP_HEAP_SPLIT_POOLS"));
+        assert_eq!(super::heap_lock_diag(), enabled("LARP_HEAP_LOCK_DIAG"));
+        assert_eq!(super::heap_fast_exists(), v29 && flag_on(std::env::var_os("LARP_HEAP_FAST_EXISTS").as_deref()));
     }
 
     #[test]
