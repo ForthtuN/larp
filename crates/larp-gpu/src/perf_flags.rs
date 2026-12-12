@@ -108,8 +108,30 @@ fn upload_preparation_enabled(v28: bool, v27: Option<&str>) -> bool {
 pub(crate) fn heap_v28() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V28").ok().as_deref());
+        let on = heap_v29() || pr_5499_enabled(std::env::var("LARP_HEAP_V28").ok().as_deref());
         tracing::info!(on, "Heap V2.8 upload coordination experiment (LARP_HEAP_V28)");
+        on
+    })
+}
+
+/// Corrected V2.9: V2.8 retention, precreation and worker semantics.
+/// The only new active allocator policy is exact-equivalent search pruning.
+#[inline]
+pub(crate) fn heap_v29() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V29").ok().as_deref());
+        tracing::info!(on, "Heap V2.9 corrected (LARP_HEAP_V29)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn heap_v29_fast_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref());
+        tracing::info!(on, "Heap V2.9 pruned heap search (LARP_HEAP_V29_FAST_FIT)");
         on
     })
 }
@@ -164,6 +186,19 @@ mod tests {
         assert!(upload_preparation_enabled(true, None));
         assert!(upload_preparation_enabled(true, Some("0")));
         assert!(upload_preparation_enabled(true, Some("1")));
+    }
+
+    #[test]
+    fn corrected_heap_runtime_selection_matches_environment() {
+        use super::{heap_v27, heap_v28, heap_v28_precreate, heap_v29, heap_v29_fast_fit, pr_5499_enabled};
+        let enabled = |name| pr_5499_enabled(std::env::var(name).ok().as_deref());
+        let v29 = enabled("LARP_HEAP_V29");
+        let v28 = v29 || enabled("LARP_HEAP_V28");
+        assert_eq!(heap_v29(), v29);
+        assert_eq!(heap_v28(), v28);
+        assert_eq!(heap_v27(), v28 || enabled("LARP_HEAP_V27"));
+        assert_eq!(heap_v28_precreate(), v28 && enabled("LARP_HEAP_V28_PRECREATE"));
+        assert_eq!(heap_v29_fast_fit(), v29 && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref()));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 name: LarpCity 1.3.1 stable custom Windows
 on:
   push:
-    branches: [v1.3.1-stable-custom, work/heap-v28]
+    branches: [v1.3.1-stable-custom, work/heap-v28, work/heap-v29-corrected]
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,6 +41,8 @@ jobs:
       LARP_HEAP_V27: '0'
       LARP_HEAP_V28: '1'
       LARP_HEAP_V28_PRECREATE: '1'
+      LARP_HEAP_V29: '1'
+      LARP_HEAP_V29_FAST_FIT: '1'
       LARP_FRAME_TIMES: '1'
       LARP_TEXHEAP_COMPACT: '1'
       LARP_TEXHEAP_CACHE_TRIM: '1'
@@ -81,8 +83,20 @@ jobs:
       - run: cargo test --locked -p larp-loader --lib ps5_rumble
       - run: cargo test --locked -p larp-hle --lib modules::gameinput::haptics
       - run: cargo check --locked -p larp --features diagnostics
+      - name: Corrected V2.9 with fast-fit off (V2.8 control)
+        env:
+          LARP_HEAP_V29_FAST_FIT: '0'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib perf_flags::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: V2.8 without optional backing heap preparation
         env:
+          LARP_HEAP_V29: '0'
           LARP_HEAP_V28_PRECREATE: '0'
           LARP_FRAME_TIMES: '0'
         shell: pwsh
@@ -93,6 +107,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: V2.7 paths with V2.8 disabled
         env:
+          LARP_HEAP_V29: '0'
           LARP_HEAP_V27: '1'
           LARP_HEAP_V28: '0'
           LARP_HEAP_V28_PRECREATE: '0'
@@ -105,6 +120,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stable baseline paths with experiments off
         env:
+          LARP_HEAP_V29: '0'
           LARP_HEAP_TUNING: '0'
           LARP_HEAP_V27: '0'
           LARP_HEAP_V28: '0'
