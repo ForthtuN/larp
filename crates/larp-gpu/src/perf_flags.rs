@@ -151,6 +151,17 @@ pub(crate) fn heap_v29_trim() -> bool {
     })
 }
 
+/// Exact-equivalent search pruning. Separately switchable for A/B.
+#[inline]
+pub(crate) fn heap_v29_fast_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref());
+        tracing::info!(on, "Heap V2.9 pruned heap search (LARP_HEAP_V29_FAST_FIT)");
+        on
+    })
+}
+
 /// Record the title's existing measured intervals in bounded log batches.
 #[inline]
 pub(crate) fn frame_times() -> bool {
