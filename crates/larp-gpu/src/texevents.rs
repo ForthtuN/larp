@@ -1212,22 +1212,68 @@ static AHEAD_RECOVERING: AtomicBool = AtomicBool::new(false);
 static AHEAD_V28_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 // Optional precreation: attempts, prepared, NoFit, hard failures, arenas recovered.
 static AHEAD_PRECREATE_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// V2.9: pressure episodes, unknown RAM episodes, pressure poll samples,
+// recoveries, precreation pressure/unknown rejections.
+static AHEAD_V29_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static AHEAD_RAM_BLOCKED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AheadFailure {
     NoFit,
     Hard,
+    RamPressure(u64),
+    RamUnknown(u64),
+}
+
+impl AheadFailure {
+    fn ram_floor(self) -> Option<u64> {
+        match self {
+            Self::RamPressure(floor) | Self::RamUnknown(floor) => Some(floor),
+            _ => None,
+        }
+    }
 }
 
 fn ahead_retry(failure: AheadFailure) -> Duration {
     match failure {
         AheadFailure::NoFit => AHEAD_NOFIT_RETRY,
-        AheadFailure::Hard => AHEAD_RETRY,
+        _ => AHEAD_RETRY,
     }
 }
 
 fn ahead_ram_ok() -> bool {
     crate::host::available_physical_ram().is_some_and(|bytes| bytes >= AHEAD_MIN_RAM)
+}
+
+fn classify_ram(available: Option<u64>, floor: u64, v29: bool) -> Result<(), AheadFailure> {
+    match available {
+        Some(bytes) if bytes >= floor => Ok(()),
+        _ if !v29 => Err(AheadFailure::Hard),
+        Some(_) => Err(AheadFailure::RamPressure(floor)),
+        None => Err(AheadFailure::RamUnknown(floor)),
+    }
+}
+
+fn ahead_ram_guard() -> Result<(), AheadFailure> {
+    classify_ram(crate::host::available_physical_ram(), AHEAD_MIN_RAM, crate::perf_flags::heap_v29())
+}
+
+// Keep genuine allocation/map errors visible even if RAM also drops.
+// Preserve V2.8's original post-call check when V2.9 is disabled.
+fn after_ahead_call<T>(result: Result<T, AheadFailure>, ram: Result<(), AheadFailure>, v29: bool) -> Result<T, AheadFailure> {
+    if v29 && matches!(&result, Err(AheadFailure::Hard | AheadFailure::RamPressure(_) | AheadFailure::RamUnknown(_))) {
+        return result;
+    }
+    ram?;
+    result
+}
+
+fn note_ram_block(failure: AheadFailure) -> Option<u64> {
+    let floor = failure.ram_floor()?;
+    AHEAD_V29_COUNTS[if matches!(failure, AheadFailure::RamUnknown(_)) { 1 } else { 0 }].fetch_add(1, Relaxed);
+    AHEAD_RECOVERING.store(false, Relaxed);
+    AHEAD_RAM_BLOCKED.store(true, std::sync::atomic::Ordering::Release);
+    Some(floor)
 }
 
 fn ahead_worker() {
@@ -1237,7 +1283,22 @@ fn ahead_worker() {
         std::thread::park();
     }
     crate::host::frame_thread();
+    let mut ram_block: Option<u64> = None;
     loop {
+        if let Some(floor) = ram_block {
+            // The producer does not submit requests while blocked. Only
+            // sample available RAM; do not make resources or spin on demand.
+            std::thread::park_timeout(AHEAD_RETRY);
+            AHEAD_V29_COUNTS[2].fetch_add(1, Relaxed);
+            if classify_ram(crate::host::available_physical_ram(), floor, true).is_err() {
+                continue;
+            }
+            ram_block = None;
+            AHEAD_V29_COUNTS[3].fetch_add(1, Relaxed);
+            // Ask on the next real demand, not merely because RAM returned.
+            AHEAD_RECOVERING.store(true, Relaxed);
+            AHEAD_RAM_BLOCKED.store(false, std::sync::atomic::Ordering::Release);
+        }
         let (create, ready) = {
             let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
             (slot.begin(), matches!(slot.slot, AheadSlot::Ready(_)))
@@ -1253,10 +1314,14 @@ fn ahead_worker() {
                         slot.complete(Some(arena), Instant::now());
                     }
                     Err(failure) => {
-                        AHEAD_COUNTS[3].fetch_add(1, Relaxed);
-                        let no_fit = failure == AheadFailure::NoFit;
-                        AHEAD_V28_COUNTS[if no_fit { 0 } else { 1 }].fetch_add(1, Relaxed);
-                        AHEAD_RECOVERING.store(no_fit, Relaxed);
+                        if let Some(floor) = note_ram_block(failure) {
+                            ram_block = Some(floor);
+                        } else {
+                            AHEAD_COUNTS[3].fetch_add(1, Relaxed);
+                            let no_fit = failure == AheadFailure::NoFit;
+                            AHEAD_V28_COUNTS[if no_fit { 0 } else { 1 }].fetch_add(1, Relaxed);
+                            AHEAD_RECOVERING.store(no_fit, Relaxed);
+                        }
                         slot.complete_with_retry(None, Instant::now(), ahead_retry(failure));
                     }
                 }
@@ -1278,13 +1343,21 @@ fn ahead_worker() {
                 AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
                 AHEAD.lock().unwrap_or_else(|e| e.into_inner()).complete(made, Instant::now());
             }
-        } else if ready && !ahead_ram_ok() {
-            let spare = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).discard(Instant::now());
-            if spare.is_some() {
-                AHEAD_COUNTS[4].fetch_add(1, Relaxed);
+        } else if ready {
+            if let Err(failure) = ahead_ram_guard() {
+                let spare = {
+                    let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+                    let spare = slot.discard(Instant::now());
+                    if spare.is_some() {
+                        AHEAD_COUNTS[4].fetch_add(1, Relaxed);
+                        ram_block = note_ram_block(failure);
+                    }
+                    spare
+                };
+                drop(spare);
             }
-            drop(spare);
         }
+        if ram_block.is_some() { continue; }
         // A ready spare is checked even when the game stops streaming.
         // Otherwise the worker sleeps until requested; unpark retains a
         // wakeup that arrives between this check and parking.
@@ -1325,49 +1398,43 @@ fn classify_ahead_error(error: crate::heaps::UploadAheadError) -> AheadFailure {
     match error {
         crate::heaps::UploadAheadError::NoFit => AheadFailure::NoFit,
         crate::heaps::UploadAheadError::Failed => AheadFailure::Hard,
+        crate::heaps::UploadAheadError::RamPressure(floor) => AheadFailure::RamPressure(floor),
+        crate::heaps::UploadAheadError::RamUnknown(floor) => AheadFailure::RamUnknown(floor),
     }
 }
 
-// Unknown RAM, driver/Map failure and pressure after creation remain hard
-// failures. Called only by the single ahead worker while its slot is Creating.
+// Called only by the single ahead worker while its slot is Creating.
 // No resource is allocated or dropped under AHEAD or QUEUE.
 fn make_ahead_v28() -> Result<Arena, AheadFailure> {
-    if !ahead_ram_ok() {
-        return Err(AheadFailure::Hard);
-    }
+    ahead_ram_guard()?;
+    let v29 = crate::perf_flags::heap_v29();
     let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
     let host = crate::host::host().ok_or(AheadFailure::Hard)?;
     let existing = || {
-        let result = host.upload_buffer_ahead_v28(ARENA);
-        // Pressure can change even during a failed driver call.
-        if !ahead_ram_ok() {
-            return Err(AheadFailure::Hard);
-        }
-        result.map_err(classify_ahead_error)
+        let result = host.upload_buffer_ahead_v28(ARENA).map_err(classify_ahead_error);
+        after_ahead_call(result, ahead_ram_guard(), v29)
     };
     let first = existing();
     let (buffer, data) = ahead_with_precreate(
         first,
         crate::perf_flags::heap_v28_precreate(),
         || {
-            if !ahead_ram_ok() {
-                return Err(AheadFailure::Hard);
-            }
+            ahead_ram_guard()?;
             AHEAD_PRECREATE_COUNTS[0].fetch_add(1, Relaxed);
             let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_prepare_heap");
             let result = host.prepare_upload_heap_ahead(ARENA).map_err(classify_ahead_error);
-            let result = if ahead_ram_ok() { result } else { Err(AheadFailure::Hard) };
-            AHEAD_PRECREATE_COUNTS[match result {
-                Ok(()) => 1,
-                Err(AheadFailure::NoFit) => 2,
-                Err(AheadFailure::Hard) => 3,
-            }].fetch_add(1, Relaxed);
+            let result = after_ahead_call(result, ahead_ram_guard(), v29);
+            match result {
+                Ok(()) => { AHEAD_PRECREATE_COUNTS[1].fetch_add(1, Relaxed); }
+                Err(AheadFailure::NoFit) => { AHEAD_PRECREATE_COUNTS[2].fetch_add(1, Relaxed); }
+                Err(AheadFailure::Hard) => { AHEAD_PRECREATE_COUNTS[3].fetch_add(1, Relaxed); }
+                Err(AheadFailure::RamPressure(_)) => { AHEAD_V29_COUNTS[4].fetch_add(1, Relaxed); }
+                Err(AheadFailure::RamUnknown(_)) => { AHEAD_V29_COUNTS[5].fetch_add(1, Relaxed); }
+            }
             result
         },
         || {
-            if !ahead_ram_ok() {
-                return Err(AheadFailure::Hard);
-            }
+            ahead_ram_guard()?;
             let result = existing();
             if result.is_ok() {
                 AHEAD_PRECREATE_COUNTS[4].fetch_add(1, Relaxed);
@@ -1397,6 +1464,16 @@ pub(crate) fn report_upload_ahead() {
                 inline_rechecks_saved = AHEAD_V28_COUNTS[3].load(Relaxed),
                 "texture upload-ahead V2.8 recovery cumulative"
             );
+            if crate::perf_flags::heap_v29() {
+                let [ram_pressure_blocks, ram_query_failures, pressure_polls, ram_recoveries, precreate_pressure, precreate_ram_unknown] =
+                    AHEAD_V29_COUNTS.each_ref().map(|n| n.load(Relaxed));
+                tracing::info!(
+                    ram_pressure_blocks, ram_query_failures, pressure_polls, ram_recoveries,
+                    precreate_pressure, precreate_ram_unknown,
+                    ram_blocked = AHEAD_RAM_BLOCKED.load(Relaxed),
+                    "texture upload-ahead V2.9 RAM protection cumulative"
+                );
+            }
             if crate::perf_flags::heap_v28_precreate() {
                 tracing::info!(
                     attempts = AHEAD_PRECREATE_COUNTS[0].load(Relaxed),
@@ -1414,10 +1491,18 @@ pub(crate) fn report_upload_ahead() {
 // Called only outside QUEUE. Producers never wait for the worker or its
 // slot lock. Exactly one successful request may start the worker.
 fn request_ahead() {
+    if AHEAD_RAM_BLOCKED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     if AHEAD_THREAD.get().is_some_and(Option::is_none) {
         return;
     }
     let requested = AHEAD.try_lock().is_ok_and(|mut slot| {
+        // The producer may have been descheduled after its fast check.
+        // The worker publishes the RAM block under this same slot lock.
+        if AHEAD_RAM_BLOCKED.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         if !slot.request(Instant::now()) {
             return false;
         }
@@ -1447,6 +1532,31 @@ fn request_ahead() {
 #[cfg(test)]
 mod upload_ahead_tests {
     use super::*;
+
+    #[test]
+    fn v29_ram_pressure_is_not_a_driver_error() {
+        let floor = AHEAD_MIN_RAM;
+        assert_eq!(classify_ram(Some(floor), floor, true), Ok(()));
+        assert_eq!(classify_ram(Some(floor - 1), floor, true), Err(AheadFailure::RamPressure(floor)));
+        assert_eq!(classify_ram(None, floor, true), Err(AheadFailure::RamUnknown(floor)));
+        assert_eq!(classify_ram(None, floor, false), Err(AheadFailure::Hard));
+        assert_eq!(classify_ram(Some(floor - 1), floor, false), Err(AheadFailure::Hard));
+        assert_eq!(AheadFailure::RamPressure(floor).ram_floor(), Some(floor));
+        assert_eq!(AheadFailure::RamUnknown(floor).ram_floor(), Some(floor));
+        assert_eq!(AheadFailure::Hard.ram_floor(), None);
+        assert_eq!(ahead_retry(AheadFailure::RamPressure(floor)), AHEAD_RETRY);
+    }
+
+    #[test]
+    fn post_call_pressure_preserves_driver_failure_and_drops_success() {
+        let pressure = Err(AheadFailure::RamPressure(AHEAD_MIN_RAM));
+        assert_eq!(after_ahead_call(Ok(7), pressure, true), pressure.map(|()| 7));
+        assert_eq!(after_ahead_call::<u32>(Err(AheadFailure::Hard), pressure, true), Err(AheadFailure::Hard));
+        assert_eq!(after_ahead_call::<u32>(Err(AheadFailure::NoFit), pressure, true), pressure.map(|()| 7));
+        let higher = AheadFailure::RamPressure(AHEAD_MIN_RAM + (128 << 20));
+        assert_eq!(after_ahead_call::<u32>(Err(higher), Ok(()), true), Err(higher));
+        assert_eq!(after_ahead_call::<u32>(Err(AheadFailure::Hard), pressure, false), pressure.map(|()| 7));
+    }
 
     #[test]
     fn only_one_requested_creating_or_ready_slot() {
