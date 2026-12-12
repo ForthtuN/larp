@@ -1003,6 +1003,7 @@ impl Feed {
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_exact_spans_into(&mut writes, &mut blocks);
         let v5 = crate::cpuflow::v5_feed();
+        if v5 { crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::V5FeedFlush, 1); }
         let wc_threshold = if v5 { crate::cpuflow::v5_wc_threshold() } else { 0 };
         let mut sorted_group = None;
         for block in &blocks {
@@ -1030,6 +1031,7 @@ impl Feed {
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
                     if diag { self.sample_counts.linear.note(block_len as u64, 0, 1); }
                 } else if wc_fallback_on(wc_threshold, group.len()) {
+                    crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::V5FeedWc, 1);
                     assemble_exact_nonoverlap(block, group, self.scratch.as_slice(), &mut self.block_buf);
                     // SAFETY: assembly initialized the entire exact span; the
                     // staging piece is disjoint and at least block_len bytes.

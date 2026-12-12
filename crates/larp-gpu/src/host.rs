@@ -1035,7 +1035,12 @@ fn copy_runs_core_mode(n: usize, get: impl Fn(usize) -> (usize, u64, u64), repac
                 // submission; move only these writes into the first run to
                 // allow contiguous source/destination joins across old splits.
                 // Zero-sized writes keep the original run sequence.
-                if repack && !any_zero { runs[0].push(i); }
+                if repack && !any_zero {
+                    if runs.len() > 1 {
+                        crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::V5CopyRepacked, 1);
+                    }
+                    runs[0].push(i);
+                }
                 else { runs.last_mut().unwrap().push(i); }
                 continue;
             }
@@ -9927,6 +9932,7 @@ impl Host {
         let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyList, 1);
         let finished = FINISHED.load(Ordering::Acquire);
         let fast = crate::cpuflow::v5_copy();
+        if fast { crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::V5CopyList, 1); }
         let mut dropped_leases = if fast {
             COPY_RELEASE_SCRATCH.try_with(|v| std::mem::take(&mut *v.borrow_mut())).unwrap_or_default()
         } else { Vec::new() };

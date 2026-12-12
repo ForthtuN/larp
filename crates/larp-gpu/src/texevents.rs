@@ -658,7 +658,9 @@ impl Hosted {
                 .then(|| crate::stream_diag::Scope::new("texevents.hosted_read_drain"));
             let slot_wait = (matches!(by, Maker::Slot) && crate::cpuflow::locks::enabled())
                 .then(|| crate::stream_diag::Scope::new("texevents.hosted_read_slot_wait"));
+            let observed = self.made_owner.wait(crate::cpuflow::locks::Kind::HostedSlotRead);
             let guard = self.made.read().unwrap_or_else(|e| e.into_inner());
+            observed.read_acquired();
             drop(slot_wait);
             if let Some(opt) = guard.as_ref() {
                 return opt.as_ref().map(|m| m.resource.clone());

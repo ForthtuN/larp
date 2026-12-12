@@ -699,6 +699,7 @@ fn free(m: &mut Mips, handle: u64) -> Option<Record> {
     // Inclusive: registry removal and, without V5, record destruction.
     let _scope = crate::stream_diag::Scope::new("mips.free_record");
     let released = if crate::cpuflow::v5_mips() {
+        crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::V5MipsDetached, u64::from(slot.record.is_some()));
         slot.record.take()
     } else {
         slot.record = None;
@@ -1000,6 +1001,7 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
     if crate::cpuflow::v5_mips() {
+        crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::V5MipsCover, 1);
         return cover_no_scratch(landed, from, to);
     }
     cover_legacy(landed, from, to)

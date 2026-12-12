@@ -123,7 +123,8 @@ fn v5_flags() -> &'static V5Flags {
             std::env::var("LARP_CPUFLOW_V5_FEED").ok().as_deref(),
             std::env::var("LARP_CPUFLOW_V5_WC_THRESHOLD").ok().as_deref(),
         ]);
-        tracing::info!(enabled = f.enabled, copy = f.copy, mips = f.mips, mirror = f.mirror, feed = f.feed,
+        tracing::info!(enabled = f.enabled, copy = f.copy, mips = f.mips, mirror_requested = f.mirror,
+            mirror_optimization_implemented = false, feed = f.feed,
             wc_threshold = f.wc_threshold, "CPUFlow V5 requested group flags (independent of V2-V4)");
         f
     })
@@ -142,8 +143,6 @@ pub(crate) fn v5_copy_repack() -> bool {
 }
 #[inline]
 pub(crate) fn v5_mips() -> bool { v5_flags().mips }
-#[inline]
-pub(crate) fn v5_mirror() -> bool { v5_flags().mirror }
 #[inline]
 pub(crate) fn v5_feed() -> bool { v5_flags().feed }
 #[inline]

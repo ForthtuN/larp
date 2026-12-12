@@ -63,7 +63,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Heap V2.8 compatibility with CPUFlow off, base, advanced, V2, V3 and V4
+      - name: Heap V2.8 compatibility with CPUFlow off, base, advanced, V2, V3, V4 and V5
         if: github.ref == 'refs/heads/work/cpuflow-heap-compat'
         env:
           LARP_HEAP_TUNING: '1'
@@ -78,12 +78,13 @@ jobs:
           LARP_PERF_5499: '1'
         shell: pwsh
         run: |
-          foreach ($mode in @('off', 'base', 'advanced', 'v2', 'v3', 'v4')) {
+          foreach ($mode in @('off', 'base', 'advanced', 'v2', 'v3', 'v4', 'v5')) {
             $env:LARP_CPUFLOW = if ($mode -eq 'off') { '0' } else { '1' }
-            $env:LARP_CPUFLOW_ADVANCED = if ($mode -in @('advanced', 'v2', 'v3', 'v4')) { '1' } else { '0' }
+            $env:LARP_CPUFLOW_ADVANCED = if ($mode -in @('advanced', 'v2', 'v3', 'v4', 'v5')) { '1' } else { '0' }
             $env:LARP_CPUFLOW_V2 = if ($mode -eq 'v2') { '1' } else { '0' }
             $env:LARP_CPUFLOW_V3 = if ($mode -eq 'v3') { '1' } else { '0' }
             $env:LARP_CPUFLOW_V4 = if ($mode -eq 'v4') { '1' } else { '0' }
+            $env:LARP_CPUFLOW_V5 = if ($mode -eq 'v5') { '1' } else { '0' }
             cargo test --locked -p larp-gpu --lib texevents
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo test --locked -p larp-gpu --lib heaps::tests
@@ -148,18 +149,67 @@ jobs:
       - name: Check diagnostics feature build
         run: cargo check --locked -p larp --features diagnostics
 
+      - name: V5 independent group and byte-parity regression tests
+        env:
+          LARP_HEAP_TUNING: '1'
+          LARP_HEAP_V27: '1'
+          LARP_HEAP_V28: '1'
+          LARP_HEAP_V28_PRECREATE: '1'
+          LARP_PERF_5496: '1'
+          LARP_PERF_5498: '1'
+          LARP_CPUFLOW: '1'
+          LARP_CPUFLOW_ADVANCED: '1'
+          LARP_CPUFLOW_V2: '0'
+          LARP_CPUFLOW_V3: '0'
+          LARP_CPUFLOW_V4: '0'
+          LARP_CPUFLOW_V5: '1'
+        shell: pwsh
+        run: |
+          foreach ($group in @('COPY', 'MIPS', 'FEED', 'ALL')) {
+            foreach ($flag in @('COPY', 'MIPS', 'FEED', 'MIRROR')) {
+              Set-Item "env:LARP_CPUFLOW_V5_$flag" $(if ($group -eq 'ALL' -or $flag -eq $group) { '1' } else { '0' })
+            }
+            $env:LARP_CPUFLOW_V5_COPY_REPACK = '1'
+            $env:LARP_CPUFLOW_V5_WC_THRESHOLD = '8'
+            $filters = switch ($group) {
+              'COPY' { @('copy_runs', 'copy_stream') }
+              'MIPS' { @('cover_tests', 'mip_seen_index_tests') }
+              'FEED' { @('heapfeed') }
+              'ALL' { @('cpuflow', 'copy_runs', 'copy_stream', 'cover_tests', 'heapfeed', 'texevents', 'scratch_vram_budget_tests') }
+            }
+            foreach ($filter in $filters) {
+              cargo test --locked -p larp-gpu --lib $filter -- --test-threads=1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          foreach ($wc in @('0', '4', '8', '16', '32')) {
+            $env:LARP_CPUFLOW_V5_WC_THRESHOLD = $wc
+            cargo test --locked -p larp-gpu --lib cpuflow_v5 -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo test --locked -p larp-gpu --lib --features diagnostics heapfeed -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test sampled thread diagnostics and stall retention
         env:
           LARP_CPUFLOW_SAMPLE_DIAG: '1'
+          LARP_CPUFLOW_LOCK_DIAG: '1'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib cpuflow::sample::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib stream_diag::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib cpuflow::locks::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Measure sampled diagnostic overhead in release (paired ABBA)
         run: cargo test --locked --release -p larp-gpu --lib cpuflow::sample::tests::sampled_diag_overhead -- --ignored --nocapture --test-threads=1
+
+      - name: Measure diagnostic contention with 1, 8 and 16 threads
+        env:
+          LARP_CPUFLOW_SAMPLE_DIAG: '1'
+        run: cargo test --locked --release -p larp-gpu --lib cpuflow::sample::tests::sampled_diag_contention -- --ignored --nocapture --test-threads=1
 
       - name: Build integration release binary
         if: github.ref == 'refs/heads/work/cpuflow-heap-compat'

@@ -36,14 +36,17 @@ pub(crate) enum Counter {
     HoldKeepReleased, HoldKeepNew, HoldMake, SrvCreated, MirrorReuse,
     CopyListHit, CopyListMiss, CopyListScanned, CopyListLeases, CopySortedSkip,
     CopySorted, CopyRequested, CopyEmitted,
+    V5CopyList, V5CopyRepacked, V5MipsCover, V5MipsDetached, V5FeedFlush, V5FeedWc,
 }
 impl Counter {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 25] = [
         Self::HoldNotPlaced, Self::HoldNoHeld, Self::HoldMissing, Self::HoldWrongKey,
         Self::HoldDue, Self::HoldKeepFast, Self::HoldKeepReleased, Self::HoldKeepNew,
         Self::HoldMake, Self::SrvCreated, Self::MirrorReuse, Self::CopyListHit,
         Self::CopyListMiss, Self::CopyListScanned, Self::CopyListLeases,
         Self::CopySortedSkip, Self::CopySorted, Self::CopyRequested, Self::CopyEmitted,
+        Self::V5CopyList, Self::V5CopyRepacked, Self::V5MipsCover, Self::V5MipsDetached,
+        Self::V5FeedFlush, Self::V5FeedWc,
     ];
 }
 const N: usize = Counter::ALL.len();
@@ -71,7 +74,7 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_CPUFLOW_LOCK_DIAG").is_some_and(|s| s == "1"))
 }
 #[inline]
-pub(super) fn in_lock() -> bool { DEPTH.try_with(|d| d.get() != 0).unwrap_or(false) }
+pub(crate) fn in_lock() -> bool { DEPTH.try_with(|d| d.get() != 0).unwrap_or(false) }
 fn tid() -> u64 { TID.try_with(|v| u64::from(*v)).unwrap_or(0) }
 fn now_us() -> u64 {
     crate::stream_diag::clock_us()
