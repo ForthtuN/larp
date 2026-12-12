@@ -3047,6 +3047,312 @@ mod tests {
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
     }
 
+
+    // CPU-only benchmark. Mock one completed upload arena per submission;
+    // production's actual coalescer, scratch growth, queue merge predicate
+    // and piece retirement iterator are exercised, not D3D12/COM or a GPU.
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn perflab_feed() {
+        use std::hint::black_box;
+        use std::mem::size_of;
+        use std::time::Instant;
+
+        #[derive(Clone, Copy)]
+        struct MockCopy {
+            at: u64,
+            offset: u64,
+            len: u64,
+            pieces: u32,
+        }
+
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct Metrics {
+            copies: usize,
+            bytes: usize,
+            cuts: usize,
+            scratch_bytes: usize,
+            metadata_bytes: usize,
+            staging_bytes: usize,
+            flushes: usize,
+        }
+
+        struct Fixture {
+            destinations: Vec<usize>,
+            payload: Vec<u8>,
+            len: usize,
+            extent: usize,
+        }
+
+        impl Fixture {
+            fn new(pattern: &str, count: usize) -> Self {
+                let len = match pattern {
+                    "overlap" => 96,
+                    "scratch_cap" => 768,
+                    _ => 64,
+                };
+                let destinations: Vec<_> = (0..count)
+                    .map(|i| match pattern {
+                        "adjacent" | "scratch_cap" => i * len,
+                        "overlap" => i * 32,
+                        "interleaved" => (i / 2) * len + (i % 2) * (count.div_ceil(2) * len + 256),
+                        "sparse" => i * (len + 64),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let extent = destinations.iter().copied().max().unwrap() + len + 64;
+                let payload = (0..count * len)
+                    .map(|i| {
+                        // Different chronological snapshots even when the addresses overlap.
+                        let v = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        ((v ^ (v >> 31) ^ (v >> 47)) >> 17) as u8
+                    })
+                    .collect();
+                Self { destinations, payload, len, extent }
+            }
+
+            fn bytes(&self, i: usize) -> &[u8] {
+                &self.payload[i * self.len..(i + 1) * self.len]
+            }
+        }
+
+        struct Sink {
+            pending: Vec<SmallWrite>,
+            blocks: Vec<CoalescedBlock>,
+            scratch: Vec<u8>,
+            block_buf: Vec<u8>,
+            staging: Vec<u8>,
+            used: usize,
+            queue: Vec<MockCopy>,
+            metrics: Metrics,
+        }
+
+        impl Sink {
+            fn new(batch: usize, len: usize) -> Self {
+                // All cases fit within one production 16 MiB arena. Coalescing
+                // only decreases logical bytes; each piece in these cases is
+                // 16-byte aligned, including split windows and overlap unions.
+                let capacity = batch * len.next_multiple_of(16);
+                assert!(capacity <= 16 << 20);
+                Self {
+                    pending: Vec::new(),
+                    blocks: Vec::new(),
+                    scratch: Vec::new(),
+                    block_buf: Vec::new(),
+                    staging: vec![0; capacity],
+                    used: 0,
+                    queue: Vec::new(),
+                    metrics: Metrics::default(),
+                }
+            }
+
+            fn cut(&mut self, len: usize) -> usize {
+                let offset = self.used;
+                self.used += len.next_multiple_of(16);
+                assert!(self.used <= self.staging.len());
+                self.metrics.cuts += 1;
+                offset
+            }
+
+            fn push(&mut self, at: u64, offset: usize, len: usize) {
+                let (offset, len) = (offset as u64, len as u64);
+                // Both arms retain the preexisting contiguous staging merge.
+                if let Some(prev) = self.queue.last_mut()
+                    && let Some(merged) = can_coalesce_span(
+                        Some(0), prev.offset, prev.at, prev.len, prev.pieces,
+                        Some(0), offset, at, len,
+                    )
+                {
+                    prev.len = merged;
+                    prev.pieces += 1;
+                } else {
+                    self.queue.push(MockCopy { at, offset, len, pieces: 1 });
+                }
+            }
+
+            fn flush(&mut self) {
+                if self.pending.is_empty() {
+                    return;
+                }
+                self.metrics.flushes += 1;
+                coalesce_exact_spans_into(&mut self.pending, &mut self.blocks);
+                for i in 0..self.blocks.len() {
+                    let block = self.blocks[i];
+                    let len = (block.end - block.start) as usize;
+                    let offset = self.cut(len);
+                    let group = &mut self.pending[block.first..block.first + block.count];
+                    let target = &mut self.staging[offset..offset + len];
+                    if block.has_overlap {
+                        assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |_, _| {
+                            panic!("exact coalescer emitted an unannounced gap");
+                        });
+                        target.copy_from_slice(&self.block_buf);
+                    } else {
+                        // Same non-overlap streaming algorithm as Feed::flush_pending.
+                        let mut cursor = block.start;
+                        for w in group.iter() {
+                            assert_eq!(w.at, cursor);
+                            let dst = (w.at - block.start) as usize;
+                            let src = w.scratch_off as usize;
+                            let n = w.len as usize;
+                            target[dst..dst + n].copy_from_slice(&self.scratch[src..src + n]);
+                            cursor = w.at + u64::from(w.len);
+                        }
+                        assert_eq!(cursor, block.end);
+                    }
+                    self.push(block.start, offset, len);
+                }
+                assert!(self.scratch.len() <= SCRATCH_CAP);
+                assert!(self.scratch.capacity() <= SCRATCH_CAP);
+                assert!(self.pending.len() <= MAX_PENDING_WRITES);
+                assert!(self.block_buf.capacity() <= MAX_SPAN_BYTES as usize);
+                self.metrics.scratch_bytes = self.metrics.scratch_bytes.max(
+                    self.scratch.capacity() + self.block_buf.capacity(),
+                );
+                self.metrics.metadata_bytes = self.metrics.metadata_bytes.max(
+                    self.pending.capacity() * size_of::<SmallWrite>()
+                        + self.blocks.capacity() * size_of::<CoalescedBlock>(),
+                );
+                self.pending.clear();
+                self.blocks.clear();
+                self.scratch.clear();
+                if self.pending.capacity() > MAX_PENDING_WRITES {
+                    self.pending.shrink_to(MAX_PENDING_WRITES);
+                }
+                if self.blocks.capacity() > MAX_PENDING_WRITES {
+                    self.blocks.shrink_to(MAX_PENDING_WRITES);
+                }
+            }
+
+            fn announce(&mut self, at: usize, payload: &[u8], candidate: bool) {
+                let len = payload.len();
+                if candidate {
+                    assert!(len <= SMALL_MAX);
+                    if pending_over_cap(self.pending.len(), self.scratch.len(), len) {
+                        self.flush();
+                    }
+                    let src = self.scratch.len();
+                    resize_bounded_bytes(&mut self.scratch, src + len, SCRATCH_CAP);
+                    self.scratch[src..].copy_from_slice(payload);
+                    self.pending.push(SmallWrite {
+                        at: at as u64, scratch_off: src as u32, len: len as u32,
+                    });
+                } else {
+                    let offset = self.cut(len);
+                    self.staging[offset..offset + len].copy_from_slice(payload);
+                    self.push(at as u64, offset, len);
+                }
+            }
+
+            fn run(&mut self, fixture: &Fixture, batch: usize, candidate: bool, verify: bool) -> Metrics {
+                self.metrics = Metrics::default();
+                // Reference and mock GPU replay are outside benchmark timing
+                // (verify is false for measured samples).
+                let mut reference = verify.then(|| vec![0xA5; fixture.extent]);
+                let mut result = verify.then(|| vec![0xA5; fixture.extent]);
+                let mut touched = verify.then(|| vec![false; fixture.extent]);
+                let count = fixture.destinations.len();
+                for first in (0..count).step_by(batch) {
+                    let end = (first + batch).min(count);
+                    let cuts_before = self.metrics.cuts;
+                    for i in first..end {
+                        let at = fixture.destinations[i];
+                        let payload = fixture.bytes(i);
+                        self.announce(at, payload, candidate);
+                        if let Some(reference) = reference.as_mut() {
+                            reference[at..at + payload.len()].copy_from_slice(payload);
+                            touched.as_mut().unwrap()[at..at + payload.len()].fill(true);
+                        }
+                    }
+                    self.flush();
+                    self.metrics.staging_bytes = self.metrics.staging_bytes.max(self.used);
+                    let queue = std::mem::take(&mut self.queue);
+                    self.metrics.copies += queue.len();
+                    let mut taken = 0;
+                    take_queued_pieces(&queue, |q| (Some(0), q.pieces), |_| {
+                        // Opaque mock retirement callback (one invocation per cut).
+                        black_box(());
+                        taken += 1;
+                    });
+                    assert_eq!(taken, self.metrics.cuts - cuts_before);
+                    for q in &queue {
+                        let at = q.at as usize;
+                        let len = q.len as usize;
+                        let offset = q.offset as usize;
+                        self.metrics.bytes += len;
+                        if let Some(result) = result.as_mut() {
+                            assert!(touched.as_ref().unwrap()[at..at + len].iter().all(|&b| b));
+                            result[at..at + len].copy_from_slice(&self.staging[offset..offset + len]);
+                        }
+                    }
+                    if let Some(reference) = reference.as_ref() {
+                        assert_eq!(result.as_ref().unwrap(), reference, "batch at {first}");
+                        for i in first..end {
+                            let at = fixture.destinations[i];
+                            touched.as_mut().unwrap()[at..at + fixture.len].fill(false);
+                        }
+                    }
+                    black_box(&self.staging[..self.used]);
+                    black_box(&queue);
+                    self.used = 0;
+                }
+                std::mem::take(&mut self.metrics)
+            }
+        }
+
+        for count in [6_000, 13_400] {
+            for pattern in ["adjacent", "overlap", "interleaved", "sparse", "scratch_cap"] {
+                let fixture = Fixture::new(pattern, count);
+                for batch in [128, 2048, count] {
+                    if pattern == "scratch_cap" && batch != count {
+                        continue; // Only the full batch exercises the payload cap.
+                    }
+                    let case = format!("feed_mock_{pattern}_{count}_batch_{batch}");
+                    let mut arms = [Sink::new(batch, fixture.len), Sink::new(batch, fixture.len)];
+                    let baseline = arms[0].run(&fixture, batch, false, true);
+                    let candidate = arms[1].run(&fixture, batch, true, true);
+                    assert_eq!(baseline.bytes, count * fixture.len);
+                    assert!(candidate.bytes <= baseline.bytes);
+                    assert!(candidate.copies <= baseline.copies);
+                    assert_eq!(baseline.scratch_bytes, 0);
+                    if pattern == "sparse" {
+                        assert_eq!(candidate.copies, count);
+                        assert_eq!(candidate.bytes, baseline.bytes);
+                    }
+                    if pattern == "scratch_cap" {
+                        assert!(candidate.flushes >= 2);
+                        assert_eq!(candidate.scratch_bytes, SCRATCH_CAP);
+                    }
+
+                    // Warm each arm independently, retaining its reusable buffers.
+                    for (i, arm) in arms.iter_mut().enumerate() {
+                        black_box(arm.run(&fixture, batch, i != 0, false));
+                    }
+                    let mut samples = [0; 2];
+                    for _ in 0..4 {
+                        for i in [0, 1, 1, 0] {
+                            let start = Instant::now();
+                            let metrics = black_box(arms[i].run(black_box(&fixture), batch, i != 0, false));
+                            let ns = start.elapsed().as_nanos();
+                            let expected = if i == 0 { &baseline } else { &candidate };
+                            assert_eq!(metrics.copies, expected.copies);
+                            assert_eq!(metrics.bytes, expected.bytes);
+                            assert_eq!(metrics.cuts, expected.cuts);
+                            let arm = if i == 0 { "baseline" } else { "candidate" };
+                            let sample = samples[i];
+                            samples[i] += 1;
+                            println!(
+                                "PERFLAB {{\"case\":\"{case}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"copies\":{},\"bytes\":{},\"scratch_bytes\":{},\"metadata_bytes\":{},\"staging_bytes\":{},\"cuts\":{},\"flushes\":{}}}",
+                                metrics.copies, metrics.bytes, metrics.scratch_bytes, metrics.metadata_bytes,
+                                metrics.staging_bytes, metrics.cuts, metrics.flushes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "manual release benchmark"]
     fn benchmark_heapfeed_outside_and_coalesce() {
