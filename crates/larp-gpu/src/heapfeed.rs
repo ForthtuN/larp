@@ -232,57 +232,66 @@ fn coalesce_on() -> bool {
 }
 
 /// Conservative submission-local predictor. Probe 32 small successful
-/// direct snapshots, then freeze the decision until the next drain.
+/// direct snapshots. Once buffering, stop after eight consecutive weak
+/// overlaps and stay direct until a successful drain.
 /// Adjacent/disjoint ranges cannot count as overlap, and a tiny overlap
 /// must not trigger buffering of mostly independent data.
 struct OverlapPredictor {
     previous: Option<(u64, u64)>,
     seen: u8,
     hits: u8,
+    misses: u8,
 }
 
 impl OverlapPredictor {
     const PROBE: u8 = 32;
     const HITS: u8 = 24;
+    const EXIT_MISSES: u8 = 8;
 
     const fn new() -> Self {
-        Self { previous: None, seen: 0, hits: 0 }
+        Self { previous: None, seen: 0, hits: 0, misses: 0 }
     }
 
     #[inline]
     fn buffering(&self) -> bool {
-        self.seen == Self::PROBE && self.hits >= Self::HITS
+        self.seen == Self::PROBE && self.hits >= Self::HITS && self.misses < Self::EXIT_MISSES
     }
 
-    /// Only call after a successful direct snapshot, never on a failed cut.
+    /// Call after each successful snapshot, never on a failed cut.
     #[inline]
     fn observe(&mut self, at: u64, len: usize) {
-        if self.seen == Self::PROBE {
+        let probing = self.seen < Self::PROBE;
+        if !probing && !self.buffering() {
             return;
         }
         if len == 0 || len > SMALL_MAX {
             self.previous = None;
+            if !probing {
+                self.misses += 1;
+            }
             return;
         }
         let end = at + len as u64;
-        if let Some((a, b)) = self.previous {
+        let substantial = self.previous.is_some_and(|(a, b)| {
             let overlap = end.min(b).saturating_sub(at.max(a));
             let threshold = ((b - a).max(len as u64) + 3) / 4;
-            if overlap >= threshold {
-                self.hits += 1;
-            }
-        }
+            overlap >= threshold
+        });
         self.previous = Some((at, end));
-        self.seen += 1;
+        if probing {
+            self.hits += u8::from(substantial);
+            self.seen += 1;
+        } else if substantial {
+            self.misses = 0;
+        } else {
+            self.misses += 1;
+        }
     }
 
     fn finish_submission(&mut self, pending: bool) {
-        // A failed flush must retain its old buffered path until its
-        // remaining snapshots can be emitted in chronological order.
-        if pending {
-            self.seen = Self::PROBE;
-            self.hits = Self::HITS;
-        } else {
+        // A failed drain preserves the decision (including an exit).
+        // Remaining snapshots are still protected by pending_conflicts.
+        if !pending {
             *self = Self::new();
         }
     }
@@ -964,9 +973,13 @@ impl Feed {
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
+            if adaptive {
+                self.overlap_predictor.observe(at, byte_len);
+            }
             return Ok(());
         }
-        // A direct large write must follow older overlapping snapshots.
+        // A direct write (large or after adaptive exit) must follow older
+        // overlapping snapshots, even after a failed partial drain.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
         if !self.pending_small.is_empty()
@@ -2485,7 +2498,7 @@ mod coalesce_tests {
                 p.observe(u64::from(i) * stride, 2048);
             }
             assert_eq!(p.buffering(), expected, "stride {stride}");
-            // Once classified, keep the same path for this submission.
+            // A single weak overlap cannot switch the mode.
             p.observe(1 << 30, 2048);
             assert_eq!(p.buffering(), expected);
             p.finish_submission(false);
@@ -2509,10 +2522,90 @@ mod coalesce_tests {
         }
         assert!(!p.buffering(), "large writes break probe continuity");
         p.finish_submission(true);
-        assert!(p.buffering(), "failed drain retains buffered mode");
+        assert!(!p.buffering(), "failed drain must not enable buffering");
         p.finish_submission(false);
         assert!(!p.buffering());
         assert!(std::mem::size_of::<OverlapPredictor>() <= 32);
+    }
+
+    #[test]
+    fn adaptive_exit_is_sticky_and_survives_failed_drain() {
+        let mut p = OverlapPredictor::new();
+        for i in 0..32 {
+            p.observe(i * 1024, 2048);
+        }
+        assert!(p.buffering());
+        for i in 0..7 {
+            p.observe(1_000_000 + i * 8192, 2048);
+            assert!(p.buffering());
+        }
+        // A hit interrupts the miss streak; a failed drain does not.
+        p.observe(1_000_000 + 6 * 8192 + 1024, 2048);
+        assert_eq!(p.misses, 0);
+        for i in 0..8 {
+            p.observe(2_000_000 + i * 8192, 2048);
+            if i == 6 {
+                p.finish_submission(true);
+                assert!(p.buffering());
+                assert_eq!(p.misses, 7);
+            }
+        }
+        assert!(!p.buffering());
+        assert_eq!(p.misses, 8);
+        p.finish_submission(true);
+        for _ in 0..64 {
+            p.observe(0, 2048);
+        }
+        assert!(!p.buffering(), "failed drain or late overlap must not re-enable");
+        p.finish_submission(false);
+        assert_eq!(p.seen, 0);
+        assert_eq!(p.misses, 0);
+        for _ in 0..32 {
+            p.observe(0, 2048);
+        }
+        assert!(p.buffering());
+    }
+
+    #[test]
+    fn adaptive_exit_conflicting_direct_write_after_partial_flush() {
+        let mut p = OverlapPredictor::new();
+        for i in 0..32 {
+            p.observe(i * 1024, 2048);
+        }
+        let mut pending = Vec::new();
+        let mut scratch = SnapshotScratch::new();
+        // The first overlap block is emitted, then staging allocation
+        // fails on the first of eight disjoint remaining blocks.
+        for (i, at) in [31 * 1024, 32 * 1024, 100_000, 110_000, 120_000,
+                       130_000, 140_000, 150_000, 160_000, 170_000].into_iter().enumerate() {
+            assert!(p.buffering());
+            let scratch_off = scratch.len() as u32;
+            scratch.append(2048).fill(i as u8 + 1);
+            pending.push(SmallWrite { at, scratch_off, len: 2048 });
+            p.observe(at, 2048);
+        }
+        assert!(!p.buffering());
+        let mut blocks = Vec::new();
+        coalesce_exact_spans_into(&mut pending, &mut blocks);
+        let unflushed = blocks[1];
+        retain_unflushed_exact_writes(&mut pending, unflushed.first, unflushed.start);
+        scratch.compact(&mut pending);
+        p.finish_submission(true);
+        assert!(!p.buffering());
+        assert_eq!(scratch.len(), 8 * 2048);
+        assert_eq!(scratch.as_slice()[0], 3);
+        assert!(!pending_conflicts(&pending, 100_000, 172_048, 200_000, 202_048, 0));
+        assert!(pending_conflicts(&pending, 100_000, 172_048, 110_000, 112_048, 0));
+        // Existing queue() flushes these older snapshots before it can
+        // capture that conflicting direct write. A successful partial
+        // flush does not start a fresh predictor.
+        pending.clear();
+        scratch.clear();
+        p.observe(110_000, 2048);
+        assert!(!p.buffering());
+        assert!(scratch.as_slice().is_empty());
+        p.finish_submission(false);
+        assert_eq!(p.seen, 0);
     }
 
     #[test]
@@ -3351,7 +3444,7 @@ mod tests {
         }
 
         impl Fixture {
-            fn new(pattern: &str, count: usize, write_size: Option<usize>) -> Self {
+            fn new(pattern: &str, count: usize, write_size: Option<usize>, batch: usize) -> Self {
                 let len = write_size.unwrap_or(match pattern {
                     "overlap" => 96,
                     "scratch_cap" => 768,
@@ -3365,6 +3458,19 @@ mod tests {
                         "overlap" => i * overlap_stride,
                         "interleaved" => (i / 2) * len + (i % 2) * (count.div_ceil(2) * len + 256),
                         "sparse" => i * (len + 64),
+                        "overlap_then_sparse" | "overlap_then_conflict" => {
+                            let j = i % batch;
+                            let base = (i - j) * (len + 64);
+                            if j < 64 {
+                                base + j * overlap_stride
+                            } else if pattern == "overlap_then_conflict" && j == 72 {
+                                // First direct write after eight misses
+                                // conflicts with an older buffered snapshot.
+                                base + 40 * overlap_stride
+                            } else {
+                                base + j * (len + 64)
+                            }
+                        }
                         _ => unreachable!(),
                     })
                     .collect();
@@ -3392,6 +3498,8 @@ mod tests {
             reuse_scratch: bool,
             adaptive: bool,
             predictor: OverlapPredictor,
+            pending_min_at: u64,
+            pending_max_end: u64,
             pending: Vec<SmallWrite>,
             blocks: Vec<CoalescedBlock>,
             scratch: SnapshotScratch,
@@ -3414,6 +3522,8 @@ mod tests {
                     reuse_scratch,
                     adaptive: false,
                     predictor: OverlapPredictor::new(),
+                    pending_min_at: u64::MAX,
+                    pending_max_end: 0,
                     pending: Vec::new(),
                     blocks: Vec::new(),
                     scratch: SnapshotScratch::new(),
@@ -3495,6 +3605,8 @@ mod tests {
                         + self.blocks.capacity() * size_of::<CoalescedBlock>(),
                 );
                 self.pending.clear();
+                self.pending_min_at = u64::MAX;
+                self.pending_max_end = 0;
                 self.blocks.clear();
                 self.scratch.clear();
                 if !self.reuse_scratch {
@@ -3525,13 +3637,21 @@ mod tests {
                     self.pending.push(SmallWrite {
                         at: at as u64, scratch_off: src as u32, len: len as u32,
                     });
+                    self.pending_min_at = self.pending_min_at.min(at as u64);
+                    self.pending_max_end = self.pending_max_end.max((at + len) as u64);
                 } else {
+                    if !self.pending.is_empty() && pending_conflicts(
+                        &self.pending, self.pending_min_at, self.pending_max_end,
+                        at as u64, (at + len) as u64, 0,
+                    ) {
+                        self.flush();
+                    }
                     let offset = self.cut(len);
                     self.staging[offset..offset + len].copy_from_slice(payload);
                     self.push(at as u64, offset, len);
-                    if self.adaptive {
-                        self.predictor.observe(at as u64, len);
-                    }
+                }
+                if self.adaptive {
+                    self.predictor.observe(at as u64, len);
                 }
             }
 
@@ -3616,20 +3736,27 @@ mod tests {
             (13_400, Some(2048), [128, 2048, 4096]),
             (13_400, Some(3072), [128, 2048, 4096]),
         ] {
-            for pattern in ["adjacent", "overlap", "interleaved", "sparse", "scratch_cap"] {
+            for pattern in ["adjacent", "overlap", "interleaved", "sparse", "scratch_cap", "overlap_then_sparse", "overlap_then_conflict"] {
+                let phase_shift = pattern.starts_with("overlap_then_");
+                if phase_shift && write_size.is_none() {
+                    continue;
+                }
                 if write_size.is_some() && pattern == "scratch_cap" {
                     continue; // Large realistic batches already hit the scratch cap.
                 }
-                let fixture = Fixture::new(pattern, count, write_size);
                 let size_label = write_size.map_or_else(String::new, |n| format!("_{n}B"));
                 for batch in batches {
                     if pattern == "scratch_cap" && batch != count {
                         continue; // Only the full batch exercises the payload cap.
                     }
+                    let fixture = Fixture::new(pattern, count, write_size, batch);
                     for prefix in ["feed_mock", "feed_opt", "feed_scratch", "feed_adaptive"] {
                         // Keep the original isolated comparisons; feed_scratch
                         // holds the bulk-copy optimization fixed in both arms.
                         let adaptive = prefix == "feed_adaptive";
+                        if phase_shift && !adaptive {
+                            continue;
+                        }
                         let compare_opt = prefix != "feed_mock" && !adaptive;
                         let compare_scratch = prefix == "feed_scratch";
                         let case = format!("{prefix}_{pattern}{size_label}_{count}_batch_{batch}");
@@ -3660,9 +3787,17 @@ mod tests {
                                 assert_eq!(candidate.scratch_bytes, SCRATCH_CAP);
                             }
                             if adaptive {
-                                if pattern == "overlap" {
+                                if pattern == "overlap" || phase_shift {
                                     assert!(candidate.copies < baseline.copies);
                                     assert!(candidate.bytes < baseline.bytes);
+                                    if phase_shift {
+                                        // At most 40 buffered writes per
+                                        // submission, never the sparse suffix.
+                                        let cap = (40 * fixture.len).next_power_of_two()
+                                            + MAX_SPAN_BYTES as usize;
+                                        assert!(candidate.scratch_bytes <= cap);
+                                        assert!(candidate.flushes <= count.div_ceil(batch));
+                                    }
                                 } else {
                                     assert_eq!(baseline, candidate);
                                 }
