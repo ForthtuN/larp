@@ -1,0 +1,59 @@
+name: CPUFlow Performance Lab
+
+on:
+  push:
+    branches: [work/cpuflow-perflab]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpuflow-perflab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-benchmarks:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 1
+      LARP_CPUFLOW_DIAG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install same toolchain as integration
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: perflab-release
+      - name: Prepare report directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force perflab-results | Out-Null
+      - name: Run optimized GPU library benchmarks
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p larp-gpu --lib perflab_ -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath perflab-results/gpu.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run optimized loader benchmarks
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p larp-loader --lib perflab_ -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath perflab-results/loader.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Summarize A/B results
+        shell: pwsh
+        run: |
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
+          python tools/perflab/report.py perflab-results/gpu.log perflab-results/loader.log --out perflab-results --runner "$cpu / Windows 2022" --require feed copy safecopy heap intel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perflab-${{ github.sha }}
+          path: perflab-results/
+          if-no-files-found: warn
+          retention-days: 30

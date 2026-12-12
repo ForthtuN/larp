@@ -1125,6 +1125,80 @@ mod resident_tests {
         REGIONS.with(|r| r.set(Regions::EMPTY));
     }
 
+    // Actual production cached-query path, not a CLZERO or gameplay benchmark.
+    // The test-owned region is touched once; all requests stay within it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Performance Lab: run in release on one runner"]
+    fn perflab_intel() {
+        use std::{hint::black_box, time::Instant};
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        const SIZE: usize = 32 << 20;
+        struct Fixture(*mut std::ffi::c_void);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                // SAFETY: this is our own original reservation.
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+            }
+        }
+        // SAFETY: a private reservation with a trailing uncommitted page.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE + PAGE as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null());
+        let fixture = Fixture(base);
+        // SAFETY: commit only inside the reservation; initialize every page.
+        unsafe {
+            assert_eq!(VirtualAlloc(base, SIZE, MEM_COMMIT, PAGE_READWRITE), base);
+            std::ptr::write_bytes(base.cast::<u8>(), 1, SIZE);
+        }
+        let start = fixture.0 as u64;
+        let end = start + SIZE as u64;
+        for (case, requests, cold) in [
+            ("intel_hot_region", 16384usize, false),
+            ("intel_region_walk", 8192usize, false),
+            ("intel_cold_queries", 1024usize, true),
+        ] {
+            let addresses: Vec<u64> = (0..requests).map(|i| {
+                let page = if case == "intel_hot_region" { i % 8 }
+                    else if cold { (i * 193) % (SIZE / PAGE as usize) }
+                    else { i % (SIZE / PAGE as usize) };
+                start + page as u64 * PAGE + 64
+            }).collect();
+            let reset = || {
+                REGIONS.with(|r| r.set(Regions::EMPTY));
+                RUN.with(|r| r.set((0, 0, 0)));
+            };
+            let run = |fast: bool| {
+                reset();
+                let q = QUERIES.load(Relaxed);
+                let h = RESIDENT_ANSWERS.load(Relaxed);
+                let m = RESIDENT_MISSES.load(Relaxed);
+                let began = Instant::now();
+                let mut valid = 0usize;
+                for &at in &addresses {
+                    if cold { reset(); }
+                    // A resident prefix can be shorter than the full region.
+                    // Both answers must cover the requested 64-byte line.
+                    let result = black_box(writable_end_with(black_box(at), || fast));
+                    valid += usize::from(result.is_some_and(|e| at + 64 <= e && e <= end));
+                }
+                let ns = began.elapsed().as_nanos();
+                assert_eq!(valid, requests);
+                (ns.max(1), QUERIES.load(Relaxed) - q,
+                    RESIDENT_ANSWERS.load(Relaxed) - h, RESIDENT_MISSES.load(Relaxed) - m)
+            };
+            black_box(run(false));
+            black_box(run(true));
+            for sample in 0..8 {
+                for fast in if sample % 2 == 0 { [false, true] } else { [true, false] } {
+                    let (ns, queries, resident_answers, resident_misses) = run(fast);
+                    let arm = if fast { "candidate" } else { "baseline" };
+                    println!(r#"PERFLAB {{"case":"{case}","arm":"{arm}","sample":{sample},"ns":{ns},"requests":{requests},"virtual_queries":{queries},"resident_answers":{resident_answers},"resident_misses":{resident_misses},"fixture_bytes":{SIZE}}}"#);
+                }
+            }
+            reset();
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn resident_query_refusals_use_original_protection_fallback() {
