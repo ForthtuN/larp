@@ -614,4 +614,99 @@ mod tests {
             }
         }
     }
+
+    // Both arms call the actual assembly leaf directly. No dispatch,
+    // title-memory check, system call, allocation or exception is timed.
+    fn lab_copy<const FAST: bool>(
+        src: &[u8],
+        dst: &mut [u8],
+        ops: &[(usize, usize, usize)],
+        iters: usize,
+    ) -> u32 {
+        use std::hint::black_box;
+
+        let src = black_box(src.as_ptr());
+        let dst = black_box(dst.as_mut_ptr());
+        let mut status = 0;
+        for _ in 0..iters {
+            for &(s, d, len) in black_box(ops) {
+                // SAFETY: the fixture places every operation in separate,
+                // allocated source/destination slots, len <= SMALL_COPY_MAX.
+                status |= unsafe {
+                    if FAST {
+                        larp_read_in_place_small(dst.add(d), src.add(s), len)
+                    } else {
+                        larp_read_in_place(dst.add(d), src.add(s), len)
+                    }
+                };
+            }
+        }
+        black_box(status)
+    }
+
+    #[test]
+    #[ignore = "CPU performance lab: release build, --ignored --nocapture"]
+    fn perflab_safecopy() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        assert!(!cfg!(debug_assertions), "run perflab_safecopy in release mode");
+        install();
+        const COUNT: usize = 1024;
+        const ITERS: usize = 64;
+        const SLOT: usize = SMALL_COPY_MAX + 128;
+        let mut seed = 391u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        let src: Vec<u8> = (0..COUNT * SLOT).map(|_| next() as u8).collect();
+        let mut dst = vec![0xA5; src.len()];
+        for (case, max_len) in [("safecopy_tiny", 128), ("safecopy_mixed", SMALL_COPY_MAX)] {
+            let mut ops = Vec::with_capacity(COUNT);
+            for i in 0..COUNT {
+                let len = 1 + next() % max_len;
+                let s = i * SLOT + next() % 64;
+                let d = i * SLOT + next() % 64;
+                ops.push((s, d, len));
+            }
+            let bytes = ops.iter().map(|&(_, _, len)| len).sum::<usize>();
+            let mut expected = vec![0xA5; src.len()];
+            for &(s, d, len) in &ops {
+                expected[d..d + len].copy_from_slice(&src[s..s + len]);
+            }
+            let run = |fast, dst: &mut [u8], iters| {
+                if fast {
+                    lab_copy::<true>(&src, dst, &ops, iters)
+                } else {
+                    lab_copy::<false>(&src, dst, &ops, iters)
+                }
+            };
+            for fast in [false, true, true, false] {
+                dst.fill(0xA5);
+                assert_eq!(run(fast, &mut dst, 1), 0);
+                assert_eq!(dst, expected);
+            }
+            for round in 0..8 {
+                for (slot, fast) in [false, true, true, false].into_iter().enumerate() {
+                    dst.fill(0xA5);
+                    // Same working set and warmed branch before every sample.
+                    assert_eq!(run(fast, &mut dst, 1), 0);
+                    let t0 = Instant::now();
+                    let status = run(fast, &mut dst, ITERS);
+                    let ns = t0.elapsed().as_nanos();
+                    assert_eq!(status, 0);
+                    assert_eq!(black_box(dst.as_slice()), expected.as_slice());
+                    let arm = if fast { "candidate" } else { "baseline" };
+                    let sample = round * 2 + slot / 2;
+                    // Neither assembly leaf needs extra heap scratch; both
+                    // arms reuse the exact same fixture buffers.
+                    println!(
+                        "PERFLAB {{\"case\":\"{case}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"copies\":{},\"bytes\":{},\"scratch_bytes\":0}}",
+                        COUNT * ITERS, bytes * ITERS
+                    );
+                }
+            }
+        }
+    }
 }
