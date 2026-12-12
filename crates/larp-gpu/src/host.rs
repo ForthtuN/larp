@@ -11736,6 +11736,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
+        let cpuflow_lock = crate::cpuflow::Scope::new(crate::cpuflow::Phase::SubmitLock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -11746,6 +11747,8 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(cpuflow_lock);
+        let cpuflow_before = crate::cpuflow::Scope::new(crate::cpuflow::Phase::BeforePrepare);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11816,7 +11819,10 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        drop(cpuflow_before);
         let started = std::time::Instant::now();
+        use crate::cpuflow::PrepStage;
+        let mut cpuflow_prep = crate::cpuflow::PrepTrace::new(started);
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -11833,6 +11839,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        cpuflow_prep.to(PrepStage::Ask, settled);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -11921,6 +11928,7 @@ impl Host {
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
+            cpuflow_prep.to(PrepStage::Steps, settled);
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
@@ -11948,6 +11956,7 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            cpuflow_prep.to(PrepStage::Preludes, settled);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -12006,11 +12015,13 @@ impl Host {
                 lists.push(Some(behind));
             }
         }
+        cpuflow_prep.to(PrepStage::Flush, settled);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        cpuflow_prep.to(PrepStage::Snapshots, settled);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -12042,8 +12053,10 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        cpuflow_prep.to(PrepStage::Textures, settled);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        cpuflow_prep.to(PrepStage::Buffers, settled);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12101,6 +12114,7 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        cpuflow_prep.to(PrepStage::Card, settled);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -12109,6 +12123,8 @@ impl Host {
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
+        cpuflow_prep.finish(prepared, settled);
+        let cpuflow_touch = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PostPrepareTouch);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -12150,7 +12166,9 @@ impl Host {
         } else {
             None
         };
+        drop(cpuflow_touch);
         if late {
+            let cpuflow_execute = crate::cpuflow::Scope::new(crate::cpuflow::Phase::SubmitExecute);
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -12170,6 +12188,7 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
+            drop(cpuflow_execute);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
