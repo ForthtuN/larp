@@ -6163,10 +6163,11 @@ impl ReadSettle {
             let line = line();
             (line.written.clone(), line.by_copy.clone())
         };
+        let mut other = OtherOverlap::new(&written, &by_copy, crate::cpuflow::overlap());
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&mut other, std::iter::once(step)).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -6880,6 +6881,182 @@ fn touches_other(
             .any(|&(owner, a, b)| owner != copy && a < to && b > from)
 }
 
+/// At each sorted start, the largest end in that prefix and the largest
+/// end belonging to any other owner. Excluding one owner then needs only
+/// the two maxima, even for nested or arbitrarily overlapping ranges.
+struct OverlapPrefix {
+    start: usize,
+    owner: usize,
+    end: usize,
+    other_end: usize,
+}
+
+fn overlap_prefix(by_copy: &[(usize, usize, usize)]) -> Vec<OverlapPrefix> {
+    let mut prefix: Vec<_> = by_copy.iter().map(|&(owner, start, end)| OverlapPrefix {
+        start, owner, end, other_end: 0,
+    }).collect();
+    prefix.sort_unstable_by_key(|r| r.start);
+    let (mut owner, mut end, mut other_end) = (0, 0, 0);
+    for r in &mut prefix {
+        if r.owner == owner {
+            end = end.max(r.end);
+        } else if r.end > end {
+            // The former maximum is now the largest end of another owner.
+            (owner, end, other_end) = (r.owner, r.end, end);
+        } else {
+            other_end = other_end.max(r.end);
+        }
+        (r.owner, r.end, r.other_end) = (owner, end, other_end);
+    }
+    prefix
+}
+
+fn prefix_touches_other(prefix: &[OverlapPrefix], copy: usize, from: usize, to: usize) -> bool {
+    let at = prefix.partition_point(|r| r.start < to);
+    at.checked_sub(1).is_some_and(|i| {
+        let r = &prefix[i];
+        let end = if r.owner == copy { r.other_end } else { r.end };
+        end > from
+    })
+}
+
+/// One query session over a borrowed immutable snapshot. Keep the original
+/// linear path for small or cheap workloads; only build after enough actual
+/// linear comparisons to amortize sorting. No index survives the snapshot.
+struct OtherOverlap<'a> {
+    written: &'a [(usize, usize)],
+    by_copy: &'a [(usize, usize, usize)],
+    remaining: Option<usize>,
+    prefix: Option<Vec<OverlapPrefix>>,
+}
+
+impl<'a> OtherOverlap<'a> {
+    fn new(written: &'a [(usize, usize)], by_copy: &'a [(usize, usize, usize)], enabled: bool) -> Self {
+        Self {
+            written,
+            by_copy,
+            remaining: (enabled && by_copy.len() >= 64).then(|| by_copy.len().saturating_mul(8)),
+            prefix: None,
+        }
+    }
+
+    fn touches_other(&mut self, copy: usize, from: usize, to: usize) -> bool {
+        let Some(remaining) = self.remaining else {
+            return touches_other(self.written, self.by_copy, copy, from, to);
+        };
+        // The joined union remains the original early rejection, including
+        // empty queries. Only look at owner-specific ranges if it overlaps.
+        if !touches(self.written, from, to) {
+            return false;
+        }
+        if remaining == 0 {
+            let prefix = self.prefix.get_or_insert_with(|| overlap_prefix(self.by_copy));
+            return prefix_touches_other(prefix, copy, from, to);
+        }
+        let hit = self.by_copy.iter().position(|&(owner, a, b)| owner != copy && a < to && b > from);
+        let examined = hit.map_or(self.by_copy.len(), |i| i + 1);
+        self.remaining = Some(remaining.saturating_sub(examined));
+        hit.is_some()
+    }
+}
+
+#[cfg(test)]
+mod cpuflow_overlap_tests {
+    use super::{OtherOverlap, overlap_prefix, prefix_touches_other, touches, touches_other};
+
+    #[test]
+    fn cpuflow_overlap_boundaries_and_distinct_owners() {
+        let written = [(0, usize::MAX)];
+        let ranges = [
+            (7, 0, 100), (7, 2, 99), (7, 4, 98),
+            (0, 3, 80), (2, 3, 80), (2, 80, 90),
+            (3, 100, 110), (7, 105, usize::MAX),
+            (4, 10, 10), (5, 15, 12), (0, 0, 0),
+        ];
+        let prefix = overlap_prefix(&ranges);
+        let boundaries = [0, 1, 3, 4, 10, 12, 15, 79, 80, 90, 98, 99, 100, 105, 110, usize::MAX - 1, usize::MAX];
+        for owner in [0, 2, 3, 4, 5, 7, 8, usize::MAX] {
+            for from in boundaries {
+                for to in boundaries {
+                    let actual = touches(&written, from, to) && prefix_touches_other(&prefix, owner, from, to);
+                    assert_eq!(actual, touches_other(&written, &ranges, owner, from, to), "{owner} {from} {to}");
+                }
+            }
+        }
+        assert!(prefix_touches_other(&prefix, 7, 79, 80));
+        assert!(!prefix_touches_other(&prefix, 7, 90, 100));
+        assert!(prefix_touches_other(&prefix, 7, 100, 101));
+    }
+
+    #[test]
+    fn cpuflow_overlap_adaptive_threshold_and_reuse() {
+        let written = [(0, 100)];
+        let ranges = vec![(7, 0, 100); 64];
+        let mut other = OtherOverlap::new(&written, &ranges, true);
+        for _ in 0..32 {
+            assert!(!other.touches_other(7, 100, 101)); // union rejects
+            assert!(other.touches_other(8, 0, 100)); // first entry hits
+        }
+        assert!(other.prefix.is_none());
+        for _ in 0..8 {
+            assert!(!other.touches_other(7, 0, 100));
+        }
+        assert!(other.prefix.is_none());
+        assert!(!other.touches_other(7, 0, 100));
+        let storage = other.prefix.as_ref().unwrap().as_ptr();
+        assert!(other.touches_other(0, 1, 2));
+        assert!(!other.touches_other(7, 1, 2));
+        assert!(!other.touches_other(0, 2, 2));
+        assert_eq!(storage, other.prefix.as_ref().unwrap().as_ptr());
+        for mut fallback in [
+            OtherOverlap::new(&written, &ranges, false),
+            OtherOverlap::new(&written, &ranges[..63], true),
+            OtherOverlap::new(&written, &[], true),
+            OtherOverlap::new(&[], &ranges, true),
+        ] {
+            for _ in 0..20 {
+                assert!(!fallback.touches_other(7, 0, 100));
+            }
+            assert!(fallback.prefix.is_none());
+        }
+    }
+
+    #[test]
+    fn cpuflow_overlap_randomized_reference_equivalence() {
+        let mut state = 0xC0FFEE_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for len in [0, 1, 17, 63, 64, 129, 256] {
+            for _ in 0..8 {
+                let mut ranges = Vec::new();
+                for i in 0..len {
+                    let owner = next() % 9;
+                    let a = next() % 128;
+                    let b = next() % 128;
+                    // Mix valid, empty, reversed, duplicate and nested spans.
+                    ranges.push(if i % 3 == 0 { (owner, a, b) } else { (owner, a.min(b), a.max(b)) });
+                }
+                // Production input is sorted by owner, not by start.
+                ranges.sort_unstable();
+                let prefix = overlap_prefix(&ranges);
+                for written in [&[(0, 24), (40, 97)][..], &[(0, 128)][..], &[][..]] {
+                    let mut adaptive = OtherOverlap::new(written, &ranges, true);
+                    for _ in 0..256 {
+                        let owner = next() % 11;
+                        let from = next() % 140;
+                        let to = next() % 140;
+                        let expected = touches_other(written, &ranges, owner, from, to);
+                        assert_eq!(touches(written, from, to) && prefix_touches_other(&prefix, owner, from, to), expected);
+                        assert_eq!(adaptive.touches_other(owner, from, to), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::JoinRanges);
@@ -7032,10 +7209,10 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// Merges #191 (aliased refreshes, read-backs, late writes) and #207
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    other: &mut OtherOverlap<'_>,
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
+    let written = other.written;
     if written.is_empty() {
         return None;
     }
@@ -7067,7 +7244,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if other.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -7077,7 +7254,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if other.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -7101,10 +7278,13 @@ fn blocked_by(
     if written.is_empty() {
         return None;
     }
+    // The relay's wait predicate (count=false) runs under the line lock.
+    // Leave it on the reference path rather than sorting inside that lock.
+    let mut other = OtherOverlap::new(written, by_copy, count && crate::cpuflow::overlap());
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(&mut other, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
