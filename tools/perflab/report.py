@@ -65,6 +65,18 @@ def summarize(groups):
                          'metrics': numeric_metrics(rows)}
         result = {'case': case, 'arms': arms}
         if pairs is not None:
+            # Keep feed staging CPU costs separate from driver recording costs.
+            # A saved command must amortize extra work in the mock, not imply FPS.
+            if case.startswith('feed_mock_'):
+                a = arms['baseline']
+                b = arms['candidate']
+                saved = a['metrics']['copies'] - b['metrics']['copies']
+                extra_ns = b['median_ns'] - a['median_ns']
+                result['feed_tradeoff'] = {
+                    'copies_saved': saved,
+                    'extra_cpu_ns': extra_ns,
+                    'break_even_ns_per_saved_copy': max(0, extra_ns) / saved if saved > 0 else None,
+                }
             ratio = statistics.median(pairs)
             mad = statistics.median(abs(x - ratio) for x in pairs)
             # Noise guard, not a significance test or an automatic FPS gate.
@@ -96,6 +108,17 @@ def markdown(results, sha, runner):
             lines.append(f"| {name} | — | {arm['median_ns']/1e6:.4f} | — | absolute only | {arm['n']} |")
         else:
             lines.append(f"| {name} | {a['median_ns']/1e6:.4f} | {b['median_ns']/1e6:.4f} | {row['change_pct']:+.1f}% | {row['verdict']} | {a['n']} |")
+    feed = [r for r in results if 'feed_tradeoff' in r]
+    if feed:
+        lines += ['', '## Feed trade-off (CPU mock, not GPU timing)', '',
+                  'Additional median CPU work divided by commands avoided. A real driver must save at least this much per command to break even. No benefit is assumed where no commands are saved.', '',
+                  '| Case | Copies saved | Extra CPU ms | Break-even ns / copy |',
+                  '|---|---:|---:|---:|']
+        for row in feed:
+            t = row['feed_tradeoff']
+            v = t['break_even_ns_per_saved_copy']
+            threshold = '—' if v is None else f'{v:.1f}'
+            lines.append(f"| {row['case']} | {t['copies_saved']:,.0f} | {t['extra_cpu_ns']/1e6:+.4f} | {threshold} |")
     lines += ['', '## Counters and dispersion', '']
     for row in results:
         lines.append('### ' + row['case'])
