@@ -136,6 +136,17 @@ pub(crate) fn heap_v29_fast_fit() -> bool {
     })
 }
 
+/// Sampled, paired search measurements; independent of the selected allocator.
+#[inline]
+pub(crate) fn heap_search_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_SEARCH_DIAG").ok().as_deref());
+        tracing::info!(on, "Heap paired search diagnostics (LARP_HEAP_SEARCH_DIAG)");
+        on
+    })
+}
+
 /// Optional V2.8 preparation of an upload backing heap on the ahead worker.
 #[inline]
 pub(crate) fn heap_v28_precreate() -> bool {
@@ -190,7 +201,7 @@ mod tests {
 
     #[test]
     fn corrected_heap_runtime_selection_matches_environment() {
-        use super::{heap_v27, heap_v28, heap_v28_precreate, heap_v29, heap_v29_fast_fit, pr_5499_enabled};
+        use super::{heap_v27, heap_v28, heap_v28_precreate, heap_v29, heap_v29_fast_fit, heap_search_diag, pr_5499_enabled};
         let enabled = |name| pr_5499_enabled(std::env::var(name).ok().as_deref());
         let v29 = enabled("LARP_HEAP_V29");
         let v28 = v29 || enabled("LARP_HEAP_V28");
@@ -199,6 +210,7 @@ mod tests {
         assert_eq!(heap_v27(), v28 || enabled("LARP_HEAP_V27"));
         assert_eq!(heap_v28_precreate(), v28 && enabled("LARP_HEAP_V28_PRECREATE"));
         assert_eq!(heap_v29_fast_fit(), v29 && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref()));
+        assert_eq!(heap_search_diag(), enabled("LARP_HEAP_SEARCH_DIAG"));
     }
 
     #[test]

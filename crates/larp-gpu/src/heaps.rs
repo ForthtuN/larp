@@ -131,10 +131,17 @@ impl Free {
     }
 
     fn fit_policy(&self, len: u64, best_fit: bool) -> Option<(u64, u64)> {
+        self.fit_policy_counted::<false>(len, best_fit, &mut SearchWork::default())
+    }
+
+    fn fit_policy_counted<const COUNT: bool>(&self, len: u64, best_fit: bool, work: &mut SearchWork) -> Option<(u64, u64)> {
+        let mut pieces = self.pieces.iter().inspect(|_| {
+            if COUNT { work.holes += 1; }
+        });
         let piece = if best_fit {
-            self.pieces.iter().filter(|&(_, &n)| n >= len).min_by_key(|&(_, &n)| n)
+            pieces.filter(|&(_, &n)| n >= len).min_by_key(|&(_, &n)| n)
         } else {
-            self.pieces.iter().find(|&(_, &n)| n >= len)
+            pieces.find(|&(_, &n)| n >= len)
         };
         piece.map(|(&at, &n)| (at, n))
     }
@@ -142,9 +149,14 @@ impl Free {
     // Same first/best-fit choice, including the first offset on ties.
     // An exact-size hole is already optimal; no reason to scan the rest.
     fn fit_fast(&self, len: u64, best_fit: bool) -> Option<(u64, u64)> {
+        self.fit_fast_counted::<false>(len, best_fit, &mut SearchWork::default())
+    }
+
+    fn fit_fast_counted<const COUNT: bool>(&self, len: u64, best_fit: bool, work: &mut SearchWork) -> Option<(u64, u64)> {
         if self.bytes < len { return None; }
         let mut best: Option<(u64, u64)> = None;
         for (&at, &n) in &self.pieces {
+            if COUNT { work.holes += 1; }
             if n < len { continue; }
             if !best_fit || n == len { return Some((at, n)); }
             if best.is_none_or(|(_, size)| n < size) {
@@ -193,18 +205,58 @@ fn fullest_fit_fast<'a>(
     len: u64,
     best_fit: bool,
 ) -> Option<(u64, usize, u64, u64)> {
+    fullest_fit_fast_counted::<false>(heaps, len, best_fit, &mut SearchWork::default())
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct SearchWork {
+    heaps: u64,
+    holes: u64,
+}
+
+type SearchChoice = Option<(u64, usize, u64, u64)>;
+
+fn fullest_fit_fast_counted<'a, const COUNT: bool>(
+    heaps: impl Iterator<Item = (usize, &'a Free)>,
+    len: u64,
+    best_fit: bool,
+    work: &mut SearchWork,
+) -> SearchChoice {
     let mut best: Option<(u64, usize, u64, u64)> = None;
     for (i, free) in heaps {
+        if COUNT { work.heaps += 1; }
         if free.bytes < len || best.is_some_and(|(bytes, ..)| free.bytes >= bytes) {
             continue;
         }
-        if let Some((at, n)) = free.fit_fast(len, best_fit) {
+        let fit = if COUNT {
+            free.fit_fast_counted::<true>(len, best_fit, work)
+        } else {
+            free.fit_fast(len, best_fit)
+        };
+        if let Some((at, n)) = fit {
             best = Some((free.bytes, i, at, n));
             if free.bytes == len { break; }
         }
     }
     best
 }
+
+// Same stable slot order and hole-selection rule as the V2.8 probe.
+fn fullest_fit_legacy<'a, const COUNT: bool>(
+    heaps: impl Iterator<Item = (usize, &'a Free)>,
+    len: u64,
+    best_fit: bool,
+    work: &mut SearchWork,
+) -> SearchChoice {
+    heaps.filter_map(|(i, free)| {
+        if COUNT { work.heaps += 1; }
+        let (at, n) = free.fit_policy_counted::<COUNT>(len, best_fit, work)?;
+        Some((free.bytes, i, at, n))
+    }).min_by_key(|&(free, ..)| free)
+}
+
+#[path = "heap_search_diag.rs"]
+mod search_diag;
 
 #[derive(Default)]
 struct Pool {
@@ -278,6 +330,7 @@ fn pre_count(index: usize) {
 
 /// Cumulative bounded counters, read without the growth or pool locks.
 pub(crate) fn report_upload_growth() {
+    search_diag::report();
     if !crate::perf_flags::heap_v28() { return; }
     let s = &UPLOAD_GROWTH_STATS;
     tracing::info!(
@@ -517,11 +570,9 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
     }
 }
 
-fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
-    let fast_fit = crate::perf_flags::heap_v29_fast_fit();
-    let mut pools = upload_measured_pools(kind == Kind::Upload);
-    let pool = &mut pools[kind as usize];
-    let fullest = if fast_fit {
+#[inline]
+fn choose_piece(pool: &Pool, len: u64, fast_fit: bool) -> SearchChoice {
+    if fast_fit {
         fullest_fit_fast(
             pool.heaps.iter().enumerate().filter_map(|(i, h)| Some((i, &h.as_ref()?.free))),
             len,
@@ -536,18 +587,37 @@ fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
             let (at, n) = h.free.fit(len)?;
             Some((h.free.bytes, i, at, n))
         })
-        .min_by_key(|&(free, ..)| free) };
-    if let Some((_, i, at, n)) = fullest
+        .min_by_key(|&(free, ..)| free) }
+}
+
+fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
+    let fast_fit = crate::perf_flags::heap_v29_fast_fit();
+    let sample = search_diag::sample(kind);
+    let wait = sample.map(|_| std::time::Instant::now());
+    let mut pools = upload_measured_pools(kind == Kind::Upload);
+    let wait_ns = wait.map(|at| search_diag::ns(at.elapsed())).unwrap_or(0);
+    let pool = &mut pools[kind as usize];
+    // Both algorithms see the exact same immutable free ranges BEFORE take.
+    // Unsampled probes retain the original behavior; no shadow allocation.
+    let (fullest, measured) = if let Some(order) = sample {
+        let (choice, stats) = search_diag::compare(pool, len, order, fast_fit, wait_ns);
+        (choice, Some((order, stats)))
+    } else {
+        (choose_piece(pool, len, fast_fit), None)
+    };
+    let result = if let Some((_, i, at, n)) = fullest
         && let Some(h) = pool.heaps[i].as_mut()
     {
         h.free.take(at, n, len);
-        return Probe::Fit((h.heap.clone(), i, at));
-    }
-    if pool.refused {
+        Probe::Fit((h.heap.clone(), i, at))
+    } else if pool.refused {
         Probe::Refused
     } else {
         Probe::Miss
-    }
+    };
+    drop(pools);
+    if let Some((order, measured)) = measured { search_diag::record(kind, order, measured); }
+    result
 }
 
 #[track_caller]
@@ -593,7 +663,12 @@ fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = {
         let _diag = (kind == Kind::Upload).then(|| crate::stream_diag::Scope::new("heaps.upload_create_heap"));
-        unsafe { device.CreateHeap(&desc, &mut heap) }
+        let began = crate::perf_flags::heap_search_diag().then(std::time::Instant::now);
+        let result = unsafe { device.CreateHeap(&desc, &mut heap) };
+        if let Some(began) = began {
+            search_diag::driver_create(kind, search_diag::ns(began.elapsed()), result.is_ok() && heap.is_some());
+        }
+        result
     };
     let heap = made.ok().and(heap)?;
     crate::made::at("heap of placed buffers", HEAP);
