@@ -319,3 +319,343 @@ fn perflab_warp_copy() {
         }
     }
 }
+
+// One reusable, persistently mapped UPLOAD resource. Neither arm reads from
+// write-combined memory; source snapshots are ordinary cached CPU memory.
+struct MappedUpload {
+    resource: ID3D12Resource,
+    ptr: *mut u8,
+    size: usize,
+}
+
+impl MappedUpload {
+    fn new(device: &ID3D12Device, size: usize) -> Self {
+        let resource = buffer(device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: the resource stays live and mapped until Drop.
+        unsafe { resource.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }.unwrap();
+        assert!(!ptr.is_null());
+        Self { resource, ptr: ptr.cast(), size }
+    }
+
+    fn snapshot(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= self.size);
+        // SAFETY: disjoint allocated CPU input and writable mapped range.
+        super::take(bytes.as_ptr() as usize, unsafe { self.ptr.add(offset) }, bytes.len());
+    }
+
+    fn write(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= self.size);
+        // SAFETY: disjoint cached snapshot and writable mapped upload range.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len()) };
+    }
+}
+
+impl Drop for MappedUpload {
+    fn drop(&mut self) {
+        // SAFETY: no submitted list still references the resource (the
+        // readback path fences each batch; measured lists are never submitted).
+        unsafe { self.resource.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: self.size })) };
+    }
+}
+
+#[derive(Default)]
+struct Stage {
+    pending: Vec<SmallWrite>,
+    blocks: Vec<super::CoalescedBlock>,
+    scratch: Vec<u8>,
+    block_buf: Vec<u8>,
+    queued: Vec<Copy>,
+    used: usize,
+    cuts: usize,
+    flushes: usize,
+}
+
+impl Stage {
+    fn cut(&mut self, len: usize) -> usize {
+        let off = self.used;
+        self.used += len.next_multiple_of(16);
+        self.cuts += 1;
+        off
+    }
+
+    fn push(&mut self, at: u64, offset: usize, len: usize) {
+        let (offset, len) = (offset as u64, len as u64);
+        // Both arms keep the existing staging merge. At most 4096 cuts
+        // per batch, so the pieces counter cannot overflow.
+        if let Some(prev) = self.queued.last_mut()
+            && let Some(merged) = can_coalesce_span(
+                Some(0), prev.offset, prev.at, prev.len, 1, Some(0), offset, at, len,
+            )
+        {
+            prev.len = merged;
+        } else {
+            self.queued.push(Copy { at, offset, len, barrier_before: false });
+        }
+    }
+
+    fn flush(&mut self, upload: &mut MappedUpload) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.flushes += 1;
+        coalesce_exact_spans_into(&mut self.pending, &mut self.blocks);
+        for i in 0..self.blocks.len() {
+            let b = self.blocks[i];
+            let len = (b.end - b.start) as usize;
+            let offset = self.cut(len);
+            let group = &mut self.pending[b.first..b.first + b.count];
+            if b.has_overlap {
+                assemble_block(b.start, b.end, group, &self.scratch, &mut self.block_buf, |_, _| {
+                    panic!("exact coalescer emitted an unannounced gap");
+                });
+                upload.write(offset, &self.block_buf);
+            } else if group.len() > 1 && let Some(bytes) = super::linear_snapshot(&b, group, &self.scratch) {
+                upload.write(offset, bytes);
+            } else {
+                let mut cursor = b.start;
+                for w in group.iter() {
+                    assert_eq!(w.at, cursor);
+                    let src = w.scratch_off as usize;
+                    let len = w.len as usize;
+                    upload.write(offset + (w.at - b.start) as usize, &self.scratch[src..src + len]);
+                    cursor += len as u64;
+                }
+                assert_eq!(cursor, b.end);
+            }
+            self.push(b.start, offset, len);
+        }
+        self.pending.clear();
+        self.blocks.clear();
+        self.scratch.clear();
+        // Same retention limits as the production flush.
+        if self.pending.capacity() > MAX_PENDING_WRITES {
+            self.pending.shrink_to(MAX_PENDING_WRITES);
+        }
+        if self.blocks.capacity() > MAX_PENDING_WRITES {
+            self.blocks.shrink_to(MAX_PENDING_WRITES);
+        }
+        assert!(self.scratch.capacity() <= super::SCRATCH_CAP);
+        assert!(self.block_buf.capacity() <= super::MAX_SPAN_BYTES as usize);
+    }
+
+    fn prepare(&mut self, upload: &mut MappedUpload, ats: &[u64], payload: &[u8], len: usize, coalesce: bool) {
+        self.queued.clear();
+        self.used = 0;
+        self.cuts = 0;
+        self.flushes = 0;
+        for (&at, bytes) in ats.iter().zip(payload.chunks_exact(len)) {
+            if coalesce {
+                if super::pending_over_cap(self.pending.len(), self.scratch.len(), len) {
+                    self.flush(upload);
+                }
+                let off = self.scratch.len();
+                super::resize_bounded_bytes(&mut self.scratch, off + len, super::SCRATCH_CAP);
+                // SAFETY: resize initialized the entire destination range;
+                // the cached synthetic source is readable and disjoint.
+                super::take(bytes.as_ptr() as usize, unsafe { self.scratch.as_mut_ptr().add(off) }, len);
+                self.pending.push(SmallWrite { at, scratch_off: off as u32, len: len as u32 });
+            } else {
+                let offset = self.cut(len);
+                upload.snapshot(offset, bytes);
+                self.push(at, offset, len);
+            }
+        }
+        self.flush(upload);
+        assert!(self.used <= upload.size);
+    }
+
+    fn emit(&self, emit: impl FnMut(bool, u64, u64, u64)) -> u128 {
+        crate::host::perflab_record_copies(self.queued.len(), |i| {
+            let c = self.queued[i];
+            (c.at, c.offset, c.len)
+        }, emit)
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EndToEndCounters {
+    copies: usize,
+    bytes: u64,
+    barriers: usize,
+    cuts: usize,
+    flushes: usize,
+    staging_bytes: usize,
+    scratch_bytes: usize,
+}
+
+#[derive(Default)]
+struct EndToEndSample {
+    stage_ns: u128,
+    plan_ns: u128,
+    record_ns: u128,
+    close_ns: u128,
+    counters: EndToEndCounters,
+}
+
+impl EndToEndSample {
+    fn stage_counters(&mut self, stage: &Stage) {
+        self.counters.cuts += stage.cuts;
+        self.counters.flushes += stage.flushes;
+        self.counters.staging_bytes = self.counters.staging_bytes.max(stage.used);
+        self.counters.scratch_bytes = self.counters.scratch_bytes.max(
+            stage.scratch.capacity() + stage.block_buf.capacity(),
+        );
+    }
+
+    fn copy(&mut self, barrier: bool, len: u64) {
+        self.counters.copies += 1;
+        self.counters.bytes += len;
+        self.counters.barriers += usize::from(barrier) * 2;
+    }
+}
+
+struct BatchFixture {
+    ats: Vec<u64>,
+    payload: Vec<u8>,
+    len: usize,
+    batch: usize,
+    extent: usize,
+}
+
+impl BatchFixture {
+    fn new(pattern: &str, len: usize, batch: usize) -> Self {
+        // Repeat the same address pattern inside each submission; the
+        // chronological snapshots differ across all 13,400 announcements.
+        // This permits one <=12 MiB upload arena reused after every fence.
+        let ats: Vec<u64> = (0..batch).map(|i| {
+            (match pattern {
+                "adjacent" => i * len,
+                "overlap" => i * (len / 2),
+                "interleaved" => (i / 2) * len + (i % 2) * (batch.div_ceil(2) * len + 256),
+                "sparse" => i * (len + 64),
+                _ => unreachable!(),
+            }) as u64
+        }).collect();
+        let extent = ats.iter().copied().max().unwrap() as usize + len + 64;
+        assert!(batch * len <= 12 << 20 && extent <= 13 << 20);
+        let payload = (0..COUNT * len).map(|i| {
+            let v = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ((v ^ (v >> 31) ^ (v >> 47)) >> 17) as u8
+        }).collect();
+        Self { ats, payload, len, batch, extent }
+    }
+
+    fn submission(&self, first: usize) -> (&[u64], &[u8]) {
+        let n = (COUNT - first).min(self.batch);
+        (&self.ats[..n], &self.payload[first * self.len..(first + n) * self.len])
+    }
+
+    fn verify(&self, recorder: &mut Recorder, upload: &mut MappedUpload, stage: &mut Stage,
+              dest: &ID3D12Resource, back: &ID3D12Resource, init: &ID3D12Resource,
+              coalesce: bool) -> EndToEndCounters {
+        let mut sample = EndToEndSample::default();
+        for first in (0..COUNT).step_by(self.batch) {
+            let (ats, payload) = self.submission(first);
+            stage.prepare(upload, ats, payload, self.len, coalesce);
+            sample.stage_counters(stage);
+            let mut expected = vec![0xA5; self.extent];
+            let mut touched = vec![false; self.extent];
+            for (&at, bytes) in ats.iter().zip(payload.chunks_exact(self.len)) {
+                let at = at as usize;
+                expected[at..at + bytes.len()].copy_from_slice(bytes);
+                touched[at..at + bytes.len()].fill(true);
+            }
+            let mut plan = Plan { data: Vec::new(), copies: Vec::new() };
+            // Materialize the exact host-emitted commands only for untimed
+            // verification. The measured path emits directly into D3D12.
+            stage.emit(|barrier, at, offset, len| {
+                assert!(touched[at as usize..(at + len) as usize].iter().all(|&b| b));
+                plan.copies.push(Copy { at, offset, len, barrier_before: barrier });
+                sample.copy(barrier, len);
+            });
+            recorder.verify(&plan, &upload.resource, dest, init, back, &expected);
+        }
+        sample.counters
+    }
+
+    fn measure(&self, recorder: &Recorder, upload: &mut MappedUpload, stage: &mut Stage,
+               dest: &ID3D12Resource, coalesce: bool) -> EndToEndSample {
+        let mut sample = EndToEndSample::default();
+        for first in (0..COUNT).step_by(self.batch) {
+            let (ats, payload) = self.submission(first);
+            recorder.begin();
+            let start = Instant::now();
+            stage.prepare(black_box(&mut *upload), black_box(ats), black_box(payload), self.len, coalesce);
+            sample.stage_ns += start.elapsed().as_nanos();
+            let start = Instant::now();
+            let plan_ns = stage.emit(|barrier, at, offset, len| {
+                if barrier {
+                    recorder.order_writes(dest);
+                }
+                // SAFETY: list is open, both resources remain live,
+                // all ranges fit; production run boundaries order WAW.
+                unsafe { recorder.list.CopyBufferRegion(dest, at, &upload.resource, offset, len) };
+                sample.copy(barrier, len);
+            });
+            let elapsed = start.elapsed().as_nanos();
+            sample.plan_ns += plan_ns;
+            sample.record_ns += elapsed.saturating_sub(plan_ns);
+            let start = Instant::now();
+            recorder.close();
+            sample.close_ns += start.elapsed().as_nanos();
+            // The closed list is discarded before reusing its arena.
+            // No GPU is executing measured commands.
+            sample.stage_counters(stage);
+        }
+        sample
+    }
+}
+
+#[test]
+#[ignore = "manual release benchmark: WARP software adapter required"]
+fn perflab_warp_e2e() {
+    assert!(!cfg!(debug_assertions), "run perflab_warp_e2e in release mode");
+    let mut recorder = Recorder::new();
+    for len in [2048, 3072] {
+        for batch in [2048, 4096] {
+            for pattern in ["adjacent", "interleaved", "overlap", "sparse"] {
+                let fixture = BatchFixture::new(pattern, len, batch);
+                let mut upload = MappedUpload::new(&recorder.device, batch * len);
+                let init = self::upload(&recorder.device, &vec![0xA5; fixture.extent]);
+                let dest = buffer(&recorder.device, fixture.extent, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                let back = buffer(&recorder.device, fixture.extent, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let mut arms = [Stage::default(), Stage::default()];
+                let expected = [0, 1].map(|i| {
+                    fixture.verify(&mut recorder, &mut upload, &mut arms[i], &dest, &back, &init, i != 0)
+                });
+                assert_eq!(expected[0].bytes, (COUNT * len) as u64);
+                assert!(expected[1].bytes <= expected[0].bytes);
+                assert_eq!(expected[0].scratch_bytes, 0);
+                if pattern == "adjacent" || pattern == "sparse" {
+                    assert_eq!(expected[0].copies, expected[1].copies);
+                }
+                if batch * len > super::SCRATCH_CAP {
+                    assert!(expected[1].flushes > COUNT.div_ceil(batch));
+                }
+                for i in [0, 1, 1, 0] {
+                    let warm = fixture.measure(&recorder, &mut upload, &mut arms[i], &dest, i != 0);
+                    assert_eq!(warm.counters, expected[i]);
+                }
+                let mut samples = [0; 2];
+                for _ in 0..4 {
+                    for i in [0, 1, 1, 0] {
+                        let m = fixture.measure(&recorder, &mut upload, &mut arms[i], &dest, i != 0);
+                        assert_eq!(m.counters, expected[i]);
+                        let ns = m.stage_ns + m.plan_ns + m.record_ns + m.close_ns;
+                        assert!(ns > 0);
+                        let sample = samples[i];
+                        samples[i] += 1;
+                        let arm = if i == 0 { "baseline" } else { "candidate" };
+                        let c = m.counters;
+                        println!(
+                            "PERFLAB {{\"case\":\"warp_e2e_{pattern}_{len}B_{COUNT}_batch_{batch}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"stage_ns\":{},\"plan_ns\":{},\"record_ns\":{},\"close_ns\":{},\"copies\":{},\"bytes\":{},\"barriers\":{},\"cuts\":{},\"flushes\":{},\"scratch_bytes\":{},\"staging_bytes\":{}}}",
+                            m.stage_ns, m.plan_ns, m.record_ns, m.close_ns,
+                            c.copies, c.bytes, c.barriers, c.cuts, c.flushes, c.scratch_bytes, c.staging_bytes,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
