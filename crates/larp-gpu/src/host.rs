@@ -6451,6 +6451,169 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
+/// An immutable index of strict overlap predicates. The prefix maximum of
+/// ends lets us skip a prefix even when intervals are nested. The ordinal
+/// is the original position, not the position in this address-sorted index.
+struct PlanRangeIndex {
+    ranges: Vec<(usize, usize, usize, usize)>,
+}
+
+impl PlanRangeIndex {
+    const MIN_RANGES: usize = 64;
+
+    fn new(ranges: impl IntoIterator<Item = (usize, usize, usize)>) -> Self {
+        Self::finish(ranges.into_iter().map(|(from, to, ordinal)| (from, to, ordinal, 0)).collect())
+    }
+
+    fn finish(mut ranges: Vec<(usize, usize, usize, usize)>) -> Self {
+        ranges.sort_unstable_by_key(|r| r.0);
+        let mut end = 0;
+        for r in &mut ranges {
+            end = end.max(r.1);
+            r.3 = end;
+        }
+        Self { ranges }
+    }
+
+    fn for_steps(steps: impl IntoIterator<Item = (usize, usize, Option<usize>)>) -> Option<Self> {
+        let steps = steps.into_iter();
+        let mut ranges = Vec::with_capacity(steps.size_hint().0);
+        for (i, (from, to, source)) in steps.enumerate() {
+            ranges.push((from, to, i, 0));
+            if let Some(src) = source {
+                // Preserve the original scan on arithmetic edge cases.
+                ranges.push((src, src.checked_add(to.checked_sub(from)?)?, i, 0));
+            }
+        }
+        Some(Self::finish(ranges))
+    }
+
+    fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = usize> + '_ {
+        let end = self.ranges.partition_point(|r| r.0 < to);
+        let start = self.ranges[..end].partition_point(|r| r.3 <= from);
+        self.ranges[start..end].iter().filter(move |r| from < r.1).map(|r| r.2)
+    }
+
+    fn ordered(&self, from: usize, to: usize, ordinals: &mut Vec<usize>) {
+        ordinals.clear();
+        ordinals.extend(self.overlaps(from, to));
+        ordinals.sort_unstable();
+        // A copy has both a source and a destination in the step index.
+        ordinals.dedup();
+    }
+}
+
+/// Read/write membership is all that the card-copy planner observes. Keep
+/// the old vectors for small batches and when the experiment is disabled.
+struct PlanKeys {
+    linear: Vec<usize>,
+    index: Option<FastSet<usize>>,
+    enabled: bool,
+}
+
+impl PlanKeys {
+    fn new(enabled: bool) -> Self {
+        Self { linear: Vec::new(), index: None, enabled }
+    }
+
+    fn contains(&self, key: &usize) -> bool {
+        match &self.index {
+            Some(index) => index.contains(key),
+            None => self.linear.contains(key),
+        }
+    }
+
+    fn extend(&mut self, keys: &[usize]) {
+        if let Some(index) = &mut self.index {
+            index.extend(keys.iter().copied());
+        } else {
+            self.linear.extend_from_slice(keys);
+            if self.enabled && self.linear.len() > 16 {
+                self.index = Some(std::mem::take(&mut self.linear).into_iter().collect());
+            }
+        }
+    }
+}
+
+fn take_plan_keys(reads: &mut PlanKeys, writes: &mut PlanKeys, from: &[usize], to: usize) -> bool {
+    if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
+        return false;
+    }
+    reads.extend(from);
+    writes.extend(&[to]);
+    true
+}
+
+#[cfg(test)]
+mod cpuflow_plan_tests {
+    use super::{PlanKeys, PlanRangeIndex, take_plan_keys};
+
+    #[test]
+    fn cpuflow_plan_ranges_match_strict_overlap_in_original_order() {
+        let ranges = [(20, 40), (0, 100), (5, 5), (10, 3), (2, 8), (20, 40), (usize::MAX - 1, usize::MAX)];
+        let index = PlanRangeIndex::new(ranges.iter().enumerate().map(|(i, &(a, b))| (a, b, i)));
+        let mut actual = Vec::new();
+        let bounds = [0, 1, 3, 5, 8, 10, 20, 40, 100, usize::MAX - 1, usize::MAX];
+        for from in bounds {
+            for to in bounds {
+                let expected: Vec<_> = ranges.iter().enumerate()
+                    .filter(|&(_, &(a, b))| a < to && from < b)
+                    .map(|(i, _)| i).collect();
+                index.ordered(from, to, &mut actual);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cpuflow_plan_step_index_preserves_source_only_candidates_and_order() {
+        let steps = [(20, 30, None), (0, 10, Some(20)), (25, 30, Some(24)), (8, 8, None), (2, 5, Some(2))];
+        let index = PlanRangeIndex::for_steps(steps).unwrap();
+        let mut candidates = Vec::new();
+        index.ordered(22, 27, &mut candidates);
+        assert_eq!(candidates, [0, 1, 2]);
+        for n in 0..steps.len() {
+            for from in 0..=32 {
+                for to in [from, from + 1, from + 8] {
+                    let relevant = |m: usize| {
+                        let (a, b, src) = steps[m];
+                        m != n && (a < to && from < b
+                            || m > n && src.is_some_and(|s| s < to && from < s + (b - a)))
+                    };
+                    let expected: Vec<_> = (0..steps.len()).filter(|&m| relevant(m)).collect();
+                    index.ordered(from, to, &mut candidates);
+                    assert_eq!(candidates.iter().copied().filter(|&m| relevant(m)).collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+        assert!(PlanRangeIndex::for_steps([(3, 2, Some(0))]).is_none());
+        assert!(PlanRangeIndex::for_steps([(0, 2, Some(usize::MAX))]).is_none());
+    }
+
+    #[test]
+    fn cpuflow_plan_membership_matches_original_acceptance() {
+        let mut reads = PlanKeys::new(true);
+        let mut writes = PlanKeys::new(true);
+        let mut old_reads = Vec::new();
+        let mut old_writes = Vec::new();
+        let mut operations: Vec<_> = (0..32).map(|i| (vec![i, i], 64 + i)).collect();
+        operations.extend([(vec![64], 120), (vec![1], 2), (vec![120], 120), (vec![3, 4], 90), (vec![], 130)]);
+        for (from, to) in operations {
+            let expected = !(from.iter().any(|f| old_writes.contains(f) || *f == to) || old_reads.contains(&to));
+            if expected {
+                old_reads.extend_from_slice(&from);
+                old_writes.push(to);
+            }
+            assert_eq!(take_plan_keys(&mut reads, &mut writes, &from, to), expected);
+            for key in 0..=130 {
+                assert_eq!(reads.contains(&key), old_reads.contains(&key));
+                assert_eq!(writes.contains(&key), old_writes.contains(&key));
+            }
+        }
+        assert!(reads.index.is_some() && writes.index.is_some());
+    }
+}
+
 /// Before a submission sent ahead is checked against the flights: which of
 /// its steps the card can do in queue order instead ([`copy_late`],
 /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
@@ -6465,26 +6628,36 @@ fn plan_card_order(runs: &[&HostList]) {
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
+    let optimized = crate::cpuflow::plan();
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (written, by_copy, owners, owner_index) = {
         let line = line();
         if line.written.is_empty() {
             return;
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        let mut owner_index: Option<FastMap<usize, usize>> = None;
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
+                    if let Some(index) = &mut owner_index {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = index.entry(key) {
+                            entry.insert(owners.len());
+                            owners.push((key, shadow.clone()));
+                        }
+                    } else if !owners.iter().any(|o| o.0 == key) {
                         owners.push((key, shadow.clone()));
+                        if optimized && owners.len() > 16 {
+                            owner_index = Some(owners.iter().enumerate().map(|(i, o)| (o.0, i)).collect());
+                        }
                     }
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (line.written.clone(), line.by_copy.clone(), owners, owner_index)
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
@@ -6536,18 +6709,51 @@ fn plan_card_order(runs: &[&HostList]) {
         gpu_writes.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
     }
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
-        gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
+        gpu_writes.get(&copy).is_some_and(|w| {
+            // Entries were appended in list order.
+            let end = if optimized && w.len() > 16 && before_list != usize::MAX {
+                w.partition_point(|r| r.0 < before_list)
+            } else {
+                w.len()
+            };
+            w[..end].iter().any(|&(l, a, b)| l < before_list && a < to && from < b)
+        })
     };
     // A step that may write title memory anywhere settles the submission
     // whatever is planned.
     if items.iter().any(|t| t.kind == 5) {
         return;
     }
+    let by_copy_index = std::cell::OnceCell::new();
+    let index_by_copy = || {
+        if optimized && by_copy.len() >= PlanRangeIndex::MIN_RANGES {
+            Some(by_copy_index.get_or_init(|| {
+                PlanRangeIndex::new(by_copy.iter().enumerate().map(|(i, &(_, a, b))| (a, b, i)))
+            }))
+        } else {
+            None
+        }
+    };
+    // Build the step index only when a candidate copy actually needs it.
+    // Include source ranges of copies, as well as every step's primary range.
+    let item_index = std::cell::OnceCell::new();
+    let index_items = || PlanRangeIndex::for_steps(items.iter().map(|t| (t.from, t.to, (t.kind == 0).then_some(t.src))));
+    let other_writes = |owner: usize, from: usize, to: usize| {
+        match index_by_copy() {
+            Some(index) => index.overlaps(from, to).any(|i| by_copy[i].0 != owner),
+            None => by_copy.iter().any(|&(o, a, b)| o != owner && a < to && from < b),
+        }
+    };
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
     let one_owner = |from: usize, to: usize| -> Option<usize> {
+        if let Some(index) = index_by_copy() {
+            let mut owners = index.overlaps(from, to).map(|i| by_copy[i].0);
+            let first = owners.next()?;
+            return owners.all(|o| o == first).then_some(first);
+        }
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
         let first = owners.next()?;
         owners.all(|o| o == first).then_some(first)
@@ -6561,16 +6767,9 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
-        if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
-            return false;
-        }
-        reads.extend(from.iter().copied());
-        writes.push(to);
-        true
-    }
+    let mut reads = PlanKeys::new(optimized);
+    let mut writes = PlanKeys::new(optimized);
+    let mut candidate_scratch = Vec::new();
     for (n, t) in items.iter().enumerate() {
         match t.kind {
             1 if fill_late() => {
@@ -6608,7 +6807,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if other_writes(key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6621,7 +6820,18 @@ fn plan_card_order(runs: &[&HostList]) {
                     // after it that reads them, and anything that writes
                     // them, keeps the settle.
                     let mut extra: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-                    for (m, u) in items.iter().enumerate() {
+                    let mut extra_index: Option<FastSet<usize>> = None;
+                    let candidates = if optimized && items.len() >= PlanRangeIndex::MIN_RANGES
+                        && let Some(index) = item_index.get_or_init(&index_items)
+                    {
+                        index.ordered(dst, dst + len, &mut candidate_scratch);
+                        Some(candidate_scratch.as_slice())
+                    } else {
+                        None
+                    };
+                    for i in 0..candidates.map_or(items.len(), |c| c.len()) {
+                        let m = candidates.map_or(i, |c| c[i]);
+                        let u = &items[m];
                         if m == n {
                             continue;
                         }
@@ -6641,7 +6851,11 @@ fn plan_card_order(runs: &[&HostList]) {
                                 if c_ptr == key(&source) {
                                     return Err("its source's copy holds its destination's bytes");
                                 }
-                                if extra.iter().any(|e| key(&e.0) == c_ptr) {
+                                let already_extra = match &extra_index {
+                                    Some(index) => index.contains(&c_ptr),
+                                    None => extra.iter().any(|e| key(&e.0) == c_ptr),
+                                };
+                                if already_extra {
                                     continue;
                                 }
                                 let Some(c) = clone_step_shadow(runs, u.list, u.step_idx) else {
@@ -6653,7 +6867,13 @@ fn plan_card_order(runs: &[&HostList]) {
                                 if a >= b || !usable(&c, a, b - a) {
                                     return Err("another copy over its destination is the fed heap's, or too short");
                                 }
+                                let extra_key = key(&c);
                                 extra.push((c, a, b));
+                                if let Some(index) = &mut extra_index {
+                                    index.insert(extra_key);
+                                } else if optimized && extra.len() > 16 {
+                                    extra_index = Some(extra.iter().map(|e| key(&e.0)).collect());
+                                }
                             }
                             (4, _) => return Err("another copy's shaders write its destination in this submission"),
                             (0, _) => return Err("another title buffer copy writes its destination"),
@@ -6669,7 +6889,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         return Err("its copies meet another card copy of the list");
                     }
                     for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
+                        take_plan_keys(&mut reads, &mut writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -6705,15 +6925,28 @@ fn plan_card_order(runs: &[&HostList]) {
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    let candidates = if let Some(index) = index_by_copy() {
+                        index.ordered(from, to, &mut candidate_scratch);
+                        Some(candidate_scratch.as_slice())
+                    } else {
+                        None
+                    };
+                    for i in 0..candidates.map_or(by_copy.len(), |c| c.len()) {
+                        let (o, a, b) = by_copy[candidates.map_or(i, |c| c[i])];
+                        if !(o != mine && a < to && from < b) {
+                            continue;
+                        }
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if other_writes(o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
+                        let source = match &owner_index {
+                            Some(index) => index.get(&o).map(|&i| owners[i].1.clone()),
+                            None => owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()),
+                        }.ok_or("the writing flight is being landed")?;
                         if !usable(&source, a, b - a) || !usable(&copy, a, b - a) {
                             return Err("the fed heap's copy, or too short");
                         }
@@ -6723,7 +6956,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         sources.push(o);
                         pieces.push((source, a, b));
                     }
-                    if !take(&mut reads, &mut writes, &sources, mine) {
+                    if !take_plan_keys(&mut reads, &mut writes, &sources, mine) {
                         return Err("its copies meet another card copy of the list");
                     }
                     Ok(Planned::Refresh(pieces))
