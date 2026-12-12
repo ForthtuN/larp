@@ -581,6 +581,7 @@ pub(crate) struct CopyUp {
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
 /// `ID3D12Resource` COM pointers per copy.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
@@ -588,6 +589,23 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+}
+
+impl<'a> CopyRef<'a> {
+    fn of(c: &'a CopyUp) -> Self {
+        Self { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len }
+    }
+
+    fn owned(send: &'a crate::shadow::OwnedSend) -> Self {
+        Self {
+            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            to: &send.copy.buffer,
+            from: &send.upload,
+            offset: send.offset,
+            at: 0,
+            len: send.len,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -630,11 +648,159 @@ mod copy_stream;
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
-    copy_runs_core(copies.len(), |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
+fn copy_runs(n: usize, get: impl Fn(usize) -> (usize, u64, u64), fast: bool) -> Vec<Vec<usize>> {
+    if fast && n >= 16 && n <= u32::MAX as usize
+        && let Some(run) = simple_copy_run(n, &get)
+    {
+        return vec![run];
+    }
+    copy_runs_core(n, get)
+}
+
+/// One run is enough if the writes to each destination are increasing and
+/// disjoint, except for repeated writes of its most recent exact span.
+/// The latter are entirely replaced by their last write. No sorting,
+/// interval-tree updates or second overlap pass are needed for this case.
+/// The existing emitter still chooses its usual ordering and coalescing.
+fn simple_copy_run(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<usize>> {
+    thread_local! {
+        static LAST_SPANS: std::cell::RefCell<FastMap<usize, (u64, u64, usize)>> =
+            std::cell::RefCell::new(FastMap::default());
+    }
+    LAST_SPANS.with(|cell| {
+        use std::collections::hash_map::Entry;
+        let mut last = cell.borrow_mut();
+        let mut kept = Vec::with_capacity(n);
+        let mut replaced = false;
+        let result = (|| {
+            for i in 0..n {
+                let (dst, at, len) = get(i);
+                let end = at.checked_add(len)?;
+                // Preserve the full planner for empty/saturated spans.
+                if len == 0 || end == u64::MAX {
+                    return None;
+                }
+                match last.entry(dst) {
+                    Entry::Occupied(mut entry) => {
+                        let (a, b, slot) = *entry.get();
+                        if (a, b) == (at, end) {
+                            kept[slot] = usize::MAX;
+                            replaced = true;
+                        } else if at < b {
+                            return None;
+                        }
+                        entry.insert((at, end, kept.len()));
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert((at, end, kept.len()));
+                    }
+                }
+                kept.push(i);
+            }
+            if replaced {
+                kept.retain(|&i| i != usize::MAX);
+            }
+            Some(kept)
+        })();
+        // No resource references or destination identities survive a batch.
+        // Bound retained CPU scratch even after an unusually large drain.
+        last.reuse();
+        result
     })
+}
+
+#[cfg(test)]
+mod cpuflow_buffer_copy_tests {
+    use super::{copy_runs, copy_runs_core, copy_stream, simple_copy_run};
+
+    fn check(batch: &[(usize, u64, u64)]) {
+        let get = |i| batch[i];
+        assert_eq!(copy_runs(batch.len(), get, true), copy_runs_core(batch.len(), get));
+    }
+
+    #[test]
+    fn cpuflow_buffer_copy_interleaved_destinations_and_exact_overwrites() {
+        let mut batch = Vec::new();
+        for at in 0..4 {
+            for dst in (0..64).rev() {
+                batch.push((dst, at * 16, 8));
+                if (dst + at as usize) % 3 == 0 {
+                    batch.push((dst, at * 16, 8));
+                }
+            }
+        }
+        assert!(simple_copy_run(batch.len(), |i| batch[i]).is_some());
+        check(&batch);
+        let all_same = vec![(3, 0, 64); 128];
+        assert_eq!(simple_copy_run(all_same.len(), |i| all_same[i]), Some(vec![127]));
+        check(&all_same);
+    }
+
+    #[test]
+    fn cpuflow_buffer_copy_falls_back_on_partial_or_out_of_order_writes() {
+        for tail in [(0, 4, 8), (0, 0, 4), (0, 0, 16), (0, 0, 0), (0, u64::MAX - 1, 1)] {
+            let mut batch: Vec<_> = (0..32).map(|dst| (dst, 0, 8)).collect();
+            batch.push(tail);
+            assert!(simple_copy_run(batch.len(), |i| batch[i]).is_none());
+            check(&batch);
+        }
+        assert!(simple_copy_run(2, |i| [(0, 16, 8), (0, 0, 8)][i]).is_none());
+        assert!(simple_copy_run(1, |_| (0, u64::MAX, 2)).is_none());
+        // A failed attempt must leave no stale map entries for the next batch.
+        assert_eq!(simple_copy_run(1, |_| (0, 0, 8)), Some(vec![0]));
+    }
+
+    #[test]
+    fn cpuflow_buffer_copy_simple_and_general_plans_agree() {
+        let mut seed = 87u64;
+        for trial in 0..256 {
+            let mut end = [0u64; 40];
+            let mut last = [None; 40];
+            let mut batch = Vec::new();
+            for _ in 0..(16 + trial) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let dst = ((seed >> 32) % 40) as usize;
+                let len = 1 + (seed >> 48) % 32;
+                let span = if seed & 3 == 0 {
+                    last[dst].unwrap_or((end[dst], len))
+                } else {
+                    (end[dst], len)
+                };
+                end[dst] = span.0 + span.1;
+                last[dst] = Some(span);
+                batch.push((dst, span.0, span.1));
+            }
+            assert!(simple_copy_run(batch.len(), |i| batch[i]).is_some());
+            check(&batch);
+        }
+    }
+
+    #[test]
+    fn cpuflow_buffer_copy_preserves_emitted_commands_and_classes() {
+        let mut batch = Vec::<copy_stream::Info>::new();
+        for at in 0..4 {
+            for dst in (1..=24).rev() {
+                batch.push((dst, dst % 3, at * 8, at * 8, 8, dst % 4));
+                if dst % 2 == 0 {
+                    batch.push((dst, dst % 5, at * 8, at * 16, 8, dst % 4));
+                }
+            }
+        }
+        let run = |fast, coalesce| {
+            let info = |i| batch[i];
+            let mut runs = copy_stream::prepare(batch.len(), info, || {
+                copy_runs(batch.len(), |i| (batch[i].0, batch[i].2, batch[i].4), fast)
+            });
+            (0..runs.len()).map(|r| {
+                let mut emitted = Vec::new();
+                runs.emit(r, info, coalesce, |i, len| emitted.push((i, len)));
+                emitted
+            }).collect::<Vec<_>>()
+        };
+        for coalesce in [false, true] {
+            assert_eq!(run(true, coalesce), run(false, coalesce));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1115,7 +1281,7 @@ pub(crate) fn copy_line(frames: f64) {
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
-            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+            if crate::cardzones::times() || crate::cpuflow::diagnostics() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
         };
     }
     copy_say!(
@@ -9449,9 +9615,14 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+        let fast = crate::cpuflow::buffer_copy_fast();
+        let (owned, up): (Vec<_>, Vec<_>) = if fast && owned_all.iter().all(|send| send.copy.readback().is_none()) {
+            // The common case needs no second vector or movement of its
+            // owned upload descriptors. Mixed batches keep stable partition.
+            (Vec::new(), owned_all)
+        } else {
+            owned_all.into_iter().partition(|send| send.copy.readback().is_some())
+        };
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -9463,41 +9634,35 @@ impl Host {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+            {
+                let pieces = &pieces;
+                let up = &up;
+                let heap = heap.as_ref();
+                if fast && total == pieces.len() {
+                    self.copy_send_indexed(number, total, |i| CopyRef::of(&pieces[i]));
+                } else if fast && total == up.len() {
+                    self.copy_send_indexed(number, total, |i| CopyRef::owned(&up[i]));
+                } else if fast && pieces.is_empty() && up.is_empty() {
+                    let (queued, buffer) = heap.expect("heap copy batch");
+                    self.copy_send_indexed(number, total, |i| {
+                        let q = &queued[i];
+                        CopyRef { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len }
                     });
+                } else {
+                    // Mixed batches retain the contiguous descriptors used
+                    // repeatedly by the planner and emitter's sort.
+                    let mut copies = Vec::with_capacity(total);
+                    copies.extend(pieces.iter().map(CopyRef::of));
+                    copies.extend(up.iter().map(CopyRef::owned));
+                    if let Some((queued, buffer)) = heap {
+                        copies.extend(queued.iter().map(|q| CopyRef {
+                            class: CopyClass::Heap, to: buffer, from: &q.buffer,
+                            offset: q.offset, at: q.at, len: q.len,
+                        }));
+                    }
+                    self.copy_send_refs(number, &copies);
                 }
             }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -9584,20 +9749,31 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let fast = crate::cpuflow::buffer_copy_fast();
+        let (owned, up): (Vec<_>, Vec<_>) = if fast && owned.iter().all(|send| send.copy.readback().is_none()) {
+            (Vec::new(), owned)
+        } else {
+            owned.into_iter().partition(|send| send.copy.readback().is_some())
+        };
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
-            self.copy_send(number, &copies);
+            if fast {
+                // The original OwnedSends already hold both resources
+                // through recording and submission; no COM clones needed.
+                self.copy_send_indexed(number, up.len(), |i| CopyRef::owned(&up[i]));
+            } else {
+                let copies: Vec<CopyUp> = up
+                    .iter()
+                    .map(|send| CopyUp {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    })
+                    .collect();
+                self.copy_send(number, &copies);
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -9700,39 +9876,47 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let refs: Vec<CopyRef<'_>> = copies
-            .iter()
-            .map(|c| CopyRef {
-                class: c.class,
-                to: &c.to,
-                from: &c.from,
-                offset: c.offset,
-                at: c.at,
-                len: c.len,
-            })
-            .collect();
+        if crate::cpuflow::buffer_copy_fast() {
+            self.copy_send_indexed(number, copies.len(), |i| CopyRef::of(&copies[i]));
+            return;
+        }
+        let refs: Vec<CopyRef<'_>> = copies.iter().map(CopyRef::of).collect();
         self.copy_send_refs(number, &refs);
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        self.copy_send_indexed(number, copies.len(), |i| copies[i]);
+    }
+
+    fn copy_send_indexed<'a>(&self, number: u64, n: usize, get: impl Fn(usize) -> CopyRef<'a>) {
         let _zone = larp_tracy::zone!("copy_send");
-        crate::record_stats::requested(copies.len());
-        if copies.is_empty() {
+        crate::record_stats::requested(n);
+        if n == 0 {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
-            let c = &copies[i];
+            let c = get(i);
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut plan = crate::cpuflow::Scope::new(crate::cpuflow::Phase::CopyPlan);
+        plan.items(n);
+        let mut runs = copy_stream::prepare(n, info, || {
+            copy_runs(n, |i| {
+                let c = get(i);
+                (c.to.as_raw() as usize, c.at, c.len)
+            }, crate::cpuflow::buffer_copy_fast())
+        });
+        drop(plan);
         let count = runs.len();
         if count == 0 {
             return;
         }
+        let mut recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::CopyRecord);
+        recording.items(count);
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
-                let c = &copies[i];
+                let c = get(i);
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
@@ -12751,7 +12935,7 @@ impl Host {
         cpuflow_prep.to(PrepStage::Textures, settled);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
-        cpuflow_prep.to(PrepStage::Buffers, settled);
+        cpuflow_prep.to(PrepStage::BufferOpenUses, settled);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12825,6 +13009,7 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        cpuflow_prep.to(PrepStage::BufferSends, settled);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
@@ -12842,10 +13027,12 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
+        cpuflow_prep.to(PrepStage::BufferSignal, settled);
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        cpuflow_prep.to(PrepStage::BufferSparse, settled);
         crate::sparse::send(self);
         cpuflow_prep.to(PrepStage::Card, settled);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);

@@ -63,7 +63,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Heap V2.8 compatibility with CPUFlow off, base, advanced and V2
+      - name: Heap V2.8 compatibility with CPUFlow off, base, advanced, V2 and V3
         if: github.ref == 'refs/heads/work/cpuflow-heap-compat'
         env:
           LARP_HEAP_TUNING: '1'
@@ -78,10 +78,11 @@ jobs:
           LARP_PERF_5499: '1'
         shell: pwsh
         run: |
-          foreach ($mode in @('off', 'base', 'advanced', 'v2')) {
+          foreach ($mode in @('off', 'base', 'advanced', 'v2', 'v3')) {
             $env:LARP_CPUFLOW = if ($mode -eq 'off') { '0' } else { '1' }
-            $env:LARP_CPUFLOW_ADVANCED = if ($mode -in @('advanced', 'v2')) { '1' } else { '0' }
+            $env:LARP_CPUFLOW_ADVANCED = if ($mode -in @('advanced', 'v2', 'v3')) { '1' } else { '0' }
             $env:LARP_CPUFLOW_V2 = if ($mode -eq 'v2') { '1' } else { '0' }
+            $env:LARP_CPUFLOW_V3 = if ($mode -eq 'v3') { '1' } else { '0' }
             cargo test --locked -p larp-gpu --lib texevents
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo test --locked -p larp-gpu --lib heaps::tests
@@ -90,7 +91,7 @@ jobs:
           cargo test --locked -p larp-gpu --lib texheap::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: CPUFlow V2 and scratch regression tests
+      - name: CPUFlow V3 and buffer regression tests
         env:
           LARP_HEAP_TUNING: '1'
           LARP_HEAP_V27: '1'
@@ -100,7 +101,8 @@ jobs:
           LARP_PERF_5498: '1'
           LARP_CPUFLOW: '1'
           LARP_CPUFLOW_ADVANCED: '1'
-          LARP_CPUFLOW_V2: '1'
+          LARP_CPUFLOW_V2: '0'
+          LARP_CPUFLOW_V3: '1'
           LARP_CPUFLOW_DIAG: '1'
         shell: pwsh
         run: |
@@ -109,6 +111,10 @@ jobs:
           cargo test --locked -p larp-gpu --lib scratch_vram_budget_tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib perf_5498_tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib copy_runs -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib copy_stream -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check diagnostics feature build
