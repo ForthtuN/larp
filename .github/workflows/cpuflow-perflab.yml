@@ -43,6 +43,8 @@ jobs:
         run: |
           cargo test --locked --release -p larp-loader --lib perflab_ -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath perflab-results/loader.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate report calculations
+        run: python -m unittest discover -s tools/perflab -p test_report.py
       - name: Summarize A/B results
         shell: pwsh
         run: |
