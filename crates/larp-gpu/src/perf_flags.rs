@@ -188,6 +188,26 @@ pub(crate) fn heap_fast_exists() -> bool {
     })
 }
 
+#[inline]
+pub(crate) fn heap_arena_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && heap_v27() && pr_5499_enabled(std::env::var("LARP_HEAP_ARENA_SINGLEFLIGHT").ok().as_deref());
+        tracing::info!(on, "Heap texture arena singleflight (LARP_HEAP_ARENA_SINGLEFLIGHT)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn heap_arena_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_ARENA_DIAG").ok().as_deref());
+        tracing::info!(on, "Heap texture arena diagnostics (LARP_HEAP_ARENA_DIAG)");
+        on
+    })
+}
+
 /// Optional V2.8 preparation of an upload backing heap on the ahead worker.
 #[inline]
 pub(crate) fn heap_v28_precreate() -> bool {
@@ -256,6 +276,8 @@ mod tests {
         assert_eq!(super::heap_split_pools(), v29 && enabled("LARP_HEAP_SPLIT_POOLS"));
         assert_eq!(super::heap_lock_diag(), enabled("LARP_HEAP_LOCK_DIAG"));
         assert_eq!(super::heap_fast_exists(), v29 && flag_on(std::env::var_os("LARP_HEAP_FAST_EXISTS").as_deref()));
+        assert_eq!(super::heap_arena_singleflight(), v29 && enabled("LARP_HEAP_ARENA_SINGLEFLIGHT"));
+        assert_eq!(super::heap_arena_diag(), enabled("LARP_HEAP_ARENA_DIAG"));
     }
 
     #[test]

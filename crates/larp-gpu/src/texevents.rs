@@ -1708,10 +1708,18 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 // queue accounting, and the original synchronous fallback are unchanged.
 fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let v28 = crate::perf_flags::heap_v28();
+    let coordinate = crate::perf_flags::heap_arena_singleflight();
     // On a miss, one immediate recheck lets a producer that has just
     // installed an arena or a standby satisfy this cut. No wait or spin.
-    let attempts = if v28 { 2 } else { 1 };
+    let ordinary_attempts = if v28 { 2 } else { 1 };
+    let attempts = ordinary_attempts + usize::from(coordinate);
+    let mut growth = None;
     for attempt in 0..attempts {
+        // All previous QUEUE guards have been dropped. Never wait here
+        // while holding QUEUE; the worker does not need ARENA_GROWTH.
+        if coordinate && attempt == ordinary_attempts {
+            growth = Some(lock_arena_growth());
+        }
         let diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
@@ -1737,11 +1745,14 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
         if let Some((cut, spare, hit)) = cut {
             let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT)
                 || (v28 && AHEAD_RECOVERING.load(Relaxed));
+            // The piece is already reserved. Wake the next producer before
+            // executing the callback; it will recheck under QUEUE.
+            drop(growth.take());
             let r = then(q, cut);
             drop(g);
             drop(diag);
             drop(spare);
-            if attempt != 0 {
+            if attempt != 0 && attempt < ordinary_attempts {
                 AHEAD_V28_COUNTS[3].fetch_add(1, Relaxed);
             }
             if hit {
@@ -1755,8 +1766,8 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
             return Some(r);
         }
     }
-    // A worker might still be making an arena. Do not wait, or change the
-    // existing behavior if the allocation fails.
+    // The ahead worker remains independent. With singleflight enabled,
+    // only one mandatory arena creator can reach this point at once.
     AHEAD_COUNTS[1].fetch_add(1, Relaxed);
     let made = make_upload(Want::Arena)?;
     let diag = crate::stream_diag::Scope::new("texevents.upload_queue_install");
@@ -1764,6 +1775,7 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(growth.take());
         drop(made);
         return None;
     }
@@ -1772,6 +1784,9 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
     // Try the standby even below the usual refill threshold, without
     // bypassing either cooldown or the single-slot admission rule.
     let refill = v28 || q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
+    // Publish the arena/cut before releasing the gate, but never hold it
+    // while calling the callback, destroying the old arena or refilling.
+    drop(growth.take());
     let r = then(q, cut);
     drop(g);
     drop(diag);
@@ -1783,6 +1798,76 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+static ARENA_GROWTH: Mutex<()> = Mutex::new(());
+
+fn lock_arena_growth() -> std::sync::MutexGuard<'static, ()> {
+    match ARENA_GROWTH.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _diag = crate::stream_diag::Scope::new("texevents.arena_growth_wait");
+            ARENA_GROWTH.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
+#[cfg(test)]
+mod arena_singleflight_tests {
+    use std::sync::{Barrier, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    // Deterministic two-stage miss/recheck model. Every thread observes
+    // the initial miss before any creator is allowed to publish capacity.
+    fn burst(coordinate: bool, demand: usize) -> u64 {
+        let queue = Mutex::new(0usize);
+        let growth = Mutex::new(());
+        let missed = Barrier::new(demand);
+        let attempts = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..demand {
+                let (queue, growth, missed, attempts) = (&queue, &growth, &missed, &attempts);
+                s.spawn(move || {
+                    assert_eq!(*queue.lock().unwrap(), 0);
+                    missed.wait();
+                    let _gate = coordinate.then(|| growth.lock().unwrap());
+                    if coordinate {
+                        let mut q = queue.lock().unwrap();
+                        if *q != 0 { *q -= 1; return; }
+                    }
+                    attempts.fetch_add(1, Relaxed);
+                    let mut q = queue.lock().unwrap();
+                    if *q == 0 { *q = 4; }
+                    *q -= 1;
+                });
+            }
+        });
+        attempts.load(Relaxed)
+    }
+
+    #[test]
+    fn recheck_prevents_redundant_creates_but_allows_real_demand() {
+        assert_eq!(burst(false, 10), 10);
+        assert_eq!(burst(true, 10), 3);
+        assert_eq!(burst(true, 16), 4);
+    }
+
+    #[test]
+    fn bounded_reader_can_decline_without_blocking_unbounded_reader() {
+        let queue = Mutex::new((256u64 << 20, 0usize));
+        let growth = Mutex::new(());
+        {
+            let _gate = growth.lock().unwrap();
+            let q = queue.lock().unwrap();
+            assert!(q.0 + (1 << 20) > (256 << 20));
+            assert_eq!(q.1, 0);
+            // Return without creating, dropping both guards.
+        }
+        let _gate = growth.try_lock().expect("a declined reader releases gate");
+        let mut q = queue.lock().unwrap();
+        q.1 += 1; // unbounded reader can still create an arena
+        assert_eq!(q.1, 1);
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

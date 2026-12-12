@@ -262,6 +262,8 @@ fn fullest_fit_legacy<'a, const COUNT: bool>(
 
 #[path = "heap_search_diag.rs"]
 mod search_diag;
+#[path = "heap_pool_lock.rs"]
+mod pool_lock;
 
 #[derive(Default)]
 struct Pool {
@@ -318,8 +320,8 @@ impl Drop for PendingMandatory<'_> {
 }
 
 fn priority_ram_ok(available: Option<u64>, before: bool, priority: bool) -> bool {
-    let floor = EXTRA_UPLOAD_RAM_FLOOR + if before { HEAP } else { 0 }
-        + if priority { HEAP } else { 0 };
+    if !priority { return precreate_ram_ok(available, before); }
+    let floor = EXTRA_UPLOAD_RAM_FLOOR + (if before { HEAP } else { 0 }) + HEAP;
     available.is_some_and(|bytes| bytes >= floor)
 }
 
@@ -416,6 +418,7 @@ fn pre_count(index: usize) {
 /// Cumulative bounded counters, read without the growth or pool locks.
 pub(crate) fn report_upload_growth() {
     search_diag::report();
+    pool_lock::report();
     if crate::perf_flags::heap_lock_diag() {
         GROWTH_LOG_BUDGET.store(16, Ordering::Relaxed);
         for (role, s) in GROWTH_WAIT_BY_OWNER.iter().enumerate() {
@@ -515,13 +518,9 @@ fn singleflight<'a, T>(
     }
 }
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn upload_measured_pools(upload: bool) -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    let wait = upload.then(|| crate::stream_diag::Scope::new("heaps.upload_pools_wait"));
-    let guard = pools();
+fn measured_pool(kind: usize, op: pool_lock::Op) -> pool_lock::Guard {
+    let wait = (kind == Kind::Upload as usize).then(|| crate::stream_diag::Scope::new("heaps.upload_pools_wait"));
+    let guard = pool_lock::lock(kind, op);
     drop(wait);
     guard
 }
@@ -615,7 +614,7 @@ impl PrecreateReservation {
 impl Drop for PrecreateReservation {
     fn drop(&mut self) {
         if self.0 {
-            pools()[Kind::Upload as usize].precreate_reserved = false;
+            pool_lock::lock(Kind::Upload as usize, pool_lock::Op::ReleaseReservation).precreate_reserved = false;
         }
     }
 }
@@ -666,7 +665,7 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
         match singleflight(
             &UPLOAD_GROWTH,
             &UPLOAD_GROWTH_STATS,
-            || probe_piece(kind, len),
+            || probe_piece_inner(kind, len, false),
         ) {
             GrowthPermit::Fit(piece) => Some(piece),
             GrowthPermit::Refused => None,
@@ -705,20 +704,24 @@ fn choose_piece(pool: &Pool, len: u64, fast_fit: bool) -> SearchChoice {
 }
 
 fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
+    probe_piece_inner(kind, len, true)
+}
+
+fn probe_piece_inner(kind: Kind, len: u64, allow_sample: bool) -> Probe<(ID3D12Heap, usize, u64)> {
     let fast_fit = crate::perf_flags::heap_v29_fast_fit();
-    let sample = search_diag::sample(kind);
+    let sample = if allow_sample { search_diag::sample(kind) } else { None };
+    // Allocate scratch only on sampled requests and before taking a pool lock.
+    let mut snapshot = sample.map(|_| search_diag::Snapshot::new());
     let wait = sample.map(|_| std::time::Instant::now());
-    let mut pools = upload_measured_pools(kind == Kind::Upload);
+    let mut pool = measured_pool(kind as usize, pool_lock::Op::Probe);
     let wait_ns = wait.map(|at| search_diag::ns(at.elapsed())).unwrap_or(0);
-    let pool = &mut pools[kind as usize];
-    // Both algorithms see the exact same immutable free ranges BEFORE take.
-    // Unsampled probes retain the original behavior; no shadow allocation.
-    let (fullest, measured) = if let Some(order) = sample {
-        let (choice, stats) = search_diag::compare(pool, len, order, fast_fit, wait_ns);
-        (choice, Some((order, stats)))
-    } else {
-        (choose_piece(pool, len, fast_fit), None)
-    };
+    let capture_ns = snapshot.as_mut().map_or(0, |snapshot| {
+        let start = std::time::Instant::now();
+        snapshot.capture(&pool);
+        search_diag::ns(start.elapsed())
+    });
+    // The real search is authoritative and runs exactly once under the lock.
+    let fullest = choose_piece(&pool, len, fast_fit);
     let result = if let Some((_, i, at, n)) = fullest
         && let Some(h) = pool.heaps[i].as_mut()
     {
@@ -729,8 +732,12 @@ fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
     } else {
         Probe::Miss
     };
-    drop(pools);
-    if let Some((order, measured)) = measured { search_diag::record(kind, order, measured); }
+    drop(pool);
+    // Never replay during the singleflight recheck, which owns the growth gate.
+    if let (Some(order), Some(snapshot)) = (sample, snapshot) {
+        let measured = search_diag::compare_snapshot(snapshot, len, order, fast_fit, fullest, wait_ns, capture_ns);
+        search_diag::record(kind, order, measured);
+    }
     result
 }
 
@@ -740,21 +747,33 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
     if priority && OPTIONAL_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
         PRIORITY_STATS[1].fetch_add(1, Ordering::Relaxed);
     }
-    let created = make_heap(device, kind);
+    let mut created = make_heap(device, kind);
     // A speculative make may have published capacity during the mandatory
     // driver call. Reuse it instead of installing an unnecessary heap.
     if priority {
-        let existing = {
-            let mut pools = upload_measured_pools(true);
-            let pool = &mut pools[Kind::Upload as usize];
-            let choice = choose_piece(pool, len, crate::perf_flags::heap_v29_fast_fit());
-            choice.and_then(|(_, i, at, n)| {
-                let h = pool.heaps[i].as_mut()?;
+        let (result, reused, warn) = {
+            let mut pool = measured_pool(kind as usize, pool_lock::Op::Install);
+            let choice = choose_piece(&pool, len, crate::perf_flags::heap_v29_fast_fit());
+            if let Some((_, i, at, n)) = choice
+                && let Some(h) = pool.heaps[i].as_mut()
+            {
                 h.free.take(at, n, len);
-                Some((h.heap.clone(), i, at))
-            })
+                (Some((h.heap.clone(), i, at)), true, false)
+            } else if let Some(heap) = created.take() {
+                let number = pool.install(Heap { heap: heap.clone(), free: Free::first_taken(HEAP, len) });
+                (Some((heap, number, 0)), false, false)
+            } else {
+                let warn = !pool.refused;
+                pool.refused = true;
+                (None, false, warn)
+            }
         };
-        if let Some(piece) = existing {
+        // The fit decision and installation/refusal above are atomic with
+        // respect to optional publication. Never release a driver heap locked.
+        if warn {
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        if reused {
             if let Some(heap) = created {
                 PRIORITY_STATS[2].fetch_add(1, Ordering::Relaxed);
                 crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
@@ -764,14 +783,17 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
             } else {
                 PRIORITY_STATS[3].fetch_add(1, Ordering::Relaxed);
             }
-            return Some(piece);
         }
+        return result;
     }
     let Some(heap) = created else {
-        let mut pools = upload_measured_pools(kind == Kind::Upload);
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
+        let warn = {
+            let mut pool = measured_pool(kind as usize, pool_lock::Op::Install);
+            let warn = !pool.refused;
             pool.refused = true;
+            warn
+        };
+        if warn {
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
         }
         return None;
@@ -780,7 +802,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
     };
-    let number = upload_measured_pools(kind == Kind::Upload)[kind as usize].install(made);
+    let number = measured_pool(kind as usize, pool_lock::Op::Install).install(made);
     Some((heap, number, 0))
 }
 
@@ -816,10 +838,10 @@ fn make_heap_with_origin(device: &ID3D12Device, kind: Kind, optional: bool) -> O
         let _origin = crate::perf_flags::heap_lock_diag().then(|| crate::stream_diag::Scope::new(
             if optional { "heaps.create_optional" } else { "heaps.create_mandatory" }
         ));
-        let began = crate::perf_flags::heap_search_diag().then(std::time::Instant::now);
+        let began = (crate::perf_flags::heap_search_diag() || crate::perf_flags::heap_lock_diag()).then(std::time::Instant::now);
         let result = unsafe { device.CreateHeap(&desc, &mut heap) };
         if let Some(began) = began {
-            search_diag::driver_create(kind, search_diag::ns(began.elapsed()), result.is_ok() && heap.is_some());
+            search_diag::driver_create(kind, optional, search_diag::ns(began.elapsed()), result.is_ok() && heap.is_some());
         }
         result
     };
@@ -848,8 +870,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let over_target = crate::perf_flags::heap_tuning() && kind == Kind::Card as usize
         && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     let released = {
-        let mut pools = upload_measured_pools(kind == Kind::Upload as usize);
-        let pool = &mut pools[kind];
+        let mut pool = measured_pool(kind, pool_lock::Op::Return);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let limit = retained_empty_limit(empty_limit(kind, pool.keep_extra_empty, over_target), pool.precreate_reserved);
@@ -879,8 +900,7 @@ fn trim_upload_spares() {
     let available = crate::host::available_physical_ram();
     let keep_extra = extra_upload_spare(available);
     let (released, changed, kept_empty) = {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut pool = pool_lock::lock(Kind::Upload as usize, pool_lock::Op::Trim);
         let changed = pool.keep_extra_empty != keep_extra;
         pool.keep_extra_empty = keep_extra;
         let limit = retained_empty_limit(empty_limit(Kind::Upload as usize, keep_extra, false), pool.precreate_reserved);
@@ -914,8 +934,7 @@ pub(crate) fn trim_empty() {
         return;
     }
     let released: Vec<Heap> = {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Card as usize];
+        let mut pool = pool_lock::lock(Kind::Card as usize, pool_lock::Op::Trim);
         let mut out = Vec::new();
         for slot in &mut pool.heaps {
             if slot.as_ref().is_some_and(Heap::empty)
@@ -1055,6 +1074,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     }
     let len = piece_len(size).ok_or(Failed)?;
     let priority = crate::perf_flags::heap_priority_growth();
+    let _ = crate::perf_flags::heap_fast_exists();
     // Keep an independent optional gate until the reservation is completed.
     let _optional = if priority {
         let Some(guard) = try_precreate_gate(&OPTIONAL_GROWTH) else {
@@ -1075,8 +1095,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         return Err(Failed);
     }
     {
-        let mut pools = upload_measured_pools(true);
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Reserve);
         match pool.precreate_decision(len, pool.precreate_reserved) {
             PrecreateDecision::Fit => { pre_count(PRE_FIT); return Ok(()); }
             PrecreateDecision::Refused => { pre_count(PRE_REFUSED); return Err(Failed); }
@@ -1105,8 +1124,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     };
     let available = crate::host::available_physical_ram();
     let result = {
-        let mut pools = upload_measured_pools(true);
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Install);
         if !priority_ram_ok(available, false, priority) {
             pre_count(PRE_PRESSURE);
             Err(Failed)
@@ -1119,7 +1137,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
                 PrecreateDecision::Cap => { pre_count(PRE_CAP); Err(NoFit) }
                 PrecreateDecision::Make => {
                     pool.install(Heap { heap, free: Free::first_taken(HEAP, 0) });
-                    reservation.complete(pool);
+                    reservation.complete(&mut pool);
                     pre_count(PRE_INSTALLED);
                     return Ok(());
                 }
@@ -1309,7 +1327,10 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    // One guard at a time: legacy mode shares one mutex across kinds.
+    let heaps = (0..4).map(|kind| {
+        pool_lock::lock(kind, pool_lock::Op::Count).heaps.iter().flatten().count() as u64
+    }).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -1338,6 +1359,32 @@ mod tests {
             fullest_fit_fast(heaps.iter().chain(std::iter::once(&tight)).enumerate(), 2 * STEP, true),
             Some((2 * STEP, 3, 0, 2 * STEP))
         );
+    }
+
+    #[test]
+    fn existence_check_preserves_first_and_best_fit_truth() {
+        let mut free = Free::first_taken(HEAP, 0);
+        for len in [STEP, 2 * STEP, MOST, HEAP, HEAP + STEP] {
+            assert_eq!(free.has_fit(len), free.fit_policy(len, false).is_some());
+            assert_eq!(free.has_fit(len), free.fit_policy(len, true).is_some());
+        }
+        free = Free { pieces: BTreeMap::from([(0, STEP), (2 * STEP, STEP)]), bytes: 2 * STEP };
+        assert!(!free.has_fit(2 * STEP));
+        assert!(free.has_fit(STEP));
+    }
+
+    #[test]
+    fn priority_reservation_margin_and_pending_lifetime() {
+        assert!(!priority_ram_ok(Some(EXTRA_UPLOAD_RAM_FLOOR + HEAP), true, true));
+        assert!(priority_ram_ok(Some(EXTRA_UPLOAD_RAM_FLOOR + 2 * HEAP), true, true));
+        let counter = AtomicU32::new(0);
+        {
+            let _a = PendingMandatory::new(&counter, true);
+            let _b = PendingMandatory::new(&counter, true);
+            let _off = PendingMandatory::new(&counter, false);
+            assert_eq!(counter.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
     #[test]

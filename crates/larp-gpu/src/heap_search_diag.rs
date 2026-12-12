@@ -185,10 +185,11 @@ static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static CAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static BUDGET: [AtomicU64; 4] = [const { AtomicU64::new(PAIRS_PER_REPORT) }; 4];
 // All driver create calls when enabled, not just slow events.
-static CREATE: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
+static CREATE: [[[AtomicU64; 4]; 2]; 4] =
+    [const { [const { [const { AtomicU64::new(0) }; 4] }; 2] }; 4];
 
-pub(super) fn driver_create(kind: Kind, wall: u64, ok: bool) {
-    let s = &CREATE[kind as usize];
+pub(super) fn driver_create(kind: Kind, optional: bool, wall: u64, ok: bool) {
+    let s = &CREATE[kind as usize][usize::from(optional)];
     s[0].fetch_add(1, Relaxed);
     s[1].fetch_add(u64::from(!ok), Relaxed);
     s[2].fetch_add(wall, Relaxed);
@@ -197,6 +198,7 @@ pub(super) fn driver_create(kind: Kind, wall: u64, ok: bool) {
 
 // Called under the original POOLS guard. No new lock, allocation, logging,
 // heap creation or mutation. Only the configured search result is used.
+#[allow(dead_code)]
 pub(super) fn compare(
     pool: &Pool, len: u64, fast_first: bool, active_fast: bool,
     wait_ns: u64,
@@ -306,7 +308,8 @@ pub(super) fn record(kind: Kind, fast_first: bool, sample: Totals) {
 }
 
 pub(super) fn report() {
-    if !crate::perf_flags::heap_search_diag() { return; }
+    let search = crate::perf_flags::heap_search_diag();
+    if !search && !crate::perf_flags::heap_lock_diag() { return; }
     // The existing reporting cadence is approximately five seconds.
     for budget in &BUDGET { budget.store(PAIRS_PER_REPORT, Relaxed); }
     let snapshot = TOTALS.try_lock().ok().map(|t| *t);
@@ -314,13 +317,20 @@ pub(super) fn report() {
     let best_fit = crate::perf_flags::heap_tuning();
     // Log only after releasing diagnostic lock. Never scan POOLS here.
     for i in 0..LABELS.len() {
-        let [creates, create_failed, create_wall_ns, create_max_ns] =
-            CREATE[i].each_ref().map(|a| a.load(Relaxed));
+        for (origin, counts) in CREATE[i].iter().enumerate() {
+            let [creates, create_failed, create_wall_ns, create_max_ns] =
+                counts.each_ref().map(|a| a.load(Relaxed));
+            if creates != 0 {
+                tracing::info!(kind = LABELS[i],
+                    origin = if origin == 0 { "mandatory" } else { "optional" },
+                    creates, create_failed, create_wall_ns, create_max_ns,
+                    "heap driver creation cumulative");
+            }
+        }
         let dropped = DROPPED[i].load(Relaxed);
         let capped = CAPPED[i].load(Relaxed);
-        if creates != 0 || dropped != 0 || capped != 0 {
-            tracing::info!(kind = LABELS[i], creates, create_failed, create_wall_ns, create_max_ns,
-                dropped, capped, "heap paired search driver cumulative");
+        if search && (dropped != 0 || capped != 0) {
+            tracing::info!(kind = LABELS[i], dropped, capped, "heap paired search coverage cumulative");
         }
     }
     for (is_replay, snapshot) in [(false, snapshot), (true, replay)] {
