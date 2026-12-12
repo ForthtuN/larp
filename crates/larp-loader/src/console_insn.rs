@@ -844,7 +844,7 @@ fn resident_writable_end(at: u64) -> Option<u64> {
     } != 0;
     let end = resident_prefix_end(first, asked, info.iter().map(|entry| {
         // SAFETY: plain data the query filled in; read only on success.
-        unsafe { entry.VirtualAttributes.Flags } as u64
+        (unsafe { entry.VirtualAttributes.Flags }) as u64
     }));
     let counter = if end.is_some() { &RESIDENT_ANSWERS } else { &RESIDENT_MISSES };
     counter.fetch_add(1, Relaxed);
