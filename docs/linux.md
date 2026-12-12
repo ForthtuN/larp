@@ -97,7 +97,7 @@ Once configured, you can start the game simply with:
 ### NVIDIA
 
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
-- Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
+- Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` when `nvngx_dlssg.dll` is linked. The frame generator is deliberately left unnamed: DLSS frame generation needs an RTX 40 or newer card (NGX answers `0xBAD00001` `FeatureNotSupported` on RTX 20/30), and a generator named there is never replaced when it fails, so naming DLSS's leaves frame generation off for the whole run. Unnamed, DLSS's generates where it can and FSR's where it cannot; set `LARP_FRAME_GENERATOR` to pin one.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
 
 ### AMD
@@ -133,6 +133,10 @@ Set `LARP_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 ---
 
 ## Troubleshooting
+
+After reproducing a problem, run `./linux/run.sh --zip-logs` with the same Linux configuration as the game. It collects the configured play log, settings, per-title crash logs, and `stalls.log` from `LARP_DATA_DIR` if the GPU stall reporter wrote it. Review the archive before sharing it.
+
+If you run `larp.exe zip-logs` directly, set `LARP_DATA_DIR` to the same Wine path used during play to include that run’s `stalls.log`. The GPU stall reporter writes this file only when the variable is set. The launcher exports it for both play and collection.
 
 - **NVIDIA clothing stretches into flickering spikes.** Try prefixing your usual `./linux/run.sh` command with `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` for one run. If you already disable other extensions, keep those entries and add `VK_NV_raw_access_chains` to the list. On an RTX 5090 with `v1.3.1-linux-rc.3`, the spikes returned when the extension was re-enabled and disappeared again when disabled. [Same-scene comparisons in #4615](https://github.com/larpcity/larp/issues/4615#issuecomment-7580666968)
 - **NVIDIA hang when changing graphics settings with MVFG 2x**. If the game hangs when you change global illumination in the world, start a fresh run with `LARP_FRAME_GENERATION=off` before your usual `./linux/run.sh` command. On v1.3.0-linux, an RTX 3060 12 GB using GE-Proton 11-16 kept rendering after lowering global illumination, both on its own and after lowering sun shadows. [Reporter’s two retests](https://github.com/larpcity/larp/issues/4761#issuecomment-7562090225)

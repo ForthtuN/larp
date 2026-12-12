@@ -10,6 +10,8 @@ import statistics
 HOST = {
     "ms": r"fps, ([\d.]+) ms/frame",
     "prep": r"\(([\d.]+) ms preparing",
+    "gpu_wait_ms": r"; ([\d.]+) ms on the GPU",
+    "gpu_busy_pct": r"the card about ([\d.]+)% busy",
     "draws": r"(\d+) draws/frame",
     "dropped": r"dropped per frame: ([\d.]+)",
 }
@@ -83,7 +85,7 @@ _CONTINUATION_FRAGMENTS = (
     "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of",
 )
 _WORD_ENDINGS = frozenset({
-    "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
+    "about", "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
     "over", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
     "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
@@ -144,6 +146,8 @@ def _join_needs_space(previous, physical):
     before, after = previous[-1], physical[0]
     if before in ",;:":
         return after.isalnum()
+    if before == "%" and after.isalpha():
+        return True
     if before.isdigit() and after.isalpha():
         return True
     if previous.endswith("'s") and after.isalnum():
@@ -220,6 +224,9 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 p95=number(timing, r"95th percentile ([\d.]+)"),
                 worst=number(timing, r"longest ([\d.]+)"),
             )
+            total = re.search(r"\btotal interval (\d+) us\b", line)
+            if total:
+                row["present_us"] = int(total[1])
         elif row and "dropped per frame:" in line:
             if "ms" in row:
                 # Another FPS report without a presents marker starts an untracked window.
@@ -261,8 +268,28 @@ def summarize(rows):
         ]
         return round(max(ratios), 2) if ratios else None
 
+    def window_values(key):
+        return [r[key] for r in rows if r.get(key) is not None]
+
+    def window_percentile(key, fraction):
+        values = sorted(window_values(key))
+        if not values:
+            return None
+        rank = (len(values) - 1) * fraction
+        lower = int(rank)
+        upper = min(lower + 1, len(values) - 1)
+        return round(
+            values[lower] + (values[upper] - values[lower]) * (rank - lower),
+            3,
+        )
+
     changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD)}
+    measured = [r for r in rows if r.get("present_us", 0) > 0]
+    present_us = sum(r["present_us"] for r in measured)
+    present_frames = sum(r["frames"] for r in measured)
+    gpu_times = window_values("gpu_wait_ms")
+    gpu_busy = window_values("gpu_busy_pct")
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -275,7 +302,15 @@ def summarize(rows):
         windows=len(rows),
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
+        present_fps=round(1_000_000 * present_frames / present_us, 2) if present_us else None,
+        present_frames=present_frames,
         median_window_p95=statistics.median(r["p95"] for r in rows),
+        median_window_gpu_wait_ms=statistics.median(gpu_times) if gpu_times else None,
+        p95_window_gpu_wait_ms=window_percentile("gpu_wait_ms", 0.95),
+        peak_window_gpu_wait_ms=max(gpu_times, default=None),
+        median_window_gpu_busy_pct=statistics.median(gpu_busy) if gpu_busy else None,
+        p95_window_gpu_busy_pct=window_percentile("gpu_busy_pct", 0.95),
+        peak_window_gpu_busy_pct=max(gpu_busy, default=None),
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
         worst=max(r["worst"] for r in rows),
         **metrics,

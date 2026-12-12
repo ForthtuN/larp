@@ -71,21 +71,56 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then), whether AMD BVH atomic fences are active, and the
+        // switches whose default depends on the host (`LARP_HEAP_FIRST_LANE`,
+        // `LARP_COHERENT_VIEWS`, `LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`) as this
+        // host takes them, and `LARP_DEFER_DISCARDS` as read: their names in
+        // `SWITCHES` below see only what the environment says. And the
+        // NVIDIA float forms (`LARP_HOST_FLOAT`), which are 0 on any other
+        // host.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::heap_first_lane_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::defer_pixel_discards()),
+            // Whether functions return from one block (under Wine).
+            u8::from(larp_shader::emit::single_return()),
+        ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether pixel shaders keep the console's own waterfall loops (Windows RDNA 1),
+        // separating enabled vs. disabled translations within the same build (even when
+        // `LARP_PS_KEEP_WATERFALL` is unset and resolved from the host default). Adding
+        // `LARP_PS_KEEP_WATERFALL` to `SWITCHES` and modifying `larp-shader` sources already
+        // gives every host a fresh cache identity once.
+        if larp_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
+        // This hashes their raw text only. A switch read with
+        // `larp_core::switch`'s words also has its resolved value hashed
+        // above, because those words are not among the translator's sources.
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
+            hash.update(&[0]);
+        }
+        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+        // included (the host device is made by now, as for the fences above): nothing when
+        // it takes no program, so the keys of other hosts stay as they were.
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.

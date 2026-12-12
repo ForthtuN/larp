@@ -495,7 +495,7 @@ pub(crate) fn in_class(class: Class, at: usize) -> bool {
 /// The final ranges sharing a byte with `[from, to)`, in address order
 /// (diagnostics: the write-combined heap's refreshes are classified by
 /// them).
-#[cfg(feature = "diagnostics")]
+#[cfg(any(feature = "diagnostics", test))]
 pub(crate) fn meeting(from: usize, to: usize) -> Vec<Arc<Final>> {
     if !touches(from, to) {
         return Vec::new();
@@ -1079,7 +1079,7 @@ pub(crate) mod check {
                      lock of the title's is open on a final range, so a change is a write outside every lock seen",
                 ),
             };
-            let on = std::env::var_os(variable).is_some_and(|v| v == "1");
+            let on = std::env::var_os(variable).is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
             if on {
                 tracing::debug!("{words}");
             }
