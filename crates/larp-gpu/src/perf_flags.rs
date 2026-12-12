@@ -208,6 +208,29 @@ pub(crate) fn heap_arena_diag() -> bool {
     })
 }
 
+// V3 policies are independent opt-ins. V2.9 remains the default/reference
+// when every new policy flag is off, even in a V3 executable.
+macro_rules! heap_v30_flag {
+    ($name:ident, $env:literal, $description:literal, $requires_v29:expr) => {
+        #[inline]
+        pub(crate) fn $name() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = (!$requires_v29 || heap_v29())
+                    && pr_5499_enabled(std::env::var($env).ok().as_deref());
+                tracing::info!(on, $description);
+                on
+            })
+        }
+    };
+}
+heap_v30_flag!(heap_v30_heapfeed, "LARP_HEAP_V30_HEAPFEED", "Heap V3 heapfeed singleflight", true);
+heap_v30_flag!(heap_v30_predict, "LARP_HEAP_V30_PREDICT", "Heap V3 predicted backing reserve", true);
+heap_v30_flag!(heap_v30_adaptive, "LARP_HEAP_V30_ADAPTIVE", "Heap V3 adaptive reserve retention", true);
+heap_v30_flag!(heap_v30_standby, "LARP_HEAP_V30_STANDBY", "Heap V3 adaptive standby", true);
+heap_v30_flag!(heap_v30_diag, "LARP_HEAP_V30_DIAG", "Heap V3 source latency diagnostics", false);
+heap_v30_flag!(heap_v30_trace, "LARP_HEAP_V30_TRACE", "Heap V3 bounded workload recording", false);
+
 /// Optional V2.8 preparation of an upload backing heap on the ahead worker.
 #[inline]
 pub(crate) fn heap_v28_precreate() -> bool {
@@ -278,6 +301,12 @@ mod tests {
         assert_eq!(super::heap_fast_exists(), v29 && flag_on(std::env::var_os("LARP_HEAP_FAST_EXISTS").as_deref()));
         assert_eq!(super::heap_arena_singleflight(), v29 && enabled("LARP_HEAP_ARENA_SINGLEFLIGHT"));
         assert_eq!(super::heap_arena_diag(), enabled("LARP_HEAP_ARENA_DIAG"));
+        assert_eq!(super::heap_v30_heapfeed(), v29 && enabled("LARP_HEAP_V30_HEAPFEED"));
+        assert_eq!(super::heap_v30_predict(), v29 && enabled("LARP_HEAP_V30_PREDICT"));
+        assert_eq!(super::heap_v30_adaptive(), v29 && enabled("LARP_HEAP_V30_ADAPTIVE"));
+        assert_eq!(super::heap_v30_standby(), v29 && enabled("LARP_HEAP_V30_STANDBY"));
+        assert_eq!(super::heap_v30_diag(), enabled("LARP_HEAP_V30_DIAG"));
+        assert_eq!(super::heap_v30_trace(), enabled("LARP_HEAP_V30_TRACE"));
     }
 
     #[test]
