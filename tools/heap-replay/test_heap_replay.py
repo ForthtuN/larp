@@ -1,9 +1,11 @@
 import json
+import io
+import gzip
 import unittest
 
 from heap_replay import (
     HEAP, MIB, STEP, InvalidTrace, Policy, Request, logical_requests,
-    read_trace, report, simulate,
+    read_trace, read_sealed_prefix, report, simulate,
 )
 
 UPLOAD_HEAP = 1 << 32
@@ -208,7 +210,7 @@ class TraceTests(unittest.TestCase):
         result = read_trace(fixture(*rows)).physical_report()["heapfeed_logical_cuts"]
         self.assertEqual(result, {"started": 2, "succeeded": 1,
                                  "cancelled_or_failed": 1, "open": 0,
-                                 "bytes_requested": 256})
+                                 "bytes_requested": 256, "cancelled_cut_ids": [3]})
         bad = rows.copy()
         bad[4] = ("logical_cut_end", 99, 1)
         self.assert_invalid(bad, "unknown or repeated")
@@ -220,6 +222,80 @@ class TraceTests(unittest.TestCase):
                 ("demand_end", 3, 1, 13), ("demand_end", 2, 1, 12),
                 ("demand_end", 1, 1, 11), END]
         self.assertEqual(read_trace(fixture(*rows)).physical_report()["open_demands"], 0)
+
+    def test_sealed_prefix_discards_only_valid_tail_and_partial_last_line(self):
+        body = "\n".join(fixture(START, SEAL, ("ram", 1), SEAL, ("ram", 2))) + "\n"
+        trace = read_sealed_prefix(io.StringIO(body + '{"s": 3, "event": "ra'))
+        self.assertEqual(trace.ram_samples, 1)
+        self.assertEqual(trace.prefix_selection, {
+            "mode": "last sealed prefix", "selected_lines": 4,
+            "discarded_complete_lines": 1, "discarded_partial_last_line": True,
+            "full_session_claim": False,
+        })
+        for extra in ('{"s": 3, "event": "ra\n', 'garbage',
+                      '{"s": 3, "event": "ram"}'):
+            with self.subTest(extra=extra), self.assertRaises(InvalidTrace):
+                read_sealed_prefix(io.StringIO(body + extra))
+
+    def test_sealed_prefix_rejects_lost_marker_and_invalid_semantic_tail(self):
+        for tail in [
+            ("checkpoint", 1, 0, 1),
+            ("trace_end", 0, 1, 1),
+            ("heap_remove", UPLOAD_HEAP, 1),
+        ]:
+            with self.subTest(tail=tail), self.assertRaises(InvalidTrace):
+                read_sealed_prefix(io.StringIO("\n".join(fixture(START, SEAL, tail))))
+
+    def test_sealed_prefix_gzip_seek(self):
+        body = "\n".join(fixture(START, SEAL, ("ram", 1))) + "\n"
+        with gzip.GzipFile(fileobj=io.BytesIO(gzip.compress(body.encode()))) as compressed:
+            with io.TextIOWrapper(compressed, encoding="utf-8-sig") as file:
+                trace = read_sealed_prefix(file)
+        self.assertEqual(trace.ram_samples, 0)
+        self.assertEqual(trace.prefix_selection["discarded_complete_lines"], 1)
+
+    def test_reservation_replaces_slot_without_double_count(self):
+        rows = [START, ("reserve_limit", 1, 1, 0, 100),
+                ("reserve_begin", 1, 1, 1), ("heap_install", UPLOAD_HEAP, HEAP, 1, 1),
+                ("reserve_end", 1, 1), END]
+        result = read_trace(fixture(*rows)).physical_report()["upload_reservations"]
+        self.assertEqual(result["installed"], 1)
+        self.assertEqual(result["peak_empty_plus_reserved_observed"], 1)
+        self.assertFalse(result["active_at_seal"])
+        self.assert_invalid(rows[:3] + [("reserve_end", 1, 1), END], "outcome")
+        self.assert_invalid(rows[:3] + [("reserve_begin", 1, 1, 1), END], "duplicate")
+        self.assert_invalid(rows[:2] + [
+            ("heap_install", UPLOAD_HEAP, HEAP, 1),
+            ("reserve_begin", 1, 1, 1), END], "policy cap")
+        self.assert_invalid(rows[:3] + [("reserve_limit", 1, 1, 0, 100), END], "state")
+
+    def test_arena_activation_and_origin(self):
+        rows = [START, ("demand_start", 1, 64, 4), ("demand_end", 1, 1, 4),
+                ("arena_install", 9, 64, 4, 1, 1),
+                ("arena_activate", 9, 4), ("arena_cut", 9, 0, 16, 0, 4), END]
+        trace = read_trace(fixture(*rows))
+        self.assertEqual(trace.arena_activations, 1)
+        self.assertEqual(trace.source_report()["texture_ahead"]["origin_arena_installs"], 1)
+        self.assert_invalid(rows[:4] + rows[5:], "before activation")
+        self.assert_invalid(rows[:5] + [("arena_activate", 9, 4), END], "standby")
+        self.assert_invalid(rows[:3] + [("arena_install", 9, 64, 4, 1, 99), END], "origin")
+
+    def test_source_full_durations_and_inclusive_allocations(self):
+        rows = [START, ("demand_start", 1, STEP, 13),
+                ("demand_start", 2, STEP, 8, 1, 0x101),
+                ("probe", 1, STEP, 0), ("driver_begin", 3, 1, HEAP, 0, 2),
+                ("driver_end", 3, 1, HEAP, 0, 1),
+                ("heap_install", UPLOAD_HEAP, HEAP, 1),
+                ("alloc", UPLOAD_HEAP, 0, STEP, 2, 1),
+                ("demand_end", 2, 1, 8), ("demand_end", 1, 1, 13), END]
+        trace = read_trace(fixture(*rows))
+        source = trace.source_report()
+        self.assertEqual(source["physical"]["parent_driver_calls"], 1)
+        self.assertEqual(source["physical"]["direct_allocs"], 1)
+        self.assertEqual(source["host_upload"]["direct_allocs"], 0)
+        self.assertEqual(source["host_upload"]["inclusive_allocs"], 1)
+        self.assertEqual(source["host_upload"]["p999_duration_ns"], 8_000_000)
+        self.assert_invalid(rows[:4] + [("driver_begin", 3, 1, HEAP, 0, 99), END], "not active")
 
 
 class ModelTests(unittest.TestCase):

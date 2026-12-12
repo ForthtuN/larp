@@ -3,6 +3,7 @@ import argparse
 from bisect import bisect_left
 from dataclasses import dataclass, field
 import heapq
+import gzip
 import itertools
 import json
 from pathlib import Path
@@ -16,6 +17,10 @@ UPLOAD = 1
 MAX_U64 = (1 << 64) - 1
 FIELDS = ("s", "t_ns", "thread", "event", "a", "b", "c", "d", "e")
 SOURCES = set(range(1, 14))
+SOURCE_NAMES = ("unattributed", "texture_logical", "texture_arena", "texture_own",
+                "texture_ahead", "heapfeed_logical", "staging_arena", "staging_own",
+                "physical", "precreate", "tiles", "host_list_upload",
+                "scratch_spill", "host_upload")
 
 
 class InvalidTrace(ValueError):
@@ -35,14 +40,27 @@ def strict_object(pairs):
     return result
 
 
-def events(lines):
+def events(lines, partial_tail=None):
     """Sequence is authoritative; timestamps sampled on different threads may invert."""
     expected = 0
     terminal = False
+    seen_checkpoint = False
     for line_number, line in enumerate(lines, 1):
         try:
             require(not terminal, "data follows terminal trace_end")
-            row = json.loads(line, object_pairs_hook=strict_object)
+            try:
+                row = json.loads(line, object_pairs_hook=strict_object)
+            except json.JSONDecodeError as exc:
+                # Only a final unterminated writer fragment is recoverable.
+                # Bad complete lines and schema errors always remain fatal.
+                if (partial_tail is not None and seen_checkpoint
+                        and not line.endswith(("\n", "\r"))
+                        and line.lstrip().startswith("{")
+                        and (exc.pos >= len(line.rstrip()) - 1
+                             or exc.msg.startswith("Unterminated string"))):
+                    partial_tail.append(line_number)
+                    return
+                raise
             require(isinstance(row, dict) and set(row) == set(FIELDS), "wrong fields")
             for key in FIELDS:
                 if key != "event":
@@ -54,6 +72,7 @@ def events(lines):
             if row["event"] not in ("checkpoint", "trace_end"):
                 expected += 1
             terminal = row["event"] == "trace_end"
+            seen_checkpoint |= row["event"] == "checkpoint"
             yield tuple(row[k] for k in FIELDS)
         except (ValueError, TypeError) as exc:
             raise InvalidTrace(f"line {line_number}: {exc}") from exc
@@ -114,6 +133,12 @@ class Demand:
     cuts: list = field(default_factory=list)
     end: int = None
     success: bool = None
+    raw_start: int = 0
+    raw_end: int = None
+    arena_cuts: int = 0
+    arena_bytes: int = 0
+    arena_installs: int = 0
+    driver_calls: int = 0
 
 
 @dataclass
@@ -132,6 +157,8 @@ class Arena:
     source: int
     fence: int = 0
     waiting: int = 0
+    standby: bool = False
+    origin: int = 0
 
 
 class Trace:
@@ -166,6 +193,18 @@ class Trace:
         self.ram_samples = 0
         self.unknown_ram_samples = 0
         self.source_waits = {}
+        self.prefix_selection = None
+        self.reserve_active = False
+        self.reserve_published = False
+        self.reserve_limit = None
+        self.reserve_begins = 0
+        self.reserve_ends = 0
+        self.reserve_installs = 0
+        self.reserve_peak_empty_plus_reserved = 0
+        self.reserve_limit_samples = 0
+        self.arena_activations = 0
+        self.unattributed_allocs = 0
+        self.unattributed_alloc_bytes = 0
         self.upload_installs = 0
         self.upload_capacities = set()
         self.upload_removes = 0
@@ -186,6 +225,10 @@ class Trace:
     def current(self, thread):
         stack = self.active.get(thread, [])
         return stack[-1] if stack else 0
+
+    def upload_empties(self):
+        return sum(not h.occupied for ident, h in self.heaps.items()
+                   if ident >> 32 == UPLOAD)
 
     def process(self, row):
         seq, time, thread, event, a, b, c, d, e = row
@@ -218,6 +261,11 @@ class Trace:
         elif event == "heap_install":
             require(a not in self.heaps and c < 4 and a >> 32 == c and b > 0
                     and d in (0, 1) and e == 0, "invalid heap install")
+            if c == UPLOAD and d and self.reserve_active:
+                require(not self.reserve_published, "duplicate reserved heap publication")
+                require(self.upload_empties() < self.reserve_limit,
+                        "reserved heap installation exceeds current policy cap")
+                self.reserve_published = True
             self.heaps[a] = Ranges(b)
             if c == UPLOAD:
                 self.upload_capacities.add(b)
@@ -245,6 +293,9 @@ class Trace:
             if d:
                 self.demand(d).cuts.append(cut)
                 require(self.current(thread) == d, "allocation demand is not current")
+            else:
+                self.unattributed_allocs += 1
+                self.unattributed_alloc_bytes += c
             if a >> 32 == UPLOAD:
                 self.upload_cuts.append(cut)
         elif event == "free":
@@ -280,6 +331,8 @@ class Trace:
             require(a not in self.seen_drivers and b < 4 and c > 0 and d in (0, 1),
                     "invalid or duplicate driver begin")
             self.seen_drivers.add(a)
+            if e:
+                self.demand(e).driver_calls += 1
             self.drivers[a] = (time, b, c, d)
         elif event == "driver_end":
             require(a in self.drivers and self.drivers[a][1:] == (b, c, d)
@@ -298,7 +351,8 @@ class Trace:
             if c in (8, 10):
                 require(e & ~0x103 == 0 and b > 0 and b <= 32 * MIB and b % STEP == 0,
                         "invalid physical request flags/size")
-            self.demands[a] = Demand(self.model_time, thread, b, c, d, e)
+            self.demands[a] = Demand(self.model_time, thread, b, c, d, e,
+                                     raw_start=time)
             self.active.setdefault(thread, []).append(a)
         elif event == "demand_end":
             demand = self.demand(a)
@@ -306,6 +360,8 @@ class Trace:
                     and self.current(thread) == a, "demand end does not match current demand")
             require(thread not in self.pending_probe, "demand ends with unmatched fit")
             demand.end = self.model_time
+            require(time >= demand.raw_start, "same-thread demand timestamp reversed")
+            demand.raw_end = time
             demand.success = bool(b)
             self.active[thread].pop()
         elif event == "fence":
@@ -317,19 +373,34 @@ class Trace:
             require(a not in self.seen_arenas and b > 0 and c in SOURCES and d in (0, 1),
                     "invalid arena install")
             self.seen_arenas.add(a)
-            self.arenas[a] = Arena(Ranges(b), c)
+            if e:
+                require(e in self.demands, "unknown arena origin demand")
+                self.demands[e].arena_installs += 1
+            self.arenas[a] = Arena(Ranges(b), c, standby=c == 4 and bool(d),
+                                   origin=e)
+        elif event == "arena_activate":
+            require(a in self.arenas and b == 4 and (c, d, e) == (0, 0, 0),
+                    "invalid arena activation")
+            arena = self.arenas[a]
+            require(arena.source == 4 and arena.standby,
+                    "activation requires a source-4 standby arena")
+            arena.standby = False
+            self.arena_activations += 1
         elif event == "arena_cut":
             require(a in self.arenas and self.arenas[a].source == e,
                     "cut on unknown/wrong arena")
             arena = self.arenas[a]
+            require(not arena.standby, "standby arena cut before activation")
             require(b == (arena.ranges.occupied[-1][1] if arena.ranges.occupied else 0),
                     "arena cut is not at the current bump offset")
             arena.ranges.cut(b, c)
             if arena.source == 6:
                 arena.waiting += 1
             if d:
-                self.demand(d)
+                demand = self.demand(d)
                 require(self.current(thread) == d, "arena cut demand is not current")
+                demand.arena_cuts += 1
+                demand.arena_bytes += c
         elif event == "arena_taken":
             require(a in self.arenas and b == 1, "take on unknown arena")
             arena = self.arenas[a]
@@ -356,6 +427,32 @@ class Trace:
         elif event == "ram":
             self.ram_samples += 1
             self.unknown_ram_samples += a == MAX_U64
+        elif event == "reserve_begin":
+            require(a == UPLOAD and b == 1 and c in (1, 2) and (d, e) == (0, 0),
+                    "invalid reserve_begin")
+            require(not self.reserve_active, "duplicate active reservation")
+            require(self.upload_empties() < c, "reservation exceeds current policy cap")
+            require(self.reserve_limit is None or self.reserve_limit == c,
+                    "reserve_begin differs from last policy limit")
+            self.reserve_active = True
+            self.reserve_published = False
+            self.reserve_limit = c
+            self.reserve_begins += 1
+        elif event == "reserve_end":
+            require(a == UPLOAD and b in (0, 1) and (c, d, e) == (0, 0, 0),
+                    "invalid reserve_end")
+            require(self.reserve_active, "reserve_end without active reservation")
+            require(bool(b) == self.reserve_published, "reservation outcome differs from publication")
+            self.reserve_active = False
+            self.reserve_published = False
+            self.reserve_ends += 1
+            self.reserve_installs += b
+        elif event == "reserve_limit":
+            require(a == UPLOAD and b in (1, 2) and c in (0, 1) and e == 0,
+                    "invalid reserve_limit")
+            require(bool(c) == self.reserve_active, "reservation state differs from limit sample")
+            self.reserve_limit = b
+            self.reserve_limit_samples += 1
         elif event == "refused":
             require(a < 4, "invalid refused kind")
             self.refused.add(a)
@@ -382,6 +479,63 @@ class Trace:
             self.logical_cut_ends[a] = bool(b)
         else:
             raise InvalidTrace(f"unknown event {event!r}")
+        if event in ("heap_install", "heap_remove", "alloc", "free",
+                     "reserve_begin", "reserve_end", "reserve_limit"):
+            empties = self.upload_empties()
+            self.reserve_peak_empty_plus_reserved = max(
+                self.reserve_peak_empty_plus_reserved,
+                empties + int(self.reserve_active and not self.reserve_published))
+
+    def source_report(self):
+        groups = {}
+        # Direct metrics and inclusive attribution are separate; ancestors
+        # overlap by design and cannot be summed across sources.
+        for ident, demand in self.demands.items():
+            group = groups.setdefault(demand.source, {
+                "started": 0, "succeeded": 0, "failed": 0, "open": 0,
+                "bytes_requested": 0, "bytes_succeeded": 0, "durations": [],
+                "direct_allocs": 0, "direct_alloc_bytes": 0,
+                "inclusive_allocs": 0, "inclusive_alloc_bytes": 0,
+                "direct_arena_cuts": 0, "direct_arena_cut_bytes": 0,
+                "origin_arena_installs": 0, "parent_driver_calls": 0,
+            })
+            group["started"] += 1
+            group["bytes_requested"] += demand.size
+            if demand.raw_end is None:
+                group["open"] += 1
+            else:
+                group["durations"].append(demand.raw_end - demand.raw_start)
+                group["succeeded" if demand.success else "failed"] += 1
+                if demand.success:
+                    group["bytes_succeeded"] += demand.size
+            group["direct_allocs"] += len(demand.cuts)
+            group["direct_alloc_bytes"] += sum(cut.size for cut in demand.cuts)
+            group["direct_arena_cuts"] += demand.arena_cuts
+            group["direct_arena_cut_bytes"] += demand.arena_bytes
+            group["origin_arena_installs"] += demand.arena_installs
+            group["parent_driver_calls"] += demand.driver_calls
+        for demand in self.demands.values():
+            count = len(demand.cuts)
+            if not count:
+                continue
+            size = sum(cut.size for cut in demand.cuts)
+            current = demand
+            while current is not None:
+                groups[current.source]["inclusive_allocs"] += count
+                groups[current.source]["inclusive_alloc_bytes"] += size
+                current = self.demands.get(current.parent)
+        result = {}
+        for source, group in sorted(groups.items()):
+            ordered = sorted(group.pop("durations"))
+            n = len(ordered)
+            group["completed"] = n
+            group["inclusive_duration_ns"] = sum(ordered)
+            group["max_duration_ns"] = ordered[-1] if n else None
+            for name, numerator in (("p95", 950), ("p99", 990), ("p999", 999)):
+                group[name + "_duration_ns"] = (
+                    ordered[(numerator * n - 1) // 1000] if n else None)
+            result[SOURCE_NAMES[source]] = group
+        return result
 
     def physical_report(self):
         require(self.seal is not None, "missing sealed checkpoint/trace_end")
@@ -402,10 +556,24 @@ class Trace:
             "ram_samples": self.ram_samples,
             "unknown_ram_samples": self.unknown_ram_samples,
             "source_wait_ns": self.source_waits,
+            "prefix_selection": self.prefix_selection,
+            "sources": self.source_report(),
+            "unattributed_allocs": self.unattributed_allocs,
+            "unattributed_alloc_bytes": self.unattributed_alloc_bytes,
+            "arena_activations": self.arena_activations,
+            "upload_reservations": {
+                "begins": self.reserve_begins, "ends": self.reserve_ends,
+                "installed": self.reserve_installs, "released": self.reserve_ends - self.reserve_installs,
+                "active_at_seal": self.reserve_active,
+                "published_at_seal": self.reserve_published,
+                "last_limit": self.reserve_limit, "limit_samples": self.reserve_limit_samples,
+                "peak_empty_plus_reserved_observed": self.reserve_peak_empty_plus_reserved,
+            },
             "heapfeed_logical_cuts": {
                 "started": len(self.logical_cuts),
                 "succeeded": sum(self.logical_cut_ends.values()),
                 "cancelled_or_failed": sum(not ok for ok in self.logical_cut_ends.values()),
+                "cancelled_cut_ids": sorted(ident for ident, ok in self.logical_cut_ends.items() if not ok),
                 "open": len(self.logical_cuts) - len(self.logical_cut_ends),
                 "bytes_requested": sum(cut[2] for cut in self.logical_cuts.values()),
             },
@@ -429,7 +597,40 @@ def read_trace(lines):
             trace.process(row)
         except InvalidTrace as exc:
             raise InvalidTrace(f"sequence {row[0]} ({row[3]}): {exc}") from exc
-    trace.physical_report()
+    require(trace.seal is not None, "missing sealed checkpoint/trace_end")
+    return trace
+
+
+def read_sealed_prefix(file):
+    """Scan every complete record, including discarded tail, before selecting.
+
+    A second pass reconstructs the sealed state only when a valid tail exists.
+    No large copy of the input or allocator state is required.
+    """
+    trace = Trace()
+    partial_tail = []
+    selected_lines = scanned_lines = 0
+    for row in events(file, partial_tail):
+        scanned_lines += 1
+        try:
+            trace.process(row)
+        except InvalidTrace as exc:
+            raise InvalidTrace(f"sequence {row[0]} ({row[3]}): {exc}") from exc
+        if trace.seal is not None:
+            selected_lines = scanned_lines
+    require(selected_lines > 0, "missing sealed checkpoint/trace_end")
+    if selected_lines != scanned_lines:
+        # Drop the unsealed state before reconstructing the selected prefix.
+        del trace
+        file.seek(0)
+        trace = read_trace(itertools.islice(file, selected_lines))
+    trace.prefix_selection = {
+        "mode": "last sealed prefix",
+        "selected_lines": selected_lines,
+        "discarded_complete_lines": scanned_lines - selected_lines,
+        "discarded_partial_last_line": bool(partial_tail),
+        "full_session_claim": False,
+    }
     return trace
 
 
@@ -728,13 +929,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
     parser.add_argument("--physical-only", action="store_true")
+    parser.add_argument("--sealed-prefix", action="store_true",
+                        help="validate all complete lines, then select the last sealed prefix")
     args = parser.parse_args(argv)
     try:
-        with args.trace.open(encoding="utf-8-sig") as file:
-            trace = read_trace(file)
+        opener = gzip.open if args.trace.suffix.lower() == ".gz" else open
+        with opener(args.trace, "rt", encoding="utf-8-sig") as file:
+            trace = read_sealed_prefix(file) if args.sealed_prefix else read_trace(file)
         output = {"physical": trace.physical_report()} if args.physical_only else report(trace)
         print(json.dumps(output, indent=2, sort_keys=True))
-    except (OSError, InvalidTrace) as exc:
+    except (OSError, EOFError, UnicodeError, InvalidTrace) as exc:
         print(f"heap-replay: {exc}", file=sys.stderr)
         return 2
     return 0

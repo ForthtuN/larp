@@ -4,6 +4,7 @@ Python 3.9+ (standard library only). From the repository root:
 
     python tools/heap-replay/heap_replay.py capture.jsonl > replay.json
     python tools/heap-replay/heap_replay.py capture.jsonl --physical-only
+    python tools/heap-replay/heap_replay.py capture.jsonl.gz --sealed-prefix
     python -m unittest discover -s tools/heap-replay -p "test_*.py"
 
 Run tests through GitHub Actions for this project. The tool does not launch the
@@ -24,6 +25,15 @@ the capture. A trace_end is terminal. Writer checkpoints certify prefixes,
 not all activity up to their wall-clock timestamp. Open demands, driver
 calls, live cuts and an interrupted probe/cut pair are reported at the seal.
 
+Use --sealed-prefix to scan all complete JSONL records, validate them,
+and select the last sealed boundary. An unsealed but valid tail is excluded
+from the report. Only a recognizable unfinished JSON object on the final
+unterminated line after a checkpoint can be discarded as partial; malformed
+complete lines, invalid schema/state, and lost/overflow markers anywhere
+remain fatal. The report gives selected/discarded line counts and explicitly
+denies a full-session claim. A truncated marker cannot certify anything.
+Gzip (.gz) input is supported; gzip corruption/truncation remains fatal.
+
 | event | a | b | c | d | e |
 |---|---|---|---|---|---|
 | trace_start | version=1 | lost=0 | empty baseline=0 | best-fit flag | config bits |
@@ -33,10 +43,11 @@ calls, live cuts and an interrupted probe/cut pair are reported at the seal.
 | alloc | heap ID | offset | size | demand ID or 0 | new heap |
 | free | heap ID | offset | size | 0 | 0 |
 | probe | kind | size | miss=0, fit=1, refused=2 | fit heap ID | fit offset |
-| driver_begin / driver_end | operation ID | kind | size | optional | success (end) |
+| driver_begin / driver_end | operation ID | kind | size | optional | parent demand ID or 0 (begin), success (end) |
 | demand_start | demand ID | size | source | parent ID | flags |
 | demand_end | demand ID | success | source | 0 | 0 |
-| arena_install | arena ID | capacity | source | spare | 0 |
+| arena_install | arena ID | capacity | source | spare | origin demand ID or 0 |
+| arena_activate | arena ID | source=4 | 0 | 0 | 0 |
 | arena_cut | arena ID | offset | size | demand ID or 0 | source |
 | arena_taken | arena ID | pieces=1 | submission fence | 0 | 0 |
 | arena_reset | arena ID | completed fence | domain=1 | 0 | 0 |
@@ -47,6 +58,9 @@ calls, live cuts and an interrupted probe/cut pair are reported at the seal.
 | source_wait | demand ID | attributed source | elapsed ns | 0 | 0 |
 | logical_cut | source-5 parent ID | subrequest ID | heap offset | raw size | 6 arena / 7 own |
 | logical_cut_end | subrequest ID | success | 0 | 0 | 0 |
+| reserve_begin | kind=1 | reserved=1 | total policy cap (1/2) | 0 | 0 |
+| reserve_end | kind=1 | released=0, installed=1 | 0 | 0 | 0 |
+| reserve_limit | kind=1 | total policy cap (1/2) | reserved=0/1 | RAM available or u64::MAX | 0 |
 
 Heap ID is (kind << 32) | slot; slot IDs can be reused after removal.
 Kinds are Card=0, Upload=1, ReadBack=2, Shared=3. Source IDs:
@@ -88,6 +102,29 @@ outcome; cuts still open at the checkpoint are reported. The report does not
 reconstruct logical arena allocation from these IDs. The physical report validates recorded events; it
 cannot prove that instrumentation emitted every required transition or that
 unrecorded resource lifetimes or GPU references were correct.
+
+Source-4 standby activation is a separate transition from staging
+arena_taken. A standby must be activated before its first cut. Arena
+installation origin may already be complete, but driver parent must be an
+active demand. Nonzero links must refer to known demands.
+Upload reservations must begin/end in pairs, with publication matching
+the installed outcome and capacity under the recorded policy at reserve
+and optional installation. A limit sample may precede removal of excess
+spares, so transient counts are not treated as violations. The observed
+empty-plus-reserved peak excludes double-counting a reservation after its
+heap is published; other install/free transitions can still show temporary
+empty heaps before the next cut or removal.
+
+The per-source report includes all started and completed demand scopes,
+requested/successful bytes, inclusive raw elapsed ns and nearest-rank
+p95/p99/p999 for completed scopes (including failures). Open scopes have
+no completed duration. Direct physical allocations count their actual
+recorded demand IDs; inclusive allocations also count all enclosing
+scopes. These nested metrics overlap and must not be summed across sources.
+Arena cuts/installs and parent driver calls are separate counters, not
+proof of committed-resource allocation. Zero-outcome logical-cut IDs are
+listed explicitly as cancelled/failed; the wire format does not distinguish
+cancellation from failure.
 
 Timestamps are sampled on multiple threads and may invert relative to the
 sequence. The validator uses sequence order. For the timing model, event times
