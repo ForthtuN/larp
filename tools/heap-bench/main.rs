@@ -56,13 +56,14 @@ struct Policy {
     pressure_age_secs: u64,
 }
 
-const POLICIES: [Policy; 6] = [
+const POLICIES: [Policy; 7] = [
     Policy { name: "first_fit_v28_model", best_fit: false, cold_trim: false, fast_fit: false, cold_age_secs: 0, pressure_age_secs: 0 },
     Policy { name: "best_fit_v28_model", best_fit: true, cold_trim: false, fast_fit: false, cold_age_secs: 0, pressure_age_secs: 0 },
     Policy { name: "best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: false, cold_age_secs: 0, pressure_age_secs: 0 },
     Policy { name: "fast_best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: true, cold_age_secs: 0, pressure_age_secs: 0 },
     Policy { name: "cold_30_model", best_fit: true, cold_trim: true, fast_fit: true, cold_age_secs: 30, pressure_age_secs: 30 },
     Policy { name: "cold_adaptive_model", best_fit: true, cold_trim: true, fast_fit: true, cold_age_secs: 120, pressure_age_secs: 30 },
+    Policy { name: "fast_best_fit_v28_model", best_fit: true, cold_trim: false, fast_fit: true, cold_age_secs: 0, pressure_age_secs: 0 },
 ];
 
 fn model_cold_eligible(policy: Policy, now: Instant, empty_since: Option<Instant>,
@@ -529,7 +530,94 @@ mod lab_tests {
                 assert_eq!(first, second);
             }
             assert_eq!(replay(&trace, POLICIES[2], 7), replay(&trace, POLICIES[3], 7));
+            assert_eq!(replay(&trace, POLICIES[1], 7), replay(&trace, POLICIES[6], 7));
         }
+    }
+
+    #[test]
+    fn v28_fast_fit_preserves_every_placement_and_pool_state() {
+        // The correction candidate must preserve V2.8 retention, not merely
+        // agree with V2.9's aggregate counters. Compare the chosen slot,
+        // offset and length at EVERY allocation on paired traces.
+        for workload in Workload::ALL {
+            for seed in SEEDS {
+                let trace = make_trace(workload, seed, TICKS);
+                let start = Instant::now();
+                let mut old = Model::new(POLICIES[1]);
+                let mut fast = Model::new(POLICIES[6]);
+                for (i, tick) in trace.iter().enumerate() {
+                    let now = start + TICK * i as u32;
+                    for event in &tick.events {
+                        match *event {
+                            Event::Allocate { id, kind, size } => {
+                                old.allocate(id, kind, size, now);
+                                fast.allocate(id, kind, size, now);
+                                let a = old.live[&id];
+                                let b = fast.live[&id];
+                                assert_eq!((a.kind as usize, a.heap, a.at, a.len),
+                                    (b.kind as usize, b.heap, b.at, b.len),
+                                    "{} seed {seed} allocation {id}", workload.name());
+                            }
+                            Event::Free(id) => {
+                                old.free(id, now, tick.low_ram, tick.over_card_target);
+                                fast.free(id, now, tick.low_ram, tick.over_card_target);
+                            }
+                        }
+                    }
+                    if i % 10 == 0 {
+                        old.trim(now, tick.low_ram, tick.over_card_target);
+                        fast.trim(now, tick.low_ram, tick.over_card_target);
+                    }
+                    old.sample();
+                    fast.sample();
+                    if i % 64 == 0 || i + 1 == trace.len() {
+                        old.validate();
+                        fast.validate();
+                        assert_eq!(old.metrics, fast.metrics);
+                        for (a, b) in old.pools.iter().zip(&fast.pools) {
+                            assert_eq!(a.heaps.len(), b.heaps.len());
+                            for (a, b) in a.heaps.iter().zip(&b.heaps) {
+                                match (a, b) {
+                                    (Some(a), Some(b)) => {
+                                        assert_eq!(a.free.bytes, b.free.bytes);
+                                        assert_eq!(a.free.pieces, b.free.pieces);
+                                    }
+                                    (None, None) => {}
+                                    _ => panic!("slot lifetime changed"),
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(old.live.is_empty() && fast.live.is_empty());
+                assert_eq!(old.metrics, fast.metrics);
+            }
+        }
+    }
+
+    #[test]
+    fn cold_upload_trim_recreates_capacity_at_next_burst() {
+        // Adversarial case suggested by the observed regrowth: two empty
+        // 128 MiB spares, 60s idle, then an eight-arena burst. Not a game trace.
+        let start = Instant::now();
+        let mut results = Vec::new();
+        for policy in [POLICIES[1], POLICIES[3], POLICIES[6]] {
+            let mut m = Model::new(policy);
+            for id in 0..8 { m.allocate(id, Kind::Upload, MOST, start); }
+            for id in 0..8 { m.free(id, start, false, false); }
+            assert_eq!(m.metrics.creates, 2);
+            m.trim(start + Duration::from_secs(60), false, false);
+            for id in 8..16 {
+                m.allocate(id, Kind::Upload, MOST, start + Duration::from_secs(95));
+            }
+            m.validate();
+            results.push(m.metrics);
+        }
+        assert_eq!(results[0], results[2]);
+        assert_eq!(results[0].creates, 2);
+        assert_eq!(results[1].cold_releases, 1);
+        assert_eq!(results[1].regrowths, 1);
+        assert_eq!(results[1].creates, 3);
     }
 
     #[test]

@@ -5,7 +5,7 @@ import statistics
 import sys
 
 rows = list(csv.DictReader(pathlib.Path(sys.argv[1]).open(encoding="utf-8")))
-policies = ("first_fit_v28_model", "best_fit_v28_model", "best_fit_v29_model", "fast_best_fit_v29_model", "cold_30_model", "cold_adaptive_model")
+policies = ("first_fit_v28_model", "best_fit_v28_model", "best_fit_v29_model", "fast_best_fit_v29_model", "cold_30_model", "cold_adaptive_model", "fast_best_fit_v28_model")
 workloads = ("streaming", "fragmented", "burst_idle", "pressure", "long_idle", "pressure_idle")
 seeds = {17, 103, 20261212}
 expected = {(w, p, s) for w in workloads for p in policies for s in seeds}
@@ -18,11 +18,12 @@ for w in workloads:
         for key in ("allocations", "peak_live_mib"):
             if len({r[key] for r in group}) != 1:
                 raise SystemExit(f"unpaired workload {w}/{seed}: {key}")
-        old = next(r for r in group if r["policy"] == policies[2])
-        fast = next(r for r in group if r["policy"] == policies[3])
-        for key in old.keys() - {"policy", "replay_ms"}:
-            if old[key] != fast[key]:
-                raise SystemExit(f"fast fit changed deterministic metric {w}/{seed}: {key}")
+        for baseline, candidate in ((policies[2], policies[3]), (policies[1], policies[6])):
+            old = next(r for r in group if r["policy"] == baseline)
+            fast = next(r for r in group if r["policy"] == candidate)
+            for key in old.keys() - {"policy", "replay_ms"}:
+                if old[key] != fast[key]:
+                    raise SystemExit(f"fast fit changed deterministic metric {w}/{seed}/{candidate}: {key}")
 
 lines = [
     "## Heap CPU-only laboratory",
@@ -72,13 +73,23 @@ for w in workloads:
     lines.append(f"| {w} | {statistics.median(ratios):.2f}x | {min(ratios):.2f}–{max(ratios):.2f}x | identical |")
 lines += [
     "",
+    "### Correction candidate: fast search with unchanged V2.8 retention",
+    "",
+    "| Workload | Median replay speedup | Per-seed range | Deterministic metrics |",
+    "|---|---:|---:|---|",
+]
+for w in workloads:
+    ratios = [float(index[w, policies[1], s]["replay_ms"]) / float(index[w, policies[6], s]["replay_ms"]) for s in seeds]
+    lines.append(f"| {w} | {statistics.median(ratios):.2f}x | {min(ratios):.2f}–{max(ratios):.2f}x | identical |")
+lines += [
+    "",
     "### Alternative trim policies (model only), vs current 60s V2.9",
     "",
     "| Workload | Candidate | Avg PC change MiB | Avg card change MiB | Creates change |",
     "|---|---|---:|---:|---:|",
 ]
 for w in workloads:
-    for candidate in policies[4:]:
+    for candidate in policies[4:6]:
         def diff(key):
             return statistics.median(
                 float(index[w, candidate, s][key]) - float(index[w, policies[3], s][key])
