@@ -42,6 +42,13 @@ jobs:
           "$RUNNER_TEMP/heap-lab/bench" | tee results/replay.csv
           python3 tools/heap-bench/report.py results/replay.csv results/summary.md
           cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Serialized growth and cold-spare regression scenarios
+        run: |
+          set -o pipefail
+          rustc +1.98.1 --edition=2024 -O --test tools/heap-bench/growth_regression.rs -o "$RUNNER_TEMP/heap-lab/growth-tests"
+          "$RUNNER_TEMP/heap-lab/growth-tests" --test-threads=1 | tee results/growth-tests.txt
+          rustc +1.98.1 --edition=2024 -O tools/heap-bench/growth_regression.rs -o "$RUNNER_TEMP/heap-lab/growth-model"
+          "$RUNNER_TEMP/heap-lab/growth-model" | tee results/growth-model.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
