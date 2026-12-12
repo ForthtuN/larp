@@ -642,6 +642,37 @@ impl Spans {
 
 mod copy_stream;
 
+// Test-only adapter for the WARP lab: use the same host planner/emitter
+// in both arms, with one upload buffer, one destination and one class.
+#[cfg(test)]
+pub(crate) fn perflab_record_copies(
+    n: usize,
+    get: impl Fn(usize) -> (u64, u64, u64),
+    mut emit: impl FnMut(bool, u64, u64, u64),
+) -> u128 {
+    let start = std::time::Instant::now();
+    let info = |i| {
+        let (at, offset, len) = get(i);
+        (0, 0, at, offset, len, 0)
+    };
+    let mut runs = copy_stream::prepare(n, info, || {
+        copy_runs(n, |i| {
+            let (at, _, len) = get(i);
+            (0, at, len)
+        }, true)
+    });
+    let plan_ns = start.elapsed().as_nanos();
+    for k in 0..runs.len() {
+        let mut barrier = k != 0;
+        runs.emit(k, info, true, |i, len| {
+            let (at, offset, _) = get(i);
+            emit(barrier, at, offset, len);
+            barrier = false;
+        });
+    }
+    plan_ns
+}
+
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
 /// same offsets of the same buffer (the destinations are buffers of their
