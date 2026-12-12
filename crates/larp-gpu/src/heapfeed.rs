@@ -248,6 +248,61 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     follow: Follow::new(),
 });
 
+// Only mandatory staging arena growth, never dedicated allocations or
+// drains. Acquired outside FEED and released before the source copy.
+static ARENA_GROWTH: Mutex<()> = Mutex::new(());
+static ARENA_GATE_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// acquisitions, contended, wait_ns, max_wait_ns, reused, actual arena makes,
+// hold_ns, max_hold_ns.
+
+struct GrowthGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    held: Option<std::time::Instant>,
+}
+
+impl Drop for GrowthGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held {
+            let ns = held.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            ARENA_GATE_COUNTS[6].fetch_add(ns, Ordering::Relaxed);
+            ARENA_GATE_COUNTS[7].fetch_max(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+type ArenaGrowth = GrowthGuard<'static>;
+
+fn lock_arena_growth() -> ArenaGrowth {
+    let start = crate::perf_flags::heap_arena_diag().then(std::time::Instant::now);
+    let (guard, contended) = match ARENA_GROWTH.try_lock() {
+        Ok(g) => (g, false),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _diag = crate::stream_diag::Scope::new("heapfeed.arena_growth_wait");
+            (ARENA_GROWTH.lock().unwrap_or_else(|e| e.into_inner()), true)
+        }
+    };
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        ARENA_GATE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        ARENA_GATE_COUNTS[1].fetch_add(u64::from(contended), Ordering::Relaxed);
+        ARENA_GATE_COUNTS[2].fetch_add(ns, Ordering::Relaxed);
+        ARENA_GATE_COUNTS[3].fetch_max(ns, Ordering::Relaxed);
+    }
+    GrowthGuard { _guard: guard, held: start.map(|_| std::time::Instant::now()) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrowthAction { Recheck, MakeArena, MakeUngated }
+
+fn growth_action(coordinate: bool, arena: bool, has_gate: bool) -> GrowthAction {
+    match (coordinate && arena, has_gate) {
+        (true, false) => GrowthAction::Recheck,
+        (true, true) => GrowthAction::MakeArena,
+        (false, _) => GrowthAction::MakeUngated,
+    }
+}
+
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -385,9 +440,16 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(
+        &mut self, start: usize, from: usize, to: usize,
+        made: &mut Option<Made>, growth: &mut Option<ArenaGrowth>,
+    ) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        // Staging capacity is published/reserved under FEED. The next grower
+        // may take the gate now but cannot see a partial queued copy: FEED
+        // remains held over both the source read and publication.
+        drop(growth.take());
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -434,6 +496,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     // Resolve the opt-in flag outside FEED before any staging install.
     let _ = crate::perf_flags::heap_arena_diag();
     let (start, len) = shadow.span();
+    let mut logical = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HeapfeedLogical, len);
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
     loop {
@@ -447,7 +510,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        // shadow::fed_for already serializes the first fill under MAKING;
+        // written cannot allocate until this fill publishes feed.heap.
+        if let Err(want) = feed.queue(start, start, end, &mut made, &mut None) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -483,6 +548,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
         );
+        logical.success();
         return true;
     }
 }
@@ -652,10 +718,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // One logical announcement, before the first staging decision. Length
+    // is the announced (unclipped) range, not a count of physical uploads.
+    let mut logical = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HeapfeedLogical, len as u64);
+    let coordinate = crate::perf_flags::heap_v30_heapfeed();
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
     let mut made: Option<Made> = None;
+    // Drop the gate before any remaining Made even on unwinding.
+    let mut growth: Option<ArenaGrowth> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
@@ -663,6 +735,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
+            drop(growth.take());
             drop_unconsumed(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
@@ -675,8 +748,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                let recheck = growth.is_some() && made.is_none();
+                match feed.queue(start, a, b, &mut made, &mut growth) {
                     Ok(()) => {
+                        if recheck && crate::perf_flags::heap_arena_diag() {
+                            ARENA_GATE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -705,16 +782,44 @@ pub fn written(address: usize, len: usize, event: Event) {
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
-        drop_unconsumed(made.take());
-        let Some((want, a)) = wanted else { return };
+        if made.is_some() {
+            // Policy/range changed while making an arena. Do not retain the
+            // gate through release of an unused driver resource.
+            drop(growth.take());
+            drop_unconsumed(made.take());
+        }
+        let Some((want, a)) = wanted else {
+            drop(growth.take());
+            logical.success();
+            return;
+        };
+        at = a;
+        match growth_action(coordinate, want.is_arena(), growth.is_some()) {
+            GrowthAction::Recheck => {
+                growth = Some(lock_arena_growth());
+                // Re-evaluate the exact original loop at its unprocessed
+                // cursor, including current heap, cards_own and fence reuse.
+                // The old Want is not authoritative after the wait.
+                continue;
+            }
+            GrowthAction::MakeArena => {
+                if crate::perf_flags::heap_arena_diag() {
+                    ARENA_GATE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            GrowthAction::MakeUngated => {
+                // A recheck can change the wanted allocation kind.
+                drop(growth.take());
+            }
+        }
         match want.make() {
             Some(m) => made = Some(m),
             None => {
+                drop(growth.take());
                 no_upload_memory();
                 return;
             }
         }
-        at = a;
     }
 }
 
@@ -1636,6 +1741,12 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     crate::staging::report_heapfeed_allocations();
+    if crate::perf_flags::heap_arena_diag() {
+        let [acquires, contended, wait_ns, max_wait_ns, reused, makes, hold_ns, max_hold_ns] =
+            ARENA_GATE_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(acquires, contended, wait_ns, max_wait_ns, reused, makes, hold_ns, max_hold_ns,
+            "heapfeed arena growth cumulative");
+    }
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
@@ -1844,6 +1955,45 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_growth_rechecks_only_when_coordinating_arena_misses() {
+        assert_eq!(growth_action(false, true, false), GrowthAction::MakeUngated);
+        assert_eq!(growth_action(true, true, false), GrowthAction::Recheck);
+        assert_eq!(growth_action(true, true, true), GrowthAction::MakeArena);
+        assert_eq!(growth_action(true, false, true), GrowthAction::MakeUngated);
+    }
+
+    #[test]
+    fn failed_make_drops_growth_guard() {
+        fn fail(gate: GrowthGuard<'_>) -> Option<()> {
+            let _gate = gate;
+            None::<()>?;
+            Some(())
+        }
+        let gate = Mutex::new(());
+        assert!(fail(GrowthGuard { _guard: gate.lock().unwrap(), held: None }).is_none());
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn growth_recheck_resumes_at_failed_cursor_with_current_ranges_and_bytes() {
+        // Model the original loop: [0,4) was already copied, [4,6)
+        // skipped, and allocation at 6 missed. The ranges and source bytes
+        // can change while FEED is unlocked for growth.
+        let first = outside(0, 12, &[(4, 6)]).into_iter().collect::<Vec<_>>();
+        assert_eq!(first, vec![(0, 4), (6, 12)]);
+        let mut bytes = [1u8; 12];
+        let mut queued = vec![(0, bytes[0..4].to_vec())];
+        let cursor = first[1].0;
+        bytes.fill(2);
+        // Re-evaluate only unprocessed bytes, skipping newly card-owned
+        // [6,8); never re-read the already queued prefix.
+        for (a, b) in outside(cursor, 12, &[(6, 8)]) {
+            queued.push((a, bytes[a..b].to_vec()));
+        }
+        assert_eq!(queued, vec![(0, vec![1; 4]), (8, vec![2; 4])]);
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
