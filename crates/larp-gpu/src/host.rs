@@ -6462,7 +6462,10 @@ impl PlanRangeIndex {
     const MIN_RANGES: usize = 64;
 
     fn new(ranges: impl IntoIterator<Item = (usize, usize, usize)>) -> Self {
-        Self::finish(ranges.into_iter().map(|(from, to, ordinal)| (from, to, ordinal, 0)).collect())
+        let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PlanIndexBuild);
+        let ranges: Vec<_> = ranges.into_iter().map(|(from, to, ordinal)| (from, to, ordinal, 0)).collect();
+        scope.items(ranges.len());
+        Self::finish(ranges)
     }
 
     fn finish(mut ranges: Vec<(usize, usize, usize, usize)>) -> Self {
@@ -6476,6 +6479,7 @@ impl PlanRangeIndex {
     }
 
     fn for_steps(steps: impl IntoIterator<Item = (usize, usize, Option<usize>)>) -> Option<Self> {
+        let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PlanIndexBuild);
         let steps = steps.into_iter();
         let mut ranges = Vec::with_capacity(steps.size_hint().0);
         for (i, (from, to, source)) in steps.enumerate() {
@@ -6485,6 +6489,7 @@ impl PlanRangeIndex {
                 ranges.push((src, src.checked_add(to.checked_sub(from)?)?, i, 0));
             }
         }
+        scope.items(ranges.len());
         Some(Self::finish(ranges))
     }
 
@@ -6770,6 +6775,9 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut reads = PlanKeys::new(optimized);
     let mut writes = PlanKeys::new(optimized);
     let mut candidate_scratch = Vec::new();
+    // The full planner already owns its range index; don't sort the same
+    // snapshot twice when both advanced switches are enabled.
+    let mut other = OtherOverlap::new(&written, &by_copy, crate::cpuflow::overlap() && !optimized);
     for (n, t) in items.iter().enumerate() {
         match t.kind {
             1 if fill_late() => {
@@ -6910,7 +6918,12 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                let touched = if optimized {
+                    any_written(from, to) && other_writes(mine, from, to)
+                } else {
+                    other.touches_other(mine, from, to)
+                };
+                if !touched {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
