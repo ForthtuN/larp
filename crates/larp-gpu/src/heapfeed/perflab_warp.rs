@@ -368,6 +368,8 @@ enum Mode {
 
 struct Stage {
     pending: Vec<SmallWrite>,
+    pending_min_at: u64,
+    pending_max_end: u64,
     blocks: Vec<super::CoalescedBlock>,
     scratch: super::SnapshotScratch,
     block_buf: Vec<u8>,
@@ -383,6 +385,8 @@ impl Default for Stage {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
             blocks: Vec::new(),
             scratch: super::SnapshotScratch::new(),
             block_buf: Vec::new(),
@@ -451,6 +455,8 @@ impl Stage {
             self.push(b.start, offset, len);
         }
         self.pending.clear();
+        self.pending_min_at = u64::MAX;
+        self.pending_max_end = 0;
         self.blocks.clear();
         self.scratch.clear();
         // Same retention limits as the production flush.
@@ -472,7 +478,7 @@ impl Stage {
         self.buffered = 0;
         for (&at, bytes) in ats.iter().zip(payload.chunks_exact(len)) {
             // Same production decision and observation points: observe
-            // only successful direct writes, never after buffered writes.
+            // every successful snapshot, including buffered writes.
             let coalesce = mode == Mode::Forced
                 || (mode == Mode::Adaptive && self.predictor.buffering());
             if coalesce {
@@ -484,15 +490,32 @@ impl Stage {
                 // across flushes, exposing only the live snapshot prefix.
                 let snapshot = self.scratch.append(len);
                 super::take(bytes.as_ptr() as usize, snapshot.as_mut_ptr(), len);
+                self.pending_min_at = self.pending_min_at.min(at);
+                self.pending_max_end = self.pending_max_end.max(at + len as u64);
                 self.pending.push(SmallWrite { at, scratch_off: off as u32, len: len as u32 });
                 self.buffered += 1;
             } else {
+                // After a phase exit, pending snapshots can still be live.
+                // Match Feed::queue: flush only before a conflicting direct
+                // write, and leave disjoint pending snapshots for the drain.
+                if !self.pending.is_empty()
+                    && super::pending_conflicts(
+                        &self.pending,
+                        self.pending_min_at,
+                        self.pending_max_end,
+                        at,
+                        at + len as u64,
+                        0,
+                    )
+                {
+                    self.flush(upload);
+                }
                 let offset = self.cut(len);
                 upload.snapshot(offset, bytes);
                 self.push(at, offset, len);
-                if mode == Mode::Adaptive {
-                    self.predictor.observe(at, len);
-                }
+            }
+            if mode == Mode::Adaptive {
+                self.predictor.observe(at, len);
             }
         }
         self.flush(upload);
@@ -689,9 +712,24 @@ fn run_e2e_case(recorder: &mut Recorder, pattern: &str, len: usize, batch: usize
                 // A disjoint probe must stay on the original path.
                 assert_eq!(expected[0], expected[1]);
             }
-            "overlap" | "overlap_then_sparse" => {
+            "overlap" => {
                 assert_eq!(expected[1].buffered_submissions, COUNT.div_ceil(batch));
-                assert!(expected[1].buffered > 0 && expected[1].buffered < COUNT);
+                assert_eq!(
+                    expected[1].buffered,
+                    COUNT - COUNT.div_ceil(batch) * super::OverlapPredictor::PROBE as usize,
+                );
+            }
+            "overlap_then_sparse" => {
+                let submissions = COUNT.div_ceil(batch);
+                assert_eq!(expected[1].buffered_submissions, submissions);
+                // Each submission starts with 64 overlapping writes.
+                // Buffering must stop early in the ensuing sparse phase,
+                // not remain enabled until the next successful drain.
+                let prefix = 64 - super::OverlapPredictor::PROBE as usize;
+                assert_eq!(
+                    expected[1].buffered,
+                    submissions * (prefix + super::OverlapPredictor::EXIT_MISSES as usize),
+                );
             }
             "mixed" => {
                 // A completed submission must reset the decision; the
