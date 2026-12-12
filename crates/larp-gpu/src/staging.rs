@@ -25,6 +25,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
@@ -34,6 +35,92 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+
+// Heapfeed only: cumulative allocation demand and outcomes, not backing
+// CreateHeap calls. A staging arena installed as a spare is NOT wasted.
+struct HeapfeedCounts {
+    requests: AtomicU64,
+    bytes: AtomicU64,
+    made: AtomicU64,
+    made_bytes: AtomicU64,
+    failed: AtomicU64,
+    inflight: AtomicU64,
+    peak: AtomicU64,
+    installed: AtomicU64,
+    spare: AtomicU64,
+    abandoned: AtomicU64,
+}
+
+impl HeapfeedCounts {
+    const fn new() -> Self {
+        Self {
+            requests: AtomicU64::new(0), bytes: AtomicU64::new(0),
+            made: AtomicU64::new(0), made_bytes: AtomicU64::new(0),
+            failed: AtomicU64::new(0), inflight: AtomicU64::new(0),
+            peak: AtomicU64::new(0), installed: AtomicU64::new(0),
+            spare: AtomicU64::new(0), abandoned: AtomicU64::new(0),
+        }
+    }
+}
+
+static HEAPFEED_COUNTS: [HeapfeedCounts; 2] = [const { HeapfeedCounts::new() }; 2];
+static HEAPFEED_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static HEAPFEED_PEAK: AtomicU64 = AtomicU64::new(0);
+
+struct HeapfeedAttempt {
+    counts: Option<&'static HeapfeedCounts>,
+    bytes: u64,
+    success: bool,
+}
+
+impl HeapfeedAttempt {
+    fn begin(heapfeed: bool, own: bool, bytes: u64) -> Self {
+        let counts = (heapfeed && crate::perf_flags::heap_arena_diag())
+            .then(|| &HEAPFEED_COUNTS[usize::from(own)]);
+        if let Some(c) = counts {
+            c.requests.fetch_add(1, Relaxed);
+            c.bytes.fetch_add(bytes, Relaxed);
+            let n = c.inflight.fetch_add(1, Relaxed) + 1;
+            c.peak.fetch_max(n, Relaxed);
+            let n = HEAPFEED_INFLIGHT.fetch_add(1, Relaxed) + 1;
+            HEAPFEED_PEAK.fetch_max(n, Relaxed);
+        }
+        Self { counts, bytes, success: false }
+    }
+}
+
+impl Drop for HeapfeedAttempt {
+    fn drop(&mut self) {
+        if let Some(c) = self.counts {
+            if self.success {
+                c.made.fetch_add(1, Relaxed);
+                c.made_bytes.fetch_add(self.bytes, Relaxed);
+            } else {
+                c.failed.fetch_add(1, Relaxed);
+            }
+            HEAPFEED_INFLIGHT.fetch_sub(1, Relaxed);
+            c.inflight.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// Called by heapfeed::line outside FEED. Snapshots can differ briefly
+/// during concurrent allocations, so compare cumulative deltas.
+pub(crate) fn report_heapfeed_allocations() {
+    if !crate::perf_flags::heap_arena_diag() { return; }
+    for (kind, c) in ["arena_16mib", "own"].into_iter().zip(&HEAPFEED_COUNTS) {
+        tracing::info!(
+            kind, requests = c.requests.load(Relaxed), requested_bytes = c.bytes.load(Relaxed),
+            made = c.made.load(Relaxed), made_bytes = c.made_bytes.load(Relaxed),
+            failed = c.failed.load(Relaxed), inflight = c.inflight.load(Relaxed),
+            peak_inflight = c.peak.load(Relaxed), installed = c.installed.load(Relaxed),
+            installed_as_spare = c.spare.load(Relaxed), abandoned = c.abandoned.load(Relaxed),
+            all_inflight = HEAPFEED_INFLIGHT.load(Relaxed),
+            all_peak_inflight = HEAPFEED_PEAK.load(Relaxed),
+            "heapfeed staging allocation cumulative"
+        );
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -86,6 +173,7 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    heapfeed: bool,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -97,7 +185,11 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, heapfeed: false }
+    }
+
+    pub(crate) const fn new_heapfeed(name: &'static str, made: fn(bool, u64)) -> Staging {
+        Staging { arenas: Vec::new(), current: None, name, made, heapfeed: true }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -106,7 +198,8 @@ impl Staging {
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let heapfeed = self.heapfeed;
+        let want = |own| Want { len, own, name, made, heapfeed };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -139,6 +232,9 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
+            if self.heapfeed && crate::perf_flags::heap_arena_diag() {
+                HEAPFEED_COUNTS[1].installed.fetch_add(1, Relaxed);
+            }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
@@ -152,8 +248,13 @@ impl Staging {
             self.arenas[i] = arena;
         }
         let piece = len.max(1).next_multiple_of(16);
-        if !self.has_room(piece) {
+        let spare = self.has_room(piece);
+        if !spare {
             self.current = Some(i);
+        }
+        if self.heapfeed && crate::perf_flags::heap_arena_diag() {
+            HEAPFEED_COUNTS[0].installed.fetch_add(1, Relaxed);
+            if spare { HEAPFEED_COUNTS[0].spare.fetch_add(1, Relaxed); }
         }
         Ok(self.cut_current(piece))
     }
@@ -221,6 +322,7 @@ pub(crate) struct Want {
     own: bool,
     name: &'static str,
     made: fn(bool, u64),
+    heapfeed: bool,
 }
 
 /// Allocates CPU-written, GPU-read staging memory.
@@ -259,8 +361,9 @@ impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
-        let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
+        let mut attempt = HeapfeedAttempt::begin(self.heapfeed, self.own, bytes);
+        let host = host()?;
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
@@ -272,6 +375,7 @@ impl Want {
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
+        attempt.success = true;
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
 }
@@ -282,6 +386,16 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+impl Made {
+    // Called only for a heapfeed Made which is discarded without installation,
+    // after FEED is unlocked. No change to ownership or resource destruction.
+    pub(crate) fn note_heapfeed_abandoned(&self) {
+        if crate::perf_flags::heap_arena_diag() {
+            HEAPFEED_COUNTS[usize::from(self.own)].abandoned.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -361,7 +475,7 @@ mod tests {
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {}, heapfeed: false }.make().unwrap();
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();

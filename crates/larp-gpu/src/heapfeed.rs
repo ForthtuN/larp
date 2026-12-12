@@ -238,7 +238,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new_heapfeed("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -413,6 +413,15 @@ fn no_upload_memory() {
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
 
+// Only an unconsumed successful allocation is abandoned. Kept staging
+// spares have already been installed and are never counted here.
+fn drop_unconsumed(made: Option<Made>) {
+    if let Some(m) = &made {
+        m.note_heapfeed_abandoned();
+    }
+    drop(made);
+}
+
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
 /// announcement is then either before it, and inside it, or after it, and
@@ -422,6 +431,8 @@ fn no_upload_memory() {
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+    // Resolve the opt-in flag outside FEED before any staging install.
+    let _ = crate::perf_flags::heap_arena_diag();
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -429,7 +440,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let mut feed = feed();
         if feed.heap.is_some() {
             drop(feed);
-            drop(made);
+            drop_unconsumed(made);
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -442,7 +453,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 feed.model = None;
             }
             drop(feed);
-            drop(made.take());
+            drop_unconsumed(made.take());
             match want.make() {
                 Some(m) => {
                     made = Some(m);
@@ -467,7 +478,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
-        drop(made);
+        drop_unconsumed(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -652,7 +663,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
-            drop(made);
+            drop_unconsumed(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
             return;
@@ -694,7 +705,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
+        drop_unconsumed(made.take());
         let Some((want, a)) = wanted else { return };
         match want.make() {
             Some(m) => made = Some(m),
@@ -1624,6 +1635,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    crate::staging::report_heapfeed_allocations();
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
