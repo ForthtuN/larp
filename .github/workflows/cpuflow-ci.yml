@@ -52,6 +52,7 @@ jobs:
           LARP_HEAP_V28_PRECREATE: '0'
           LARP_TEXHEAP_COMPACT: '0'
           LARP_TEXHEAP_CACHE_TRIM: '0'
+          LARP_CPUFLOW_ADVANCED: '0'
         shell: pwsh
         run: |
           foreach ($enabled in @('0', '1')) {
@@ -62,11 +63,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Heap V2.8 compatibility with CPUFlow off and on
+      - name: Heap V2.8 compatibility with CPUFlow off, base and advanced
         if: github.ref == 'refs/heads/work/cpuflow-heap-compat'
         env:
           LARP_HEAP_TUNING: '1'
-          LARP_HEAP_V27: '0'
+          LARP_HEAP_V27: '1'
           LARP_HEAP_V28: '1'
           LARP_HEAP_V28_PRECREATE: '1'
           LARP_FRAME_TIMES: '1'
@@ -77,8 +78,9 @@ jobs:
           LARP_PERF_5499: '1'
         shell: pwsh
         run: |
-          foreach ($enabled in @('0', '1')) {
-            $env:LARP_CPUFLOW = $enabled
+          foreach ($mode in @('off', 'base', 'advanced')) {
+            $env:LARP_CPUFLOW = if ($mode -eq 'off') { '0' } else { '1' }
+            $env:LARP_CPUFLOW_ADVANCED = if ($mode -eq 'advanced') { '1' } else { '0' }
             cargo test --locked -p larp-gpu --lib texevents
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo test --locked -p larp-gpu --lib heaps::tests
