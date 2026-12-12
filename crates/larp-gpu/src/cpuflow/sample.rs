@@ -128,7 +128,8 @@ fn selected(mask: u32) -> bool {
 struct Stamp { cycles: u64, cpu_us: Option<u64> }
 
 fn thread_cycles() -> Option<u64> {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, QueryThreadCycleTime};
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut cycles = 0u64;
     // SAFETY: current-thread pseudo handle and a writable cycle count.
     if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) } == 0 { return None; }
