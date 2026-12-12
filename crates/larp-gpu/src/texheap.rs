@@ -40,8 +40,9 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -69,6 +70,7 @@ unsafe extern "C" {
         saved: *mut u64,
         heap_id: *mut u64,
         pool: *mut u32,
+        diag: *mut PlacementDiag,
     ) -> HRESULT;
     fn larp_d3d12ma_piece_stats(texture: *mut c_void, out: *mut u64) -> i32;
     fn larp_d3d12ma_relocate(
@@ -85,6 +87,7 @@ unsafe extern "C" {
         bytes: *mut u64,
         heap_id: *mut u64,
         pool: *mut u32,
+        diag: *mut PlacementDiag,
     ) -> HRESULT;
     fn larp_d3d12ma_compact_pool_stats(
         heaps: *mut c_void,
@@ -98,6 +101,138 @@ unsafe extern "C" {
     fn larp_d3d12ma_counts(heaps: *mut c_void, allocations: *mut u64, blocks: *mut u64);
     #[cfg(test)]
     fn larp_d3d12ma_destroy(heaps: *mut c_void);
+}
+
+// Keep in sync with d3d12ma/placement_diag.h. The pool wait and native heap
+// call are nested inside AllocateMemory, not additional exclusive costs.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct PlacementDiag {
+    info_us: u64,
+    allocate_us: u64,
+    pool_wait_us: u64,
+    heap_us: u64,
+    placed_us: u64,
+    info_calls: u64,
+    allocate_calls: u64,
+    heap_calls: u64,
+    placed_calls: u64,
+    heap_active_max: u64,
+    heap_overlap_max: u64,
+    placed_active_max: u64,
+    placed_overlap_max: u64,
+}
+const _: () = assert!(size_of::<PlacementDiag>() == 13 * size_of::<u64>());
+
+const PLACEMENT_MIN_US: u64 = 5_000;
+const PLACEMENT_CAPACITY: usize = 32;
+static PLACEMENT_LOST: AtomicU64 = AtomicU64::new(0);
+static PLACEMENT_EVENTS: Mutex<[Option<PlacementEvent>; PLACEMENT_CAPACITY]> =
+    Mutex::new([None; PLACEMENT_CAPACITY]);
+
+#[derive(Clone, Copy)]
+struct PlacementEvent {
+    source: &'static str,
+    began: Instant,
+    ended: Instant,
+    frame: u64,
+    end_frame: u64,
+    thread: u32,
+    native_us: u64,
+    bytes: u64,
+    how: u32,
+    pool: u32,
+    hr: i32,
+    diag: PlacementDiag,
+}
+
+struct PlacementProbe {
+    began: Instant,
+    frame: u64,
+    diag: PlacementDiag,
+}
+
+impl PlacementProbe {
+    fn new() -> Option<Self> {
+        crate::perf_flags::heap_v31_placement_diag().then(|| Self {
+            began: Instant::now(),
+            frame: crate::frame::current(),
+            diag: PlacementDiag::default(),
+        })
+    }
+
+    fn out(probe: &mut Option<Self>) -> *mut PlacementDiag {
+        probe.as_mut().map_or(std::ptr::null_mut(), |p| &mut p.diag)
+    }
+
+    fn complete(self, ended: Instant, source: &'static str, bytes: u64, how: u32, pool: u32, hr: HRESULT) {
+        let native_us = ended.saturating_duration_since(self.began).as_micros() as u64;
+        if native_us < PLACEMENT_MIN_US {
+            return;
+        }
+        let event = PlacementEvent {
+            source, began: self.began, ended, frame: self.frame,
+            end_frame: crate::frame::current(),
+            // SAFETY: reads the current OS thread ID.
+            thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            native_us, bytes, how, pool, hr: hr.0, diag: self.diag,
+        };
+        match PLACEMENT_EVENTS.try_lock() {
+            Ok(mut events) => {
+                if let Some(slot) = events.iter_mut().find(|e| e.is_none()) {
+                    *slot = Some(event);
+                    return;
+                }
+                // Retain the longest requests if a burst fills the buffer.
+                if let Some(slot) = events.iter_mut().min_by_key(|e| e.map_or(0, |e| e.native_us))
+                    && slot.is_some_and(|e| e.native_us < native_us)
+                {
+                    *slot = Some(event);
+                }
+                PLACEMENT_LOST.fetch_add(1, Relaxed);
+            }
+            Err(_) => { PLACEMENT_LOST.fetch_add(1, Relaxed); }
+        }
+    }
+}
+
+/// Periodic report independent of the CPUFlow stream diagnostic flag.
+/// Buffering is bounded and never waits on the placement path.
+pub(crate) fn report_placement_diag() {
+    if !crate::perf_flags::heap_v31_placement_diag() {
+        return;
+    }
+    let mut batch = match PLACEMENT_EVENTS.try_lock() {
+        Ok(mut events) => std::mem::replace(&mut *events, [None; PLACEMENT_CAPACITY]),
+        Err(_) => return,
+    };
+    let lost = PLACEMENT_LOST.swap(0, Relaxed);
+    if batch.iter().all(Option::is_none) && lost == 0 {
+        return;
+    }
+    let now = Instant::now();
+    batch.sort_unstable_by_key(|e| e.map(|e| e.began));
+    tracing::info!(lost, "heap_v31 placement diagnostics: slow requests (wall time; pool_wait/heap nested in allocate)");
+    for event in batch.into_iter().flatten() {
+        let d = event.diag;
+        tracing::info!(
+            source = event.source, frame = event.frame, end_frame = event.end_frame,
+            thread = event.thread, native_us = event.native_us,
+            start_age_us = now.saturating_duration_since(event.began).as_micros() as u64,
+            end_age_us = now.saturating_duration_since(event.ended).as_micros() as u64,
+            bytes = event.bytes, how = event.how, pool = event.pool, hr = event.hr,
+            allocation_info_us = d.info_us, allocate_memory_us = d.allocate_us,
+            pool_lock_wait_us = d.pool_wait_us, create_heap_us = d.heap_us,
+            create_placed_us = d.placed_us,
+            info_calls = d.info_calls, allocate_calls = d.allocate_calls,
+            heap_calls = d.heap_calls, placed_calls = d.placed_calls,
+            heap_active_at_entry_max = d.heap_active_max,
+            heap_other_overlaps_max = d.heap_overlap_max,
+            placed_active_at_entry_max = d.placed_active_max,
+            placed_other_overlaps_max = d.placed_overlap_max,
+            "heap_v31 placement request"
+        );
+    }
 }
 
 /// Read-only snapshot for an allocation made by this allocator. Heap identity
@@ -288,10 +423,11 @@ pub(crate) fn texture(
     };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
-    let made = unsafe {
+    let (made, placement) = unsafe {
         // Includes allocator lock wait, heap growth and resource creation in the shim.
         let _scope = crate::stream_diag::Scope::new("texheap.native_place");
-        larp_d3d12ma_texture(
+        let mut probe = PlacementProbe::new();
+        let made = larp_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),
             desc,
@@ -303,8 +439,13 @@ pub(crate) fn texture(
             &mut saved,
             &mut heap_id,
             &mut pool,
-        )
+            PlacementProbe::out(&mut probe),
+        );
+        (made, probe.map(|p| (p, Instant::now())))
     };
+    if let Some((probe, ended)) = placement {
+        probe.complete(ended, "texture", bytes, how, pool, made);
+    }
     if made.is_err() || texture.is_null() {
         crate::mips::note_trim_shortage();
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -359,9 +500,10 @@ pub(crate) fn relocate(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut heap_id, mut pool) = (0u64, 0u64, 0xFFu32);
     // SAFETY: live source, allocator and device; writable out pointers.
-    let made = unsafe {
+    let (made, placement) = unsafe {
         let _scope = crate::stream_diag::Scope::new("texheap.native_relocate");
-        larp_d3d12ma_relocate(
+        let mut probe = PlacementProbe::new();
+        let made = larp_d3d12ma_relocate(
             allocator.0,
             host.device.as_raw(),
             source.as_raw(),
@@ -375,8 +517,13 @@ pub(crate) fn relocate(
             &mut bytes,
             &mut heap_id,
             &mut pool,
-        )
+            PlacementProbe::out(&mut probe),
+        );
+        (made, probe.map(|p| (p, Instant::now())))
     };
+    if let Some((probe, ended)) = placement {
+        probe.complete(ended, "relocate", bytes, 0, pool, made);
+    }
     if made.is_err() || texture.is_null() {
         return None;
     }
@@ -600,6 +747,11 @@ mod tests {
         /// Places `desc` through `larp_d3d12ma_texture`; `Err` with its
         /// HRESULT where it is refused.
         fn place(&mut self, desc: &D3D12_RESOURCE_DESC, grow: bool) -> Result<Placed, windows::core::HRESULT> {
+            self.place_with_diag(desc, grow, std::ptr::null_mut())
+        }
+
+        fn place_with_diag(&mut self, desc: &D3D12_RESOURCE_DESC, grow: bool,
+                           diag: *mut super::PlacementDiag) -> Result<Placed, windows::core::HRESULT> {
             let before: Vec<u64> = (0..5).map(|i| self.pool(i)[2]).collect();
             let mut texture = std::ptr::null_mut();
             let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -618,6 +770,7 @@ mod tests {
                     &mut saved,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
+                    diag,
                 )
             };
             if made.is_err() {
@@ -648,6 +801,36 @@ mod tests {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
         }
+    }
+
+    #[test]
+    fn placement_diagnostics_distinguish_new_heap_from_reused_pool_on_warp() {
+        let mut shim = Shim::new(BLOCK, false);
+        let desc = texture(512, 512, 1, false);
+        let mut first = super::PlacementDiag::default();
+        let a = shim.place_with_diag(&desc, true, &mut first).expect("first texture");
+        assert_eq!(a.pool, Some(0));
+        assert_eq!(first.info_calls, 1);
+        assert_eq!(first.allocate_calls, 1);
+        assert!(first.heap_calls >= 1);
+        assert_eq!(first.placed_calls, 1);
+        assert!(first.heap_active_max >= 1);
+        assert!(first.placed_active_max >= 1);
+        assert!(first.allocate_us >= first.pool_wait_us + first.heap_us);
+
+        let mut second = super::PlacementDiag::default();
+        let b = shim.place_with_diag(&desc, false, &mut second).expect("reuse existing heap");
+        assert_eq!(a, b);
+        assert_eq!(second.info_calls, 1);
+        assert_eq!(second.allocate_calls, 1);
+        assert_eq!(second.heap_calls, 0);
+        assert_eq!(second.heap_us, 0);
+        assert_eq!(second.heap_active_max, 0);
+        assert_eq!(second.heap_overlap_max, 0);
+        assert_eq!(second.placed_calls, 1);
+        assert!(second.placed_active_max >= 1);
+        assert!(second.allocate_us >= second.pool_wait_us);
+        assert_eq!(shim.pool(0)[0], 1);
     }
 
     /// Every size boundary of `place()` at the three block sizes (8 MiB,
@@ -751,6 +934,7 @@ mod tests {
                     windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
                     stats.heap, pool, stats.bytes, live, count,
                     &mut raw, &mut bytes, &mut heap, &mut landed,
+                    std::ptr::null_mut(),
                 )
             };
             if hr.is_err() {
@@ -776,6 +960,7 @@ mod tests {
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
                 stats.heap, 0, stats.bytes, stats.allocated, stats.count,
                 &mut raw, &mut bytes, &mut heap, &mut landed,
+                std::ptr::null_mut(),
             )
         };
         hr.ok().expect("relocate into the fuller existing block");
