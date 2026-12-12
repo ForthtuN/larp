@@ -52,6 +52,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -96,6 +97,8 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    // V2.9: set only when the last piece is returned, cleared on any take.
+    empty_since: Option<Instant>,
 }
 
 impl Heap {
@@ -181,15 +184,17 @@ struct Pool {
     keep_extra_empty: bool,
     /// One speculative empty heap being made, counted against the spare cap.
     precreate_reserved: bool,
+    last_growth: Option<Instant>,
+    last_cold_trim: Option<Instant>,
+    cold_trim_backoff: Option<Instant>,
+    cold_releases: u64,
+    regrowth_after_trim: u64,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
-    Pool { heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false },
+    Pool::new(), Pool::new(), Pool::new(), Pool::new(),
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -200,6 +205,45 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 // tries it. Never acquire it with POOLS held; existing allocations, piece
 // returns and trimming do not take it.
 static UPLOAD_GROWTH: Mutex<()> = Mutex::new(());
+// Optional growth must yield to mandatory demand. Once CreateHeap enters
+// the driver it cannot be cancelled, so this is mitigation, not preemption.
+static UPLOAD_PENDING_GROWTH: AtomicU32 = AtomicU32::new(0);
+static UPLOAD_LAST_GROWTH_MS: AtomicU64 = AtomicU64::new(0);
+const PRECREATE_QUIET_MS: u64 = 250;
+
+fn growth_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    // 0 is the sentinel for no prior mandatory growth.
+    1 + START.get_or_init(Instant::now).elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64
+}
+
+struct MandatoryGrowth;
+
+impl MandatoryGrowth {
+    fn begin() -> Self {
+        UPLOAD_PENDING_GROWTH.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for MandatoryGrowth {
+    fn drop(&mut self) {
+        UPLOAD_LAST_GROWTH_MS.fetch_max(growth_clock_ms(), Ordering::SeqCst);
+        UPLOAD_PENDING_GROWTH.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn precreate_quiet(pending: u32, last: u64, now: u64) -> bool {
+    pending == 0 && (last == 0 || now.saturating_sub(last) >= PRECREATE_QUIET_MS)
+}
+
+fn precreate_may_start() -> bool {
+    !crate::perf_flags::heap_v29() || precreate_quiet(
+        UPLOAD_PENDING_GROWTH.load(Ordering::SeqCst),
+        UPLOAD_LAST_GROWTH_MS.load(Ordering::SeqCst),
+        growth_clock_ms(),
+    )
+}
 
 #[derive(Default)]
 struct GrowthStats {
@@ -226,7 +270,7 @@ static UPLOAD_GROWTH_STATS: GrowthStats = GrowthStats {
 
 // Cumulative: actual CreateHeap attempts, installs, successful makes discarded,
 // driver failures, busy gate, refused, RAM pressure, cap, and already fit.
-static PRECREATE_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static PRECREATE_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const PRE_ATTEMPT: usize = 0;
 const PRE_INSTALLED: usize = 1;
 const PRE_DISCARDED: usize = 2;
@@ -236,6 +280,7 @@ const PRE_REFUSED: usize = 5;
 const PRE_PRESSURE: usize = 6;
 const PRE_CAP: usize = 7;
 const PRE_FIT: usize = 8;
+const PRE_DEFERRED: usize = 9;
 
 fn pre_count(index: usize) {
     PRECREATE_STATS[index].fetch_add(1, Ordering::Relaxed);
@@ -257,12 +302,15 @@ pub(crate) fn report_upload_growth() {
         "heap V2.8: upload growth cumulative"
     );
     if crate::perf_flags::heap_v28_precreate() {
-        let [attempted, installed, discarded, failed, busy, refused, pressure, cap, already_fit] =
+        let [attempted, installed, discarded, failed, busy, refused, pressure, cap, already_fit, deferred] =
             PRECREATE_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
         tracing::info!(
-            attempted, installed, discarded, failed, busy, refused, pressure, cap, already_fit,
+            attempted, installed, discarded, failed, busy, refused, pressure, cap, already_fit, deferred,
             "heap V2.8: optional upload heap precreation cumulative"
         );
+    }
+    if crate::perf_flags::heap_v29() {
+        report_v29_pools();
     }
 }
 
@@ -377,6 +425,14 @@ fn precreate_decision(fit: bool, refused: bool, empty: usize, limit: usize, rese
 }
 
 impl Pool {
+    const fn new() -> Self {
+        Self {
+            heaps: Vec::new(), refused: false, keep_extra_empty: false, precreate_reserved: false,
+            last_growth: None, last_cold_trim: None, cold_trim_backoff: None,
+            cold_releases: 0, regrowth_after_trim: 0,
+        }
+    }
+
     fn precreate_decision(&self, len: u64, reserved: bool) -> PrecreateDecision {
         let fit = self.heaps.iter().flatten().any(|h| h.free.fit(len).is_some());
         let empty = self.heaps.iter().flatten().filter(|h| h.empty()).count();
@@ -384,7 +440,18 @@ impl Pool {
             empty_limit(Kind::Upload as usize, self.keep_extra_empty, false), reserved)
     }
 
-    fn install(&mut self, made: Heap) -> usize {
+    fn install(&mut self, mut made: Heap) -> usize {
+        if crate::perf_flags::heap_v29() {
+            let now = Instant::now();
+            if self.last_cold_trim.take().is_some_and(|at| now.saturating_duration_since(at) < COLD_REGROWTH_BACKOFF) {
+                self.regrowth_after_trim += 1;
+                self.cold_trim_backoff = Some(now + COLD_REGROWTH_BACKOFF);
+            }
+            self.last_growth = Some(now);
+            if made.empty() {
+                made.empty_since = Some(now);
+            }
+        }
         match self.heaps.iter().position(Option::is_none) {
             Some(i) => {
                 self.heaps[i] = Some(made);
@@ -434,6 +501,152 @@ fn trim_spares<T>(slots: &mut [Option<T>], keep: usize, empty: impl Fn(&T) -> bo
         .skip(keep).filter_map(Option::take).collect()
 }
 
+const COLD_EMPTY_AGE: Duration = Duration::from_secs(60);
+const COLD_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const COLD_REGROWTH_BACKOFF: Duration = Duration::from_secs(120);
+const COLD_SLOW_RELEASE: Duration = Duration::from_millis(16);
+static LAST_COLD_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn cold_trim_eligible(
+    now: Instant,
+    empty_since: Option<Instant>,
+    last_growth: Option<Instant>,
+    backoff_until: Option<Instant>,
+) -> bool {
+    empty_since.is_some_and(|at| now.saturating_duration_since(at) >= COLD_EMPTY_AGE)
+        && last_growth.is_none_or(|at| now.saturating_duration_since(at) >= COLD_EMPTY_AGE)
+        && backoff_until.is_none_or(|at| now >= at)
+}
+
+fn cold_spare_limit(kind: Kind) -> usize {
+    // Keep a hot upload spare: streaming benefits from its ready capacity.
+    usize::from(kind == Kind::Upload)
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Card => "card",
+        Kind::Upload => "upload",
+        Kind::ReadBack => "readback",
+        Kind::Shared => "shared",
+    }
+}
+
+// Fixed-size snapshot, copied under POOLS; never log while holding the lock.
+#[derive(Default)]
+struct PoolSnapshot {
+    heaps: usize,
+    empty: usize,
+    partial_free: u64,
+    largest_hole: u64,
+    cold_releases: u64,
+    regrowth_after_trim: u64,
+    reserved: bool,
+}
+
+fn report_v29_pools() {
+    let snapshots: [PoolSnapshot; 4] = {
+        let pools = pools();
+        std::array::from_fn(|i| {
+            let pool = &pools[i];
+            let mut s = PoolSnapshot {
+                cold_releases: pool.cold_releases,
+                regrowth_after_trim: pool.regrowth_after_trim,
+                reserved: pool.precreate_reserved,
+                ..Default::default()
+            };
+            for h in pool.heaps.iter().flatten() {
+                s.heaps += 1;
+                if h.empty() {
+                    s.empty += 1;
+                } else {
+                    s.partial_free += h.free.bytes;
+                }
+                s.largest_hole = s.largest_hole.max(h.free.pieces.values().copied().max().unwrap_or(0));
+            }
+            s
+        })
+    };
+    for (kind, s) in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared].into_iter().zip(snapshots) {
+        tracing::info!(
+            kind = kind_name(kind),
+            heaps = s.heaps,
+            empty = s.empty,
+            backing_mib = (s.heaps as u64 * HEAP) >> 20,
+            empty_mib = (s.empty as u64 * HEAP) >> 20,
+            partial_free_mib = s.partial_free >> 20,
+            largest_hole_mib = s.largest_hole >> 20,
+            cold_releases = s.cold_releases,
+            regrowth_after_trim = s.regrowth_after_trim,
+            precreate_reserved = s.reserved,
+            "heap V2.9 placed-buffer pool"
+        );
+    }
+}
+
+// At most one extra whole-heap release per check. No movement of live
+// pieces; the original surplus and card-pressure policies remain intact.
+fn trim_cold_spares() {
+    if !crate::perf_flags::heap_v29_trim() { return; }
+    let now = Instant::now();
+    {
+        let mut last = LAST_COLD_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| now.saturating_duration_since(at) < COLD_CHECK_INTERVAL) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let released = {
+        let mut pools = pools();
+        let mut released = None;
+        for kind in [Kind::ReadBack, Kind::Shared, Kind::Upload, Kind::Card] {
+            let pool = &mut pools[kind as usize];
+            if pool.precreate_reserved { continue; }
+            let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
+            if empty <= cold_spare_limit(kind) { continue; }
+            let candidate = pool.heaps.iter().enumerate()
+                .filter_map(|(i, h)| {
+                    let h = h.as_ref()?;
+                    (h.empty() && cold_trim_eligible(now, h.empty_since, pool.last_growth, pool.cold_trim_backoff))
+                        .then(|| (i, h.empty_since.unwrap()))
+                })
+                .min_by_key(|&(_, at)| at);
+            if let Some((i, _)) = candidate {
+                let heap = pool.heaps[i].take().expect("empty heap under POOLS");
+                pool.last_cold_trim = Some(now);
+                pool.cold_releases += 1;
+                released = Some((kind, heap));
+                break;
+            }
+        }
+        released
+    };
+    if let Some((kind, heap)) = released {
+        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        let began = Instant::now();
+        {
+            let _diag = crate::stream_diag::Scope::new("heaps.v29_cold_release");
+            drop(heap);
+        }
+        let elapsed = began.elapsed();
+        let slow_release_backoff = elapsed >= COLD_SLOW_RELEASE;
+        if slow_release_backoff {
+            // A driver release is noncancelable; if one was slow, avoid
+            // adding repeated trim work to subsequent meter/frame ticks.
+            *LAST_COLD_CHECK.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + COLD_REGROWTH_BACKOFF);
+        }
+        tracing::info!(
+            kind = kind_name(kind),
+            freed_mib = HEAP >> 20,
+            release_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+            slow_release_backoff,
+            "heap V2.9: released cold empty heap"
+        );
+    }
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -461,6 +674,7 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
         Probe::Miss => {}
     }
     if kind == Kind::Upload && crate::perf_flags::heap_v28() {
+        let _demand = crate::perf_flags::heap_v29().then(MandatoryGrowth::begin);
         match singleflight(
             &UPLOAD_GROWTH,
             &UPLOAD_GROWTH_STATS,
@@ -499,6 +713,7 @@ fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
         && let Some(h) = pool.heaps[i].as_mut()
     {
         h.free.take(at, n, len);
+        h.empty_since = None;
         return Probe::Fit((h.heap.clone(), i, at));
     }
     if pool.refused {
@@ -522,6 +737,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        empty_since: None,
     };
     let number = upload_measured_pools(kind == Kind::Upload)[kind as usize].install(made);
     Some((heap, number, 0))
@@ -582,6 +798,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if crate::perf_flags::heap_v29() && h.empty() {
+            h.empty_since = Some(Instant::now());
+        }
         let limit = retained_empty_limit(empty_limit(kind, pool.keep_extra_empty, over_target), pool.precreate_reserved);
         let other_empty = || pool.heaps.iter().enumerate()
             .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).take(limit).count();
@@ -639,6 +858,7 @@ fn trim_upload_spares() {
 /// use is above the layer's target.
 pub(crate) fn trim_empty() {
     trim_upload_spares();
+    trim_cold_spares();
     if !crate::perf_flags::heap_tuning() { return; }
     if !crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
         return;
@@ -774,6 +994,22 @@ pub(crate) fn upload_existing(
 pub(crate) enum UploadAheadError {
     NoFit,
     Failed,
+    RamPressure(u64),
+    RamUnknown(u64),
+}
+
+fn precreate_ram_failure(available: Option<u64>, before: bool) -> Option<UploadAheadError> {
+    if precreate_ram_ok(available, before) {
+        return None;
+    }
+    if !crate::perf_flags::heap_v29() {
+        return Some(UploadAheadError::Failed);
+    }
+    let floor = EXTRA_UPLOAD_RAM_FLOOR + if before { HEAP } else { 0 };
+    Some(match available {
+        Some(_) => UploadAheadError::RamPressure(floor),
+        None => UploadAheadError::RamUnknown(floor),
+    })
 }
 
 /// Prepare capacity without taking a piece. Only the single ahead worker
@@ -784,13 +1020,21 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         return Err(Failed);
     }
     let len = piece_len(size).ok_or(Failed)?;
+    if !precreate_may_start() {
+        pre_count(PRE_DEFERRED);
+        return Err(NoFit);
+    }
     let Some(_gate) = try_precreate_gate(&UPLOAD_GROWTH) else {
         pre_count(PRE_BUSY);
         return Err(NoFit);
     };
-    if !precreate_ram_ok(crate::host::available_physical_ram(), true) {
+    if let Some(error) = precreate_ram_failure(crate::host::available_physical_ram(), true) {
         pre_count(PRE_PRESSURE);
-        return Err(Failed);
+        return Err(error);
+    }
+    if !precreate_may_start() {
+        pre_count(PRE_DEFERRED);
+        return Err(NoFit);
     }
     {
         let mut pools = upload_measured_pools(true);
@@ -807,9 +1051,13 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     let mut reservation = PrecreateReservation(true);
     // The table lock may have been contended; sample again just before
     // entering the driver, without holding POOLS.
-    if !precreate_ram_ok(crate::host::available_physical_ram(), true) {
+    if let Some(error) = precreate_ram_failure(crate::host::available_physical_ram(), true) {
         pre_count(PRE_PRESSURE);
-        return Err(Failed);
+        return Err(error);
+    }
+    if !precreate_may_start() {
+        pre_count(PRE_DEFERRED);
+        return Err(NoFit);
     }
     pre_count(PRE_ATTEMPT);
     let Some(heap) = make_heap(device, Kind::Upload) else {
@@ -820,9 +1068,9 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     let result = {
         let mut pools = upload_measured_pools(true);
         let pool = &mut pools[Kind::Upload as usize];
-        if !precreate_ram_ok(available, false) {
+        if let Some(error) = precreate_ram_failure(available, false) {
             pre_count(PRE_PRESSURE);
-            Err(Failed)
+            Err(error)
         } else {
             // Exclude our own reservation: this would replace it, not add
             // another empty heap. Recheck current spare policy and capacity.
@@ -831,7 +1079,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
                 PrecreateDecision::Refused => { pre_count(PRE_REFUSED); Err(Failed) }
                 PrecreateDecision::Cap => { pre_count(PRE_CAP); Err(NoFit) }
                 PrecreateDecision::Make => {
-                    pool.install(Heap { heap, free: Free::first_taken(HEAP, 0) });
+                    pool.install(Heap { heap, free: Free::first_taken(HEAP, 0), empty_since: None });
                     reservation.complete(pool);
                     pre_count(PRE_INSTALLED);
                     return Ok(());
@@ -1035,6 +1283,32 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v29_cold_trim_requires_idle_empty_and_no_recent_growth() {
+        let start = Instant::now();
+        let now = start + COLD_EMPTY_AGE;
+        assert!(!cold_trim_eligible(now, None, None, None));
+        assert!(!cold_trim_eligible(now - Duration::from_millis(1), Some(start), None, None));
+        assert!(cold_trim_eligible(now, Some(start), Some(start), None));
+        assert!(!cold_trim_eligible(now, Some(start), Some(now), None));
+        assert!(!cold_trim_eligible(now, Some(start), Some(start), Some(now + COLD_REGROWTH_BACKOFF)));
+        assert!(cold_trim_eligible(now + COLD_REGROWTH_BACKOFF, Some(start), Some(start), Some(now + COLD_REGROWTH_BACKOFF)));
+        assert_eq!(cold_spare_limit(Kind::Upload), 1);
+        for kind in [Kind::Card, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(cold_spare_limit(kind), 0);
+        }
+    }
+
+    #[test]
+    fn v29_optional_growth_defers_during_or_after_mandatory_demand() {
+        assert!(precreate_quiet(0, 0, 1));
+        assert!(!precreate_quiet(1, 0, 1));
+        assert!(!precreate_quiet(0, 1000, 1000 + PRECREATE_QUIET_MS - 1));
+        assert!(precreate_quiet(0, 1000, 1000 + PRECREATE_QUIET_MS));
+        assert!(!precreate_quiet(1, 1000, 1000 + PRECREATE_QUIET_MS));
+        assert!(!precreate_quiet(0, 1000, 999));
+    }
 
     #[test]
     fn optional_precreation_rechecks_fit_refusal_and_cap() {

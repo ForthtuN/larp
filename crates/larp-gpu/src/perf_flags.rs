@@ -108,8 +108,20 @@ fn upload_preparation_enabled(v28: bool, v27: Option<&str>) -> bool {
 pub(crate) fn heap_v28() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V28").ok().as_deref());
-        tracing::info!(on, "Heap V2.8 upload coordination experiment (LARP_HEAP_V28)");
+        let v29 = heap_v29();
+        let on = upload_preparation_enabled(v29, std::env::var("LARP_HEAP_V28").ok().as_deref());
+        tracing::info!(on, v29, "Heap V2.8 upload coordination experiment (LARP_HEAP_V28)");
+        on
+    })
+}
+
+/// V2.9 includes V2.8. Explicit opt-in; V2.8 remains the A/B control.
+#[inline]
+pub(crate) fn heap_v29() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pr_5499_enabled(std::env::var("LARP_HEAP_V29").ok().as_deref());
+        tracing::info!(on, "Heap V2.9 pressure handling (LARP_HEAP_V29)");
         on
     })
 }
@@ -119,8 +131,22 @@ pub(crate) fn heap_v28() -> bool {
 pub(crate) fn heap_v28_precreate() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = heap_v28() && pr_5499_enabled(std::env::var("LARP_HEAP_V28_PRECREATE").ok().as_deref());
-        tracing::info!(on, "Heap V2.8 optional backing-heap preparation (LARP_HEAP_V28_PRECREATE)");
+        // V2.9 baseline must not inherit speculative growth from a V2.8
+        // launcher. Its guarded variant has a separate explicit opt-in.
+        let var = if heap_v29() { "LARP_HEAP_V29_PRECREATE" } else { "LARP_HEAP_V28_PRECREATE" };
+        let on = heap_v28() && pr_5499_enabled(std::env::var(var).ok().as_deref());
+        tracing::info!(on, var, "optional backing-heap preparation");
+        on
+    })
+}
+
+/// A separate A/B switch for cold whole-heap reclamation, default on in V2.9.
+#[inline]
+pub(crate) fn heap_v29_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && flag_on(std::env::var_os("LARP_HEAP_V29_TRIM").as_deref());
+        tracing::info!(on, "Heap V2.9 cold heap trim (LARP_HEAP_V29_TRIM)");
         on
     })
 }
@@ -164,6 +190,20 @@ mod tests {
         assert!(upload_preparation_enabled(true, None));
         assert!(upload_preparation_enabled(true, Some("0")));
         assert!(upload_preparation_enabled(true, Some("1")));
+    }
+
+    #[test]
+    fn heap_runtime_selection_matches_environment() {
+        use super::{heap_v27, heap_v28, heap_v28_precreate, heap_v29, heap_v29_trim, pr_5499_enabled};
+        let enabled = |name| pr_5499_enabled(std::env::var(name).ok().as_deref());
+        let v29 = enabled("LARP_HEAP_V29");
+        let v28 = v29 || enabled("LARP_HEAP_V28");
+        let v27 = v28 || enabled("LARP_HEAP_V27");
+        assert_eq!(heap_v29(), v29);
+        assert_eq!(heap_v28(), v28);
+        assert_eq!(heap_v27(), v27);
+        assert_eq!(heap_v28_precreate(), v28 && enabled(if v29 { "LARP_HEAP_V29_PRECREATE" } else { "LARP_HEAP_V28_PRECREATE" }));
+        assert_eq!(heap_v29_trim(), v29 && flag_on(std::env::var_os("LARP_HEAP_V29_TRIM").as_deref()));
     }
 
     #[test]
