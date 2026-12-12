@@ -213,6 +213,20 @@ jobs:
           LARP_HEAP_V31_GROWTH_DIAG: '1'
           LARP_HEAP_V31_PLACEMENT_DIAG: '1'
         run: cargo test --locked -p larp-gpu --lib corrected_heap_runtime_selection_matches_environment
+      - name: V3.1 combined policies and diagnostics (no split pools)
+        if: github.ref_name == 'work/heap-v31'
+        env:
+          LARP_HEAP_SPLIT_POOLS: '0'
+          LARP_HEAP_PRIORITY_GROWTH: '1'
+          LARP_HEAP_V31_DIAG: '1'
+          LARP_HEAP_V31_GROWTH_DIAG: '1'
+          LARP_HEAP_V31_PLACEMENT_DIAG: '1'
+        shell: pwsh
+        run: |
+          foreach ($filter in @('heaps::tests','heaps::trace::tests','heapfeed::tests','staging::tests','texevents','texheap::tests')) {
+            cargo test --locked -p larp-gpu --lib $filter -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: V3 feature isolation (each disabled separately)
         shell: pwsh
         run: |
