@@ -1243,11 +1243,13 @@ fn ahead_worker() {
             (slot.begin(), matches!(slot.slot, AheadSlot::Ready(_)))
         };
         if create {
+            arena_diag::request(arena_diag::Kind::Ahead, ARENA);
             if crate::perf_flags::heap_v28() {
                 let result = make_ahead_v28();
                 let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
                     Ok(arena) => {
+                        arena_diag::ahead_ready();
                         AHEAD_COUNTS[2].fetch_add(1, Relaxed);
                         AHEAD_RECOVERING.store(false, Relaxed);
                         slot.complete(Some(arena), Instant::now());
@@ -1265,22 +1267,30 @@ fn ahead_worker() {
                 // Driver allocation and mapping are entirely outside QUEUE/AHEAD.
                 let made = if ahead_ram_ok() {
                     let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
-                    crate::host::host().and_then(|host| {
+                    let attempt = arena_diag::begin(arena_diag::Kind::Ahead, ARENA);
+                    let made = crate::host::host().and_then(|host| {
                         let (buffer, data) = host.upload_buffer_ahead(ARENA)?;
                         crate::host::name(&buffer, || "texture events' standby upload memory".into());
                         Some(Arena { buffer, data, used: 0 })
-                    })
+                    });
+                    attempt.finish(made.is_some());
+                    made
                 } else {
                     None
                 };
                 // RAM can change during the driver call. Drop outside both locks.
-                let made = if made.is_some() && !ahead_ram_ok() { None } else { made };
+                let made = if made.is_some() && !ahead_ram_ok() {
+                    arena_diag::ahead_pressure_drop();
+                    None
+                } else { made };
+                if made.is_some() { arena_diag::ahead_ready(); }
                 AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
                 AHEAD.lock().unwrap_or_else(|e| e.into_inner()).complete(made, Instant::now());
             }
         } else if ready && !ahead_ram_ok() {
             let spare = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).discard(Instant::now());
             if spare.is_some() {
+                arena_diag::ahead_pressure_drop();
                 AHEAD_COUNTS[4].fetch_add(1, Relaxed);
             }
             drop(spare);
@@ -1338,9 +1348,12 @@ fn make_ahead_v28() -> Result<Arena, AheadFailure> {
     let _scope = crate::stream_diag::Scope::new("texevents.upload_ahead_allocate");
     let host = crate::host::host().ok_or(AheadFailure::Hard)?;
     let existing = || {
+        let attempt = arena_diag::begin(arena_diag::Kind::Ahead, ARENA);
         let result = host.upload_buffer_ahead_v28(ARENA);
+        attempt.finish(result.is_ok());
         // Pressure can change even during a failed driver call.
         if !ahead_ram_ok() {
+            if result.is_ok() { arena_diag::ahead_pressure_drop(); }
             return Err(AheadFailure::Hard);
         }
         result.map_err(classify_ahead_error)
@@ -1380,6 +1393,7 @@ fn make_ahead_v28() -> Result<Arena, AheadFailure> {
 }
 
 pub(crate) fn report_upload_ahead() {
+    arena_diag::report();
     if crate::perf_flags::heap_v27() {
         tracing::info!(
             hits = AHEAD_COUNTS[0].load(Relaxed),
@@ -1601,6 +1615,25 @@ enum Want {
     Arena,
 }
 
+#[path = "tex_arena_diag.rs"]
+mod arena_diag;
+
+impl Want {
+    fn diag_kind(&self) -> arena_diag::Kind {
+        match self {
+            Want::Own(_) => arena_diag::Kind::Own,
+            Want::Arena => arena_diag::Kind::Arena,
+        }
+    }
+
+    fn diag_bytes(&self) -> u64 {
+        match self {
+            Want::Own(len) => *len,
+            Want::Arena => ARENA,
+        }
+    }
+}
+
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
     Own(ID3D12Resource, *mut u8),
@@ -1614,9 +1647,10 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    let attempt = arena_diag::begin(want.diag_kind(), want.diag_bytes());
     let _diag = crate::stream_diag::Scope::new("texevents.upload_allocate");
     let host = crate::host::host()?;
-    Some(match want {
+    let made = match want {
         Want::Own(len) => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
             Made::Own(buffer, data)
@@ -1626,7 +1660,9 @@ fn make_upload(want: Want) -> Option<Made> {
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
-    })
+    };
+    attempt.finish(true);
+    Some(made)
 }
 
 impl Queue {
@@ -1672,31 +1708,43 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    let _ = crate::perf_flags::heap_arena_diag();
     if len <= OWN_UPLOAD && crate::perf_flags::heap_v27() {
         return upload_then_ahead(len, may, then);
     }
+    let kind = if len > OWN_UPLOAD { arena_diag::Kind::Own } else { arena_diag::Kind::Arena };
     let want = {
         let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
+            arena_diag::may_rejected(kind, false);
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, _)) => {
+                arena_diag::payload(kind, len);
+                return Some(then(q, cut));
+            }
             Err(want) => want,
         }
     };
+    arena_diag::request(want.diag_kind(), want.diag_bytes());
     let made = make_upload(want)?;
     let _diag = crate::stream_diag::Scope::new("texevents.upload_queue_install");
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
+        arena_diag::may_rejected(kind, true);
         drop(g);
         drop(made);
         return None;
     }
+    let redundant = crate::perf_flags::heap_arena_diag() && len <= OWN_UPLOAD
+        && q.arena.as_ref().is_some_and(|a| a.used + len.next_multiple_of(PLACEMENT) <= ARENA);
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    if redundant { arena_diag::redundant(kind); } else { arena_diag::installed(kind); }
+    arena_diag::payload(kind, len);
     let r = then(q, cut);
     drop(g);
     drop(_diag);
@@ -1718,12 +1766,15 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
         // All previous QUEUE guards have been dropped. Never wait here
         // while holding QUEUE; the worker does not need ARENA_GROWTH.
         if coordinate && attempt == ordinary_attempts {
+            arena_diag::request(arena_diag::Kind::Arena, ARENA);
             growth = Some(lock_arena_growth());
         }
         let diag = crate::stream_diag::Scope::new("texevents.upload_queue_cut");
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
+            arena_diag::may_rejected(arena_diag::Kind::Arena, false);
+            if growth.is_some() { arena_diag::gate_denied(); }
             return None;
         }
         let cut = q.cut(len, None).ok().map(|(cut, spare)| (cut, spare, false));
@@ -1743,6 +1794,9 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
             Some((cut, spare, true))
         });
         if let Some((cut, spare, hit)) = cut {
+            if hit { arena_diag::installed(arena_diag::Kind::Ahead); }
+            arena_diag::payload(if hit { arena_diag::Kind::Ahead } else { arena_diag::Kind::Arena }, len);
+            if growth.is_some() { arena_diag::recheck_reuse(hit); }
             let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT)
                 || (v28 && AHEAD_RECOVERING.load(Relaxed));
             // The piece is already reserved. Wake the next producer before
@@ -1769,17 +1823,23 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
     // The ahead worker remains independent. With singleflight enabled,
     // only one mandatory arena creator can reach this point at once.
     AHEAD_COUNTS[1].fetch_add(1, Relaxed);
+    if !coordinate { arena_diag::request(arena_diag::Kind::Arena, ARENA); }
     let made = make_upload(Want::Arena)?;
     let diag = crate::stream_diag::Scope::new("texevents.upload_queue_install");
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
+        arena_diag::may_rejected(arena_diag::Kind::Arena, true);
         drop(g);
         drop(growth.take());
         drop(made);
         return None;
     }
+    let redundant = crate::perf_flags::heap_arena_diag()
+        && q.arena.as_ref().is_some_and(|a| a.used + len.next_multiple_of(PLACEMENT) <= ARENA);
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    if redundant { arena_diag::redundant(arena_diag::Kind::Arena); } else { arena_diag::installed(arena_diag::Kind::Arena); }
+    arena_diag::payload(arena_diag::Kind::Arena, len);
     // A successful mandatory allocation has just demonstrated capacity.
     // Try the standby even below the usual refill threshold, without
     // bypassing either cooldown or the single-slot admission rule.
@@ -1800,15 +1860,32 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 static ARENA_GROWTH: Mutex<()> = Mutex::new(());
 
-fn lock_arena_growth() -> std::sync::MutexGuard<'static, ()> {
-    match ARENA_GROWTH.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+struct ArenaGrowthGuard {
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
+    held: Option<Instant>,
+}
+
+impl Drop for ArenaGrowthGuard {
+    fn drop(&mut self) {
+        let held = self.held.map(|start| start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        drop(self.guard.take());
+        arena_diag::gate_hold(held);
+    }
+}
+
+fn lock_arena_growth() -> ArenaGrowthGuard {
+    let start = arena_diag::gate_start();
+    let (guard, contended) = match ARENA_GROWTH.try_lock() {
+        Ok(g) => (g, false),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
         Err(std::sync::TryLockError::WouldBlock) => {
             let _diag = crate::stream_diag::Scope::new("texevents.arena_growth_wait");
-            ARENA_GROWTH.lock().unwrap_or_else(|e| e.into_inner())
+            (ARENA_GROWTH.lock().unwrap_or_else(|e| e.into_inner()), true)
         }
-    }
+    };
+    let held = start.map(|_| Instant::now());
+    arena_diag::gate_end(start, contended);
+    ArenaGrowthGuard { guard: Some(guard), held }
 }
 
 #[cfg(test)]

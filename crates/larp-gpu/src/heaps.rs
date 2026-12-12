@@ -302,7 +302,18 @@ static MANDATORY_PENDING: AtomicU32 = AtomicU32::new(0);
 static OPTIONAL_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 // Deferred optional starts, mandatory overlap, redundant mandatory makes,
 // failed mandatory makes recovered from capacity that appeared meanwhile.
-static PRIORITY_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PRIORITY_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// Logical placed Upload bytes, including reservations before resource
+// creation. This is not the physical working set or committed fallback.
+static UPLOAD_LIVE: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_PEAK: AtomicU64 = AtomicU64::new(0);
+
+fn upload_taken(kind: Kind, len: u64) {
+    if kind == Kind::Upload && crate::perf_flags::heap_arena_diag() {
+        let live = UPLOAD_LIVE.fetch_add(len, Ordering::Relaxed) + len;
+        UPLOAD_PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+}
 
 struct PendingMandatory<'a>(Option<&'a AtomicU32>);
 impl<'a> PendingMandatory<'a> {
@@ -419,6 +430,10 @@ fn pre_count(index: usize) {
 pub(crate) fn report_upload_growth() {
     search_diag::report();
     pool_lock::report();
+    if crate::perf_flags::heap_arena_diag() {
+        tracing::info!(live_placed_bytes = UPLOAD_LIVE.load(Ordering::Relaxed),
+            peak_placed_bytes = UPLOAD_PEAK.load(Ordering::Relaxed), "heap upload piece capacity cumulative");
+    }
     if crate::perf_flags::heap_lock_diag() {
         GROWTH_LOG_BUDGET.store(16, Ordering::Relaxed);
         for (role, s) in GROWTH_WAIT_BY_OWNER.iter().enumerate() {
@@ -430,9 +445,9 @@ pub(crate) fn report_upload_growth() {
         }
     }
     if crate::perf_flags::heap_priority_growth() {
-        let [deferred, mandatory_overlap, redundant_makes, failure_reused] =
+        let [deferred, mandatory_overlap, redundant_makes, failure_reused, failure_not_latched] =
             PRIORITY_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
-        tracing::info!(deferred, mandatory_overlap, redundant_makes, failure_reused,
+        tracing::info!(deferred, mandatory_overlap, redundant_makes, failure_reused, failure_not_latched,
             "heap priority growth cumulative");
     }
     if !crate::perf_flags::heap_v28() { return; }
@@ -726,6 +741,7 @@ fn probe_piece_inner(kind: Kind, len: u64, allow_sample: bool) -> Probe<(ID3D12H
         && let Some(h) = pool.heaps[i].as_mut()
     {
         h.free.take(at, n, len);
+        upload_taken(kind, len);
         Probe::Fit((h.heap.clone(), i, at))
     } else if pool.refused {
         Probe::Refused
@@ -758,10 +774,17 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
                 && let Some(h) = pool.heaps[i].as_mut()
             {
                 h.free.take(at, n, len);
+                upload_taken(kind, len);
                 (Some((h.heap.clone(), i, at)), true, false)
             } else if let Some(heap) = created.take() {
                 let number = pool.install(Heap { heap: heap.clone(), free: Free::first_taken(HEAP, len) });
+                upload_taken(kind, len);
                 (Some((heap, number, 0)), false, false)
+            } else if OPTIONAL_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+                // A failed mandatory create must not permanently refuse
+                // the pool while an optional heap may still be published.
+                PRIORITY_STATS[4].fetch_add(1, Ordering::Relaxed);
+                (None, false, false)
             } else {
                 let warn = !pool.refused;
                 pool.refused = true;
@@ -802,7 +825,12 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
     };
-    let number = measured_pool(kind as usize, pool_lock::Op::Install).install(made);
+    let number = {
+        let mut pool = measured_pool(kind as usize, pool_lock::Op::Install);
+        let number = pool.install(made);
+        upload_taken(kind, len);
+        number
+    };
     Some((heap, number, 0))
 }
 
@@ -873,6 +901,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let mut pool = measured_pool(kind, pool_lock::Op::Return);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if kind == Kind::Upload as usize && crate::perf_flags::heap_arena_diag() {
+            UPLOAD_LIVE.fetch_sub(len, Ordering::Relaxed);
+        }
         let limit = retained_empty_limit(empty_limit(kind, pool.keep_extra_empty, over_target), pool.precreate_reserved);
         let other_empty = || pool.heaps.iter().enumerate()
             .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).take(limit).count();

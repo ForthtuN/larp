@@ -372,6 +372,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_storage_blocks_same_kind_but_only_legacy_blocks_other_kinds() {
+        let guard = lock(1, Op::Probe);
+        if split() {
+            assert!(matches!(SPLIT_POOLS[1].try_lock(), Err(TryLockError::WouldBlock)));
+            let other = SPLIT_POOLS[0].try_lock().expect("independent card pool");
+            drop(other);
+        } else {
+            assert!(matches!(POOLS.try_lock(), Err(TryLockError::WouldBlock)));
+        }
+        drop(guard);
+        // Verify that the actual guard's Drop releases the selected lock.
+        if split() {
+            assert!(SPLIT_POOLS[1].try_lock().is_ok());
+        } else {
+            assert!(POOLS.try_lock().is_ok());
+        }
+    }
+
+    #[test]
     fn owner_round_trip_preserves_thread_kind_and_op() {
         for kind in 0..KINDS {
             for op in Op::ALL {

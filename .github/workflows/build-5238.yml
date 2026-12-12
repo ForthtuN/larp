@@ -44,6 +44,12 @@ jobs:
       LARP_HEAP_V29: '1'
       LARP_HEAP_V29_FAST_FIT: '1'
       LARP_HEAP_SEARCH_DIAG: '1'
+      LARP_HEAP_ARENA_SINGLEFLIGHT: '1'
+      LARP_HEAP_ARENA_DIAG: '1'
+      LARP_HEAP_LOCK_DIAG: '1'
+      LARP_HEAP_FAST_EXISTS: '1'
+      LARP_HEAP_PRIORITY_GROWTH: '0'
+      LARP_HEAP_SPLIT_POOLS: '0'
       LARP_FRAME_TIMES: '1'
       LARP_TEXHEAP_COMPACT: '1'
       LARP_TEXHEAP_CACHE_TRIM: '1'
@@ -63,6 +69,7 @@ jobs:
       - run: cargo test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
       - run: cargo test --locked -p larp-gpu --lib heaps::tests
       - run: cargo test --locked -p larp-gpu --lib heaps::search_diag::tests
+      - run: cargo test --locked -p larp-gpu --lib heaps::pool_lock::tests
       - run: cargo test --locked -p larp-gpu --lib texheap::tests -- --test-threads=1
       - run: cargo test --locked -p larp-gpu --lib mips::heap_reclaim_tests
       - run: cargo test --locked -p larp-gpu --lib mips::kept_cap_tests
@@ -99,9 +106,37 @@ jobs:
       - name: Corrected V2.9 with diagnostics off
         env:
           LARP_HEAP_SEARCH_DIAG: '0'
+          LARP_HEAP_ARENA_DIAG: '0'
+          LARP_HEAP_LOCK_DIAG: '0'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib perf_flags::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Corrected V2.9 arena coordination off (same executable control)
+        env:
+          LARP_HEAP_ARENA_SINGLEFLIGHT: '0'
+          LARP_HEAP_FAST_EXISTS: '0'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib perf_flags::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Experimental independent pool locks and priority growth
+        env:
+          LARP_HEAP_SPLIT_POOLS: '1'
+          LARP_HEAP_PRIORITY_GROWTH: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib heaps::pool_lock::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib perf_flags::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

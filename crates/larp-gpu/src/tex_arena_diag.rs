@@ -110,6 +110,11 @@ impl Counters {
 static COUNTERS: [Counters; 3] = [const { Counters::new() }; 3];
 static ALL_IN_FLIGHT: InFlight = InFlight::new();
 static GATE_ACQUIRES: AtomicU64 = AtomicU64::new(0);
+static GATE_CONTENDED: AtomicU64 = AtomicU64::new(0);
+static GATE_CONTENDED_NS: AtomicU64 = AtomicU64::new(0);
+static GATE_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+static GATE_MAX_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+static GATE_DENIED: AtomicU64 = AtomicU64::new(0);
 static GATE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static GATE_MAX_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static GATE_REUSE_CURRENT: AtomicU64 = AtomicU64::new(0);
@@ -215,12 +220,29 @@ pub(super) fn gate_start() -> Option<Instant> {
 }
 
 #[inline]
-pub(super) fn gate_end(start: Option<Instant>) {
+pub(super) fn gate_end(start: Option<Instant>, contended: bool) {
     if let Some(start) = start {
         let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         GATE_ACQUIRES.fetch_add(1, Relaxed);
         GATE_WAIT_NS.fetch_add(ns, Relaxed);
         GATE_MAX_WAIT_NS.fetch_max(ns, Relaxed);
+        if contended {
+            GATE_CONTENDED.fetch_add(1, Relaxed);
+            GATE_CONTENDED_NS.fetch_add(ns, Relaxed);
+        }
+    }
+}
+
+pub(super) fn gate_hold(ns: Option<u64>) {
+    if let Some(ns) = ns {
+        GATE_HOLD_NS.fetch_add(ns, Relaxed);
+        GATE_MAX_HOLD_NS.fetch_max(ns, Relaxed);
+    }
+}
+
+pub(super) fn gate_denied() {
+    if crate::perf_flags::heap_arena_diag() {
+        GATE_DENIED.fetch_add(1, Relaxed);
     }
 }
 
@@ -281,6 +303,11 @@ pub(super) fn report() {
         inflight = ALL_IN_FLIGHT.current.load(Relaxed),
         peak_inflight = ALL_IN_FLIGHT.peak.load(Relaxed),
         gate_acquires = GATE_ACQUIRES.load(Relaxed),
+        gate_contended = GATE_CONTENDED.load(Relaxed),
+        gate_contended_ns = GATE_CONTENDED_NS.load(Relaxed),
+        gate_hold_ns = GATE_HOLD_NS.load(Relaxed),
+        gate_max_hold_ns = GATE_MAX_HOLD_NS.load(Relaxed),
+        gate_denied = GATE_DENIED.load(Relaxed),
         gate_wait_ns = GATE_WAIT_NS.load(Relaxed),
         gate_max_wait_ns = GATE_MAX_WAIT_NS.load(Relaxed),
         gate_reuse_current = GATE_REUSE_CURRENT.load(Relaxed),

@@ -237,7 +237,7 @@ pub(super) fn compare_snapshot(
     if !snapshot.valid {
         return Totals {
             snapshot_captures: 1, capture_ns, max_capture_ns: capture_ns,
-            oversized: 1, ..Totals::ZERO
+              oversized: 1, pool_acquire_ns: wait_ns, ..Totals::ZERO
         };
     }
     let start = Instant::now();
@@ -284,7 +284,7 @@ fn measure_pair<'a, I: Iterator<Item = (usize, &'a Free)>>(
     let cycle_pair = a.2.zip(b.2).zip(empty_cpu);
     (actual, Totals {
         samples: 1, active_fast: u64::from(active_fast),
-        matched: u64::from(a.0 == b.0 && ac == actual && bc == actual),
+        matched: u64::from(a.0 == actual && b.0 == actual && ac == actual && bc == actual),
         hits: u64::from(actual.is_some()), requested_bytes: len,
         legacy_heaps: old.heaps, fast_heaps: new.heaps, legacy_holes: old.holes, fast_holes: new.holes,
         legacy_wall_ns: a.1, fast_wall_ns: b.1,
