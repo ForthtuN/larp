@@ -391,6 +391,30 @@ fn coalesce_exact_spans_into(writes: &mut [SmallWrite], out: &mut Vec<CoalescedB
     coalesce_spans_into(writes, 0, &[], 0, MAX_SPAN_BYTES, 0, out);
 }
 
+/// A non-overlapping exact span can be streamed in one burst when its
+/// snapshots are already contiguous in destination and scratch order.
+/// Check the endpoints first to cheaply reject interleaved scratch ranges;
+/// the interior check also rejects permutations with identical endpoints.
+#[inline]
+fn linear_snapshot<'a>(block: &CoalescedBlock, group: &[SmallWrite], scratch: &'a [u8]) -> Option<&'a [u8]> {
+    let first = group.first()?;
+    let last = group.last()?;
+    let src = first.scratch_off as usize;
+    let end = last.scratch_off as usize + last.len as usize;
+    if block.has_overlap
+        || first.at != block.start
+        || last.at + u64::from(last.len) != block.end
+        || end.checked_sub(src)? as u64 != block.end - block.start
+        || !group.windows(2).all(|p| {
+            p[0].at + u64::from(p[0].len) == p[1].at
+                && p[0].scratch_off + p[0].len == p[1].scratch_off
+        })
+    {
+        return None;
+    }
+    scratch.get(src..end)
+}
+
 /// Assembles the exact bytes for coalesced block `[span_start, span_end)` into
 /// `out`: scans `group` to fill uncovered gaps via `read_gap(heap_offset, dst)`
 /// (only called for gaps verified outside `cards_own`, where title memory is
@@ -726,21 +750,27 @@ impl Feed {
             };
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
-                // Non-overlapping writes are already sorted by `w.at`: stream
-                // strictly sequentially into write-combined upload memory.
-                let mut cursor = block.start;
-                for w in group.iter() {
-                    assert_eq!(w.at, cursor, "CPUFlow fed-heap span contains a gap");
-                    let dst_off = (w.at - block.start) as usize;
-                    let len = w.len as usize;
-                    // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                    // written sequentially left-to-right.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                if group.len() > 1 && let Some(bytes) = linear_snapshot(block, group, &self.scratch) {
+                    // SAFETY: the snapshot is exactly block_len bytes, and
+                    // data is the disjoint mapped staging piece for this block.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                } else {
+                    // Non-overlapping writes are already sorted by `w.at`: stream
+                    // strictly sequentially into write-combined upload memory.
+                    let mut cursor = block.start;
+                    for w in group.iter() {
+                        assert_eq!(w.at, cursor, "CPUFlow fed-heap span contains a gap");
+                        let dst_off = (w.at - block.start) as usize;
+                        let len = w.len as usize;
+                        // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                        // written sequentially left-to-right.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                        }
+                        cursor = w.at + u64::from(w.len);
                     }
-                    cursor = w.at + u64::from(w.len);
+                    assert_eq!(cursor, block.end);
                 }
-                assert_eq!(cursor, block.end);
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |_, _| {
                     unreachable!("CPUFlow fed-heap span contains a gap");
@@ -2324,6 +2354,43 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn linear_snapshot_requires_contiguous_source_and_destination() {
+        let scratch: Vec<u8> = (0..32).collect();
+        let mut writes = [
+            SmallWrite { at: 100, scratch_off: 4, len: 4 },
+            SmallWrite { at: 104, scratch_off: 8, len: 4 },
+            SmallWrite { at: 108, scratch_off: 12, len: 4 },
+            SmallWrite { at: 112, scratch_off: 16, len: 4 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_exact_spans_into(&mut writes, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        let b = blocks[0];
+        assert_eq!(linear_snapshot(&b, &writes, &scratch), Some(&scratch[4..20]));
+        // Same endpoint offsets and span length, but an interleaved interior.
+        writes[1].scratch_off = 12;
+        writes[2].scratch_off = 8;
+        assert_eq!(linear_snapshot(&b, &writes, &scratch), None);
+        writes[1].scratch_off = 8;
+        writes[2].scratch_off = 12;
+        writes[1].at += 1;
+        assert_eq!(linear_snapshot(&b, &writes, &scratch), None);
+        writes[1].at -= 1;
+        let mut overlap = b;
+        overlap.has_overlap = true;
+        assert_eq!(linear_snapshot(&overlap, &writes, &scratch), None);
+        assert_eq!(linear_snapshot(&b, &writes, &scratch[..19]), None);
+        // The helper must work with a nonzero scratch offset after a split.
+        coalesce_spans_into(&mut writes, 0, &[], 0, 8, 0, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        for b in &blocks {
+            let group = &writes[b.first..b.first + b.count];
+            let start = group[0].scratch_off as usize;
+            assert_eq!(linear_snapshot(b, group, &scratch), Some(&scratch[start..start + 8]));
+        }
+    }
 
     #[test]
     fn cpuflow_feed_coalesce_exact_coverage_and_chronological_snapshots() {
