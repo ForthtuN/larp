@@ -359,6 +359,13 @@ impl Drop for MappedUpload {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Direct,
+    Forced,
+    Adaptive,
+}
+
 struct Stage {
     pending: Vec<SmallWrite>,
     blocks: Vec<super::CoalescedBlock>,
@@ -368,6 +375,8 @@ struct Stage {
     used: usize,
     cuts: usize,
     flushes: usize,
+    buffered: usize,
+    predictor: super::OverlapPredictor,
 }
 
 impl Default for Stage {
@@ -381,6 +390,8 @@ impl Default for Stage {
             used: 0,
             cuts: 0,
             flushes: 0,
+            buffered: 0,
+            predictor: super::OverlapPredictor::new(),
         }
     }
 }
@@ -453,12 +464,17 @@ impl Stage {
         assert!(self.block_buf.capacity() <= super::MAX_SPAN_BYTES as usize);
     }
 
-    fn prepare(&mut self, upload: &mut MappedUpload, ats: &[u64], payload: &[u8], len: usize, coalesce: bool) {
+    fn prepare(&mut self, upload: &mut MappedUpload, ats: &[u64], payload: &[u8], len: usize, mode: Mode) {
         self.queued.clear();
         self.used = 0;
         self.cuts = 0;
         self.flushes = 0;
+        self.buffered = 0;
         for (&at, bytes) in ats.iter().zip(payload.chunks_exact(len)) {
+            // Same production decision and observation points: observe
+            // only successful direct writes, never after buffered writes.
+            let coalesce = mode == Mode::Forced
+                || (mode == Mode::Adaptive && self.predictor.buffering());
             if coalesce {
                 if super::pending_over_cap(self.pending.len(), self.scratch.len(), len) {
                     self.flush(upload);
@@ -469,13 +485,20 @@ impl Stage {
                 let snapshot = self.scratch.append(len);
                 super::take(bytes.as_ptr() as usize, snapshot.as_mut_ptr(), len);
                 self.pending.push(SmallWrite { at, scratch_off: off as u32, len: len as u32 });
+                self.buffered += 1;
             } else {
                 let offset = self.cut(len);
                 upload.snapshot(offset, bytes);
                 self.push(at, offset, len);
+                if mode == Mode::Adaptive {
+                    self.predictor.observe(at, len);
+                }
             }
         }
         self.flush(upload);
+        if mode == Mode::Adaptive {
+            self.predictor.finish_submission(!self.pending.is_empty());
+        }
         assert!(self.used <= upload.size);
     }
 
@@ -496,6 +519,8 @@ struct EndToEndCounters {
     flushes: usize,
     staging_bytes: usize,
     scratch_bytes: usize,
+    buffered: usize,
+    buffered_submissions: usize,
 }
 
 #[derive(Default)]
@@ -511,6 +536,8 @@ impl EndToEndSample {
     fn stage_counters(&mut self, stage: &Stage) {
         self.counters.cuts += stage.cuts;
         self.counters.flushes += stage.flushes;
+        self.counters.buffered += stage.buffered;
+        self.counters.buffered_submissions += usize::from(stage.buffered != 0);
         self.counters.staging_bytes = self.counters.staging_bytes.max(stage.used);
         self.counters.scratch_bytes = self.counters.scratch_bytes.max(
             stage.scratch.bytes.capacity() + stage.block_buf.capacity(),
@@ -537,12 +564,30 @@ impl BatchFixture {
         // Repeat the same address pattern inside each submission; the
         // chronological snapshots differ across all 13,400 announcements.
         // This permits one <=12 MiB upload arena reused after every fence.
-        let ats: Vec<u64> = (0..batch).map(|i| {
-            (match pattern {
+        let ats: Vec<u64> = (0..COUNT).map(|index| {
+            let i = index % batch;
+            let shape = if pattern == "mixed" {
+                if index / batch % 2 == 0 { "overlap" } else { "adjacent" }
+            } else {
+                pattern
+            };
+            (match shape {
                 "adjacent" => i * len,
                 "overlap" => i * (len / 2),
                 "interleaved" => (i / 2) * len + (i % 2) * (batch.div_ceil(2) * len + 256),
                 "sparse" => i * (len + 64),
+                // Adversarial switch inside the same submission: the
+                // initial 64 overlapping writes are followed by disjoint
+                // ranges. The latter must not alias the initial ranges.
+                "overlap_then_sparse" => {
+                    if i < 64 { i * (len / 2) } else { i * (len + 64) }
+                }
+                // Opposite switch: a conservative probe should miss the
+                // later benefit rather than penalize the initial disjoint data.
+                "sparse_then_overlap" => {
+                    if i < 64 { i * (len + 64) }
+                    else { 64 * (len + 64) + (i - 64) * (len / 2) }
+                }
                 _ => unreachable!(),
             }) as u64
         }).collect();
@@ -557,16 +602,16 @@ impl BatchFixture {
 
     fn submission(&self, first: usize) -> (&[u64], &[u8]) {
         let n = (COUNT - first).min(self.batch);
-        (&self.ats[..n], &self.payload[first * self.len..(first + n) * self.len])
+        (&self.ats[first..first + n], &self.payload[first * self.len..(first + n) * self.len])
     }
 
     fn verify(&self, recorder: &mut Recorder, upload: &mut MappedUpload, stage: &mut Stage,
               dest: &ID3D12Resource, back: &ID3D12Resource, init: &ID3D12Resource,
-              coalesce: bool) -> EndToEndCounters {
+              mode: Mode) -> EndToEndCounters {
         let mut sample = EndToEndSample::default();
         for first in (0..COUNT).step_by(self.batch) {
             let (ats, payload) = self.submission(first);
-            stage.prepare(upload, ats, payload, self.len, coalesce);
+            stage.prepare(upload, ats, payload, self.len, mode);
             sample.stage_counters(stage);
             let mut expected = vec![0xA5; self.extent];
             let mut touched = vec![false; self.extent];
@@ -589,13 +634,13 @@ impl BatchFixture {
     }
 
     fn measure(&self, recorder: &Recorder, upload: &mut MappedUpload, stage: &mut Stage,
-               dest: &ID3D12Resource, coalesce: bool) -> EndToEndSample {
+               dest: &ID3D12Resource, mode: Mode) -> EndToEndSample {
         let mut sample = EndToEndSample::default();
         for first in (0..COUNT).step_by(self.batch) {
             let (ats, payload) = self.submission(first);
             recorder.begin();
             let start = Instant::now();
-            stage.prepare(black_box(&mut *upload), black_box(ats), black_box(payload), self.len, coalesce);
+            stage.prepare(black_box(&mut *upload), black_box(ats), black_box(payload), self.len, mode);
             sample.stage_ns += start.elapsed().as_nanos();
             let start = Instant::now();
             let plan_ns = stage.emit(|barrier, at, offset, len| {
@@ -621,6 +666,78 @@ impl BatchFixture {
     }
 }
 
+fn run_e2e_case(recorder: &mut Recorder, pattern: &str, len: usize, batch: usize, adaptive: bool) {
+    let fixture = BatchFixture::new(pattern, len, batch);
+    let mut upload = MappedUpload::new(&recorder.device, batch * len);
+    let init = self::upload(&recorder.device, &vec![0xA5; fixture.extent]);
+    let dest = buffer(&recorder.device, fixture.extent, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    let back = buffer(&recorder.device, fixture.extent, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    let mut arms = [Stage::default(), Stage::default()];
+    let modes = [Mode::Direct, if adaptive { Mode::Adaptive } else { Mode::Forced }];
+    let expected = [0, 1].map(|i| {
+        fixture.verify(recorder, &mut upload, &mut arms[i], &dest, &back, &init, modes[i])
+    });
+    assert_eq!(expected[0].bytes, (COUNT * len) as u64);
+    assert!(expected[1].bytes <= expected[0].bytes);
+    assert_eq!(expected[0].scratch_bytes, 0);
+    if pattern == "adjacent" || pattern == "sparse" {
+        assert_eq!(expected[0].copies, expected[1].copies);
+    }
+    if adaptive {
+        match pattern {
+            "adjacent" | "sparse" | "interleaved" | "sparse_then_overlap" => {
+                // A disjoint probe must stay on the original path.
+                assert_eq!(expected[0], expected[1]);
+            }
+            "overlap" | "overlap_then_sparse" => {
+                assert_eq!(expected[1].buffered_submissions, COUNT.div_ceil(batch));
+                assert!(expected[1].buffered > 0 && expected[1].buffered < COUNT);
+            }
+            "mixed" => {
+                // A completed submission must reset the decision; the
+                // following adjacent submission must not inherit buffering.
+                assert_eq!(expected[1].buffered_submissions, COUNT.div_ceil(batch).div_ceil(2));
+                assert!(expected[1].buffered > 0 && expected[1].buffered < COUNT);
+            }
+            _ => unreachable!(),
+        }
+    } else if batch * len > super::SCRATCH_CAP {
+        assert!(expected[1].flushes > COUNT.div_ceil(batch));
+    }
+    for i in [0, 1, 1, 0] {
+        let warm = fixture.measure(recorder, &mut upload, &mut arms[i], &dest, modes[i]);
+        assert_eq!(warm.counters, expected[i]);
+    }
+    let mut samples = [0; 2];
+    let case = if adaptive {
+        format!("warp_e2e_adaptive_{pattern}_{len}B_{COUNT}_batch_{batch}")
+    } else {
+        format!("warp_e2e_{pattern}_{len}B_{COUNT}_batch_{batch}")
+    };
+    for _ in 0..4 {
+        for i in [0, 1, 1, 0] {
+            let m = fixture.measure(recorder, &mut upload, &mut arms[i], &dest, modes[i]);
+            assert_eq!(m.counters, expected[i]);
+            let ns = m.stage_ns + m.plan_ns + m.record_ns + m.close_ns;
+            assert!(ns > 0);
+            let sample = samples[i];
+            samples[i] += 1;
+            let arm = if i == 0 { "baseline" } else { "candidate" };
+            let c = m.counters;
+            let extra = if adaptive {
+                format!(",\"buffered_writes\":{},\"buffered_submissions\":{}", c.buffered, c.buffered_submissions)
+            } else {
+                String::new()
+            };
+            println!(
+                "PERFLAB {{\"case\":\"{case}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"stage_ns\":{},\"plan_ns\":{},\"record_ns\":{},\"close_ns\":{},\"copies\":{},\"bytes\":{},\"barriers\":{},\"cuts\":{},\"flushes\":{},\"scratch_bytes\":{},\"staging_bytes\":{}{extra}}}",
+                m.stage_ns, m.plan_ns, m.record_ns, m.close_ns,
+                c.copies, c.bytes, c.barriers, c.cuts, c.flushes, c.scratch_bytes, c.staging_bytes,
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "manual release benchmark: WARP software adapter required"]
 fn perflab_warp_e2e() {
@@ -629,47 +746,27 @@ fn perflab_warp_e2e() {
     for len in [2048, 3072] {
         for batch in [2048, 4096] {
             for pattern in ["adjacent", "interleaved", "overlap", "sparse"] {
-                let fixture = BatchFixture::new(pattern, len, batch);
-                let mut upload = MappedUpload::new(&recorder.device, batch * len);
-                let init = self::upload(&recorder.device, &vec![0xA5; fixture.extent]);
-                let dest = buffer(&recorder.device, fixture.extent, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-                let back = buffer(&recorder.device, fixture.extent, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-                let mut arms = [Stage::default(), Stage::default()];
-                let expected = [0, 1].map(|i| {
-                    fixture.verify(&mut recorder, &mut upload, &mut arms[i], &dest, &back, &init, i != 0)
-                });
-                assert_eq!(expected[0].bytes, (COUNT * len) as u64);
-                assert!(expected[1].bytes <= expected[0].bytes);
-                assert_eq!(expected[0].scratch_bytes, 0);
-                if pattern == "adjacent" || pattern == "sparse" {
-                    assert_eq!(expected[0].copies, expected[1].copies);
-                }
-                if batch * len > super::SCRATCH_CAP {
-                    assert!(expected[1].flushes > COUNT.div_ceil(batch));
-                }
-                for i in [0, 1, 1, 0] {
-                    let warm = fixture.measure(&recorder, &mut upload, &mut arms[i], &dest, i != 0);
-                    assert_eq!(warm.counters, expected[i]);
-                }
-                let mut samples = [0; 2];
-                for _ in 0..4 {
-                    for i in [0, 1, 1, 0] {
-                        let m = fixture.measure(&recorder, &mut upload, &mut arms[i], &dest, i != 0);
-                        assert_eq!(m.counters, expected[i]);
-                        let ns = m.stage_ns + m.plan_ns + m.record_ns + m.close_ns;
-                        assert!(ns > 0);
-                        let sample = samples[i];
-                        samples[i] += 1;
-                        let arm = if i == 0 { "baseline" } else { "candidate" };
-                        let c = m.counters;
-                        println!(
-                            "PERFLAB {{\"case\":\"warp_e2e_{pattern}_{len}B_{COUNT}_batch_{batch}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"stage_ns\":{},\"plan_ns\":{},\"record_ns\":{},\"close_ns\":{},\"copies\":{},\"bytes\":{},\"barriers\":{},\"cuts\":{},\"flushes\":{},\"scratch_bytes\":{},\"staging_bytes\":{}}}",
-                            m.stage_ns, m.plan_ns, m.record_ns, m.close_ns,
-                            c.copies, c.bytes, c.barriers, c.cuts, c.flushes, c.scratch_bytes, c.staging_bytes,
-                        );
-                    }
-                }
+                run_e2e_case(&mut recorder, pattern, len, batch, false);
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual release benchmark: WARP software adapter required"]
+fn perflab_warp_adaptive() {
+    assert!(!cfg!(debug_assertions), "run perflab_warp_adaptive in release mode");
+    let mut recorder = Recorder::new();
+    for len in [2048, 3072] {
+        for pattern in [
+            "adjacent", "interleaved", "overlap", "sparse", "mixed",
+            "overlap_then_sparse", "sparse_then_overlap",
+        ] {
+            run_e2e_case(&mut recorder, pattern, len, 2048, true);
+        }
+        // Explicit scratch-cap cases for repeated and alternating submissions.
+        for pattern in ["overlap", "mixed"] {
+            run_e2e_case(&mut recorder, pattern, len, 4096, true);
         }
     }
 }
