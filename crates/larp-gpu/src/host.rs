@@ -6892,6 +6892,8 @@ struct OverlapPrefix {
 }
 
 fn overlap_prefix(by_copy: &[(usize, usize, usize)]) -> Vec<OverlapPrefix> {
+    let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::OverlapIndexBuild);
+    scope.items(by_copy.len());
     let mut prefix: Vec<_> = by_copy.iter().map(|&(owner, start, end)| OverlapPrefix {
         start, owner, end, other_end: 0,
     }).collect();
