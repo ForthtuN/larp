@@ -49,7 +49,7 @@ jobs:
         shell: pwsh
         run: |
           $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
-          python tools/perflab/report.py perflab-results/gpu.log perflab-results/loader.log --out perflab-results --runner "$cpu / Windows 2022" --require feed_mock feed_opt feed_scratch copy safecopy heap intel warp_e2e warp
+          python tools/perflab/report.py perflab-results/gpu.log perflab-results/loader.log --out perflab-results --runner "$cpu / Windows 2022" --require feed_mock feed_opt feed_scratch feed_adaptive copy safecopy heap intel warp_e2e warp_adaptive warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload benchmark evidence
         if: always()
