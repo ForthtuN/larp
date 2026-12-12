@@ -1,5 +1,6 @@
 //! Relate write-watch calls and copy input to the existing copy queue report.
-//! Only active with LARP_CARD_TIMES. Counters sample concurrent work, so a
+//! Watch calls require LARP_CARD_TIMES; copy totals also support CPUFlow sampling.
+//! Counters sample concurrent work, so a
 //! batch can start in one window and reach the queue in the next.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -21,7 +22,7 @@ pub(crate) fn watch() {
 }
 
 pub(crate) fn requested(count: usize) {
-    if crate::cardzones::times() {
+    if crate::cardzones::times() || crate::cpuflow::sample::enabled() {
         COUNTS.requested.fetch_add(count as u64, Relaxed);
     }
 }
@@ -46,7 +47,8 @@ impl Counts {
 }
 
 pub(crate) fn report(frames: f64, classes: &[u64]) {
-    if !crate::cardzones::times() {
+    let watch_count_enabled = crate::cardzones::times();
+    if !watch_count_enabled && !crate::cpuflow::sample::enabled() {
         return;
     }
     let [watch_calls, requested_copies, copy_commands, copied_bytes] = COUNTS.take(classes);
@@ -54,6 +56,7 @@ pub(crate) fn report(frames: f64, classes: &[u64]) {
     tracing::info!(
         frames,
         watch_calls,
+        watch_count_enabled,
         requested_copies,
         copy_commands,
         copied_bytes,

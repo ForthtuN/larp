@@ -9832,6 +9832,7 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
+        let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyList, 1);
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -9915,14 +9916,28 @@ impl Host {
         let mut recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::CopyRecord);
         recording.items(count);
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+            let mut sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyEmit, 0);
+            let totals = |c: &[u64; 2 * COPY_CLASSES]| {
+                c.chunks_exact(2).fold((0u64, 0u64), |(n, b), v| (n + v[0], b + v[1]))
+            };
+            let before = sample.active().then(|| totals(local));
+            let sample_commands = crate::cpuflow::sample::enabled();
             runs.emit(k, info, opt, |i, len| {
                 let c = get(i);
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
-                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                {
+                    let mut command = sample_commands.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyCommand, 1));
+                    if let Some(s) = &mut command { if s.active() { s.work(1, len); } }
+                    unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                }
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
             });
+            if let Some((n, b)) = before {
+                let (after_n, after_b) = totals(local);
+                sample.work(after_n - n, after_b - b);
+            }
         };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {
@@ -9953,8 +9968,14 @@ impl Host {
                             }
                             emit_run(&list, r_idx, &mut local);
                         }
-                        list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        {
+                            let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyClose, 1);
+                            list.Close()?;
+                        }
+                        {
+                            let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyExecute, 1);
+                            self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })
                 };
@@ -9984,8 +10005,14 @@ impl Host {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
-                    list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    {
+                        let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyClose, 1);
+                        list.Close()?;
+                    }
+                    {
+                        let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::CopyExecute, 1);
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })
             };
@@ -10303,11 +10330,13 @@ impl Host {
                 drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
             );
         });
-        crate::stream_diag::measure("host.texture_mirror_slots", || {
+        {
+            let _diag = crate::stream_diag::Scope::new_counted("host.texture_mirror_slots", drained.mirrors.len() as u64, crate::cpuflow::sample::enabled());
+            let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorBatch, drained.mirrors.len() as u64);
             for handle in drained.mirrors {
                 crate::descriptor::mirror_now(handle);
             }
-        });
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -10343,7 +10372,10 @@ impl Host {
         // (A texture the host had no memory for has no copy and no state.)
         fn find(index: &mut MipSeenIndex, seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
             index.find_or_insert(seen, std::sync::Arc::as_ptr(hosted) as usize, |s| std::sync::Arc::as_ptr(&s.hosted) as usize, || {
-                let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                let texture = {
+                    let _sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MipTexture, 1);
+                    hosted.texture(crate::texevents::Maker::Drain)?.clone()
+                };
                 let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
                 Some(Seen { hosted: hosted.clone(), texture, state })
             })
@@ -10374,6 +10406,7 @@ impl Host {
         let mut cpuflow_recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::MipRecord);
         cpuflow_recording.items(ops.len());
         let recording = crate::stream_diag::Scope::new("host.mips_record_submit");
+        let mip_sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MipRecord, ops.len() as u64);
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
@@ -10512,6 +10545,7 @@ impl Host {
                 Ok(())
             })()
         };
+        drop(mip_sample);
         drop(recording);
         drop(cpuflow_recording);
         counts.report(waves);

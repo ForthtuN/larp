@@ -673,6 +673,9 @@ struct Feed {
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: SnapshotScratch,
     block_buf: Vec<u8>,
+    // Fixed-size counters under the existing FEED lock; no additional lock
+    // or atomic per write. Reported only with CPUFlow sample diagnostics.
+    sample_counts: FeedSampleCounts,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -690,6 +693,22 @@ struct Feed {
     follow: Follow,
 }
 
+#[derive(Clone, Copy, Default)]
+struct FeedSampleCounts {
+    direct: u64, direct_bytes: u64,
+    buffered: u64, buffered_bytes: u64,
+    flush_attempts: u64, flush_retries: u64,
+    flushed_blocks: u64, flushed_bytes: u64,
+    queued_merges: u64, queued_new: u64,
+    predictor_enters: u64, predictor_exits: u64,
+}
+
+impl FeedSampleCounts {
+    const fn new() -> Self { Self { direct: 0, direct_bytes: 0, buffered: 0, buffered_bytes: 0,
+        flush_attempts: 0, flush_retries: 0, flushed_blocks: 0, flushed_bytes: 0,
+        queued_merges: 0, queued_new: 0, predictor_enters: 0, predictor_exits: 0 } }
+}
+
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
@@ -700,6 +719,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     coalesced_blocks: Vec::new(),
     scratch: SnapshotScratch::new(),
     block_buf: Vec::new(),
+    sample_counts: FeedSampleCounts::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -729,6 +749,11 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
+    feed_sample(crate::cpuflow::sample::Stage::FeedWait)
+}
+
+fn feed_sample(stage: crate::cpuflow::sample::Stage) -> std::sync::MutexGuard<'static, Feed> {
+    let _sample = crate::cpuflow::sample::Scope::new(stage, 1);
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -821,6 +846,23 @@ fn can_coalesce_span(
 }
 
 impl Feed {
+    fn observe_sampled(&mut self, at: u64, len: usize, diag: bool) {
+        let before = diag.then(|| self.overlap_predictor.buffering());
+        self.overlap_predictor.observe(at, len);
+        if let Some(before) = before {
+            let after = self.overlap_predictor.buffering();
+            self.sample_counts.predictor_enters += u64::from(!before && after);
+            self.sample_counts.predictor_exits += u64::from(before && !after);
+        }
+    }
+
+    fn note_direct(&mut self, len: u64, diag: bool) {
+        if diag {
+            self.sample_counts.direct += 1;
+            self.sample_counts.direct_bytes += len;
+        }
+    }
+
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
@@ -841,6 +883,9 @@ impl Feed {
         if self.pending_small.is_empty() {
             return Ok(());
         }
+        let mut sample = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::FeedFlush, 0);
+        let diag = crate::cpuflow::sample::enabled();
+        if diag { self.sample_counts.flush_attempts += 1; }
         if self.heap.is_none() {
             self.pending_small.clear();
             self.reset_pending_bounds();
@@ -855,6 +900,7 @@ impl Feed {
             let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
                 Ok(p) => p,
                 Err(want) => {
+                    if diag { self.sample_counts.flush_retries += 1; }
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
                     retain_unflushed_exact_writes(&mut writes, block.first, block.start);
@@ -900,6 +946,11 @@ impl Feed {
                 }
             }
             self.push_queued(buffer, offset, arena, block.start, block_len as u64);
+            if diag {
+                self.sample_counts.flushed_blocks += 1;
+                self.sample_counts.flushed_bytes += block_len as u64;
+            }
+            if sample.active() { sample.add_work(1, block_len as u64); }
         }
         writes.clear();
         if writes.capacity() > MAX_PENDING_WRITES {
@@ -931,10 +982,12 @@ impl Feed {
         {
             prev.len = merged_len;
             prev.pieces += 1;
+            if crate::cpuflow::sample::enabled() { self.sample_counts.queued_merges += 1; }
             return;
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        if crate::cpuflow::sample::enabled() { self.sample_counts.queued_new += 1; }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -951,6 +1004,7 @@ impl Feed {
         debug_assert!(byte_len > 0);
         let enabled = coalesce_on();
         let adaptive = enabled && crate::cpuflow::feed_adaptive();
+        let diag = crate::cpuflow::sample::enabled();
         if enabled && (!adaptive || self.overlap_predictor.buffering()) && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
@@ -974,7 +1028,11 @@ impl Feed {
                 QUEUED.store(true, Ordering::Release);
             }
             if adaptive {
-                self.overlap_predictor.observe(at, byte_len);
+                self.observe_sampled(at, byte_len, diag);
+            }
+            if diag {
+                self.sample_counts.buffered += 1;
+                self.sample_counts.buffered_bytes += byte_len as u64;
             }
             return Ok(());
         }
@@ -1007,15 +1065,17 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             if adaptive {
-                self.overlap_predictor.observe(rel_from, byte_len);
+                self.observe_sampled(rel_from, byte_len, diag);
             }
+            self.note_direct(len, diag);
             return Ok(());
         }
         take(from, data, byte_len);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         if adaptive {
-            self.overlap_predictor.observe(rel_from, byte_len);
+            self.observe_sampled(rel_from, byte_len, diag);
         }
+        self.note_direct(len, diag);
         Ok(())
     }
 }
@@ -1262,10 +1322,13 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut feed = feed();
+        use crate::cpuflow::sample::{Scope, Stage};
+        let mut feed = feed_sample(Stage::FeedWriteWait);
         let held = std::time::Instant::now();
+        let mut sample = Scope::new(Stage::FeedWriteWork, 0);
         let Some(heap) = &feed.heap else {
             drop(feed);
+            drop(sample);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
@@ -1281,6 +1344,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
+                        if sample.active() { sample.add_work(1, (b - a) as u64); }
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
@@ -1306,7 +1370,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let held_us = held.elapsed().as_micros() as u64;
+        drop(sample);
+        count(HELD_US, held_us);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -2238,6 +2304,23 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    if crate::cpuflow::sample::enabled() {
+        static REPORT_FRAMES: AtomicU64 = AtomicU64::new(0);
+        REPORT_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
+        let snapshot = FEED.try_lock().ok().map(|mut f| {
+            (std::mem::take(&mut f.sample_counts), f.pending_small.len(), f.scratch.len(),
+                REPORT_FRAMES.swap(0, Ordering::Relaxed))
+        });
+        if let Some((c, pending, scratch_bytes, frames)) = snapshot {
+            tracing::info!(frames, direct = c.direct, direct_bytes = c.direct_bytes,
+                buffered = c.buffered, buffered_bytes = c.buffered_bytes,
+                flush_attempts = c.flush_attempts, flush_retries = c.flush_retries,
+                flushed_blocks = c.flushed_blocks, flushed_bytes = c.flushed_bytes,
+                queued_merges = c.queued_merges, queued_new = c.queued_new,
+                predictor_enters = c.predictor_enters, predictor_exits = c.predictor_exits,
+                pending, scratch_bytes, "CPUFlow FEED work totals (pending may cross windows)");
+        }
+    }
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
@@ -2384,26 +2467,37 @@ fn take_queued_pieces<T>(
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    use crate::cpuflow::sample::{Scope, Stage};
     if !coalesce_on() {
         // The original path never creates scratch or attempts staging
         // allocations on the submission thread.
-        let mut guard = feed();
-        return take_queued_locked(&mut guard, number);
+        let mut guard = feed_sample(Stage::FeedDrainWait);
+        let mut sample = Scope::new(Stage::FeedDrainWork, 0);
+        let out = take_queued_locked(&mut guard, number);
+        drop(guard);
+        if sample.active() { sample.work(out.as_ref().map_or(0, |(q, _)| q.len() as u64), 0); }
+        return out;
     }
     let mut made: Option<Made> = None;
-    let (mut guard, held) = loop {
-        let mut guard = feed();
+    let (mut guard, held, mut sample) = loop {
+        let mut guard = feed_sample(Stage::FeedDrainWait);
+        let mut sample = Scope::new(Stage::FeedDrainWork, 0);
         // No pending snapshots: use the original direct drain path. In
         // particular do not start a timer/flush for sparse probe submissions.
         if crate::cpuflow::feed_adaptive() && made.is_none() && guard.pending_small.is_empty() {
-            return take_queued_locked(&mut guard, number);
+            let out = take_queued_locked(&mut guard, number);
+            drop(guard);
+            if sample.active() { sample.work(out.as_ref().map_or(0, |(q, _)| q.len() as u64), 0); }
+            return out;
         }
         let held = std::time::Instant::now();
         let Err(want) = guard.flush_pending(&mut made) else {
-            break (guard, held);
+            break (guard, held, sample);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let held_us = held.elapsed().as_micros() as u64;
+        drop(sample);
+        count(HELD_US, held_us);
         drop(made.take());
         if let Some(m) = want.make() {
             made = Some(m);
@@ -2415,17 +2509,21 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         // up instead of silently dropping part of the batch. Compact
         // `scratch` so bytes from already-flushed blocks do not pin
         // `SCRATCH_CAP` on subsequent small writes.
-        let mut guard = feed();
+        let mut guard = feed_sample(Stage::FeedDrainWait);
         let held = std::time::Instant::now();
+        let sample = Scope::new(Stage::FeedDrainWork, 0);
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             scratch.compact(pending_small);
         }
-        break (guard, held);
+        break (guard, held, sample);
     };
     let out = take_queued_locked(&mut guard, number);
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    let held_us = held.elapsed().as_micros() as u64;
+    if sample.active() { sample.work(out.as_ref().map_or(0, |(q, _)| q.len() as u64), 0); }
+    drop(sample);
+    count(HELD_US, held_us);
     drop(made);
     out
 }

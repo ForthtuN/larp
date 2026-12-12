@@ -50,6 +50,7 @@ struct Event {
     thread: u32,
     submission: Option<u64>,
     cpu_us: Option<u64>,
+    units: Option<u64>,
 }
 
 impl Event {
@@ -108,6 +109,7 @@ pub(crate) struct Scope {
     stage: &'static str,
     start: Option<(Instant, u64)>,
     cpu_start: Option<u64>,
+    units: Option<u64>,
 }
 
 impl Scope {
@@ -120,7 +122,15 @@ impl Scope {
                 (Instant::now(), crate::frame::current())
             }),
             cpu_start: None,
+            units: None,
         }
+    }
+
+    /// Annotate a coarse stall with its batch size, even if not sampled.
+    pub(crate) fn new_counted(stage: &'static str, units: u64, cpu: bool) -> Self {
+        let mut scope = if cpu && units != 0 { Self::new_cpu(stage) } else { Self::new(stage) };
+        scope.units = Some(units);
+        scope
     }
 
     /// Only for coarse stages: the extra OS call is intentionally absent
@@ -136,7 +146,7 @@ impl Scope {
 
 // CPU time is coarse OS accounting, not an ETW scheduler trace. A low
 // CPU/wall ratio indicates off-CPU time, not its cause.
-fn thread_cpu_us() -> Option<u64> {
+pub(crate) fn thread_cpu_us() -> Option<u64> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
     let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -159,7 +169,7 @@ impl Drop for Scope {
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let cpu_us = self.cpu_start.and_then(|start| thread_cpu_us().map(|end| end.saturating_sub(start)));
         let submission = SUBMISSION.with(|s| s.get());
-        record(Event { stage: self.stage, began, ended, frame, end_frame: crate::frame::current(), thread, submission, cpu_us });
+        record(Event { stage: self.stage, began, ended, frame, end_frame: crate::frame::current(), thread, submission, cpu_us, units: self.units });
     }
 }
 
@@ -184,7 +194,7 @@ pub(crate) fn present_gap(began: Instant, ended: Instant) {
     // SAFETY: reads the calling OS thread's identifier.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     EPOCH.get_or_init(|| began);
-    record(Event { stage: "present.gap", began, ended, frame, end_frame: frame, thread, submission: None, cpu_us: None });
+    record(Event { stage: "present.gap", began, ended, frame, end_frame: frame, thread, submission: None, cpu_us: None, units: None });
 }
 
 #[derive(Clone, Copy)]
@@ -279,7 +289,7 @@ pub(crate) fn report() {
             start_us = micros(e.began.saturating_duration_since(epoch)),
             end_us = micros(e.ended.saturating_duration_since(epoch)),
             elapsed_us = e.us(), start_age_us = micros(now.saturating_duration_since(e.began)),
-            end_age_us = micros(now.saturating_duration_since(e.ended)),
+            end_age_us = micros(now.saturating_duration_since(e.ended)), units = ?e.units,
             "stream_diag: event"
         );
     }
@@ -293,7 +303,7 @@ mod tests {
     fn bounded_buffer_retains_longest_stalls() {
         let began = Instant::now();
         let event = |us| Event { stage: "test", began, ended: began + Duration::from_micros(us),
-            frame: 1, end_frame: 2, thread: 3, submission: None, cpu_us: None };
+            frame: 1, end_frame: 2, thread: 3, submission: None, cpu_us: None, units: None };
         let mut events = Events::new();
         for i in 0..CAPACITY {
             assert!(!events.push(event(5_000 + i as u64)));

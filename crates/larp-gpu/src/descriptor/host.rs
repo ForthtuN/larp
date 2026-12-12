@@ -1705,6 +1705,10 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
+        // Extra diagnostics only for submission drains, not every draw/view lookup.
+        let diag_drain = by == By::Drain && crate::cpuflow::sample::enabled();
+        let stripe_wait = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_stripe_wait"));
+        let wait_sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorWait, 1));
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -1722,6 +1726,10 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        drop(wait_sample);
+        drop(stripe_wait);
+        let _stripe_work = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_stripe_work"));
+        let _work_sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorWork, 1));
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
@@ -1849,7 +1857,12 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                let hold = {
+                    let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_hold"));
+                    let _sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorHold, 1));
+                    crate::texevents::hold(handle, key, &view, for_draw)
+                };
+                match hold {
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -1944,7 +1957,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), diag_drain);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -3773,7 +3786,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), false)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -3782,6 +3795,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    diag_drain: bool,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -3799,7 +3813,12 @@ fn make_event_found(
     };
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
-    let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+    let texture = {
+        let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_texture"));
+        let _sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorTexture, 1));
+        hosted.texture(crate::texevents::Maker::Slot)
+    };
+    let Some(texture) = texture else {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -3813,7 +3832,11 @@ fn make_event_found(
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(&texture, Some(&desc), at) };
+    {
+        let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_srv"));
+        let _sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorSrv, 1));
+        unsafe { host.device.CreateShaderResourceView(&texture, Some(&desc), at) };
+    }
     crate::shows::wrote(at, Some(&texture), "as a view of a placed texture");
     Some((Some(texture), hosted))
 }

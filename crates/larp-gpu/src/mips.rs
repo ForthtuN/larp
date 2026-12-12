@@ -509,11 +509,18 @@ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let wait = crate::stream_diag::Scope::new("mips.lock_wait");
+    let sample_wait = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MipsWait, 1);
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(sample_wait);
     drop(wait);
     // Inclusive: work under MIPS, including trim, resource drops and nested locks.
-    let _work = crate::stream_diag::Scope::new("mips.lock_work");
-    f(g.get_or_insert_with(Mips::default))
+    let work = crate::stream_diag::Scope::new("mips.lock_work");
+    let sample_work = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MipsWork, 1);
+    let out = f(g.get_or_insert_with(Mips::default));
+    drop(g);
+    drop(sample_work);
+    drop(work);
+    out
 }
 
 /// Buffers registered and not landed: with none, a request's destination

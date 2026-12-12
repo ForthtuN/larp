@@ -148,6 +148,19 @@ jobs:
       - name: Check diagnostics feature build
         run: cargo check --locked -p larp --features diagnostics
 
+      - name: Test sampled thread diagnostics and stall retention
+        env:
+          LARP_CPUFLOW_SAMPLE_DIAG: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib cpuflow::sample::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib stream_diag::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Measure sampled diagnostic overhead in release (paired ABBA)
+        run: cargo test --locked --release -p larp-gpu --lib cpuflow::sample::tests::sampled_diag_overhead -- --ignored --nocapture --test-threads=1
+
       - name: Build integration release binary
         if: github.ref == 'refs/heads/work/cpuflow-heap-compat'
         run: cargo build --locked --release -p larp

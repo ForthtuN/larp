@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+pub(crate) mod sample;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Flags {
     enabled: bool,
@@ -387,6 +389,7 @@ impl MipCounts {
 /// Called once per existing FPS report. Counters are approximate when a
 /// concurrent scope completes during the report, not synchronized tracing.
 pub(crate) fn report(frames: f64) {
+    sample::report(frames);
     if !flags().diag { return }
     let [barrier_calls, transitions, copy_regions, waves, wave_batches] = MIP_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if barrier_calls != 0 || copy_regions != 0 || wave_batches != 0 {
