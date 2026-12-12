@@ -1113,7 +1113,7 @@ pub(crate) fn copy_line(frames: f64) {
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
-            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+            if crate::cardzones::times() || crate::cpuflow::diagnostics() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
         };
     }
     copy_say!(
@@ -12332,7 +12332,7 @@ impl Host {
         cpuflow_prep.to(PrepStage::Textures, settled);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
-        cpuflow_prep.to(PrepStage::Buffers, settled);
+        cpuflow_prep.to(PrepStage::BufferOpenUses, settled);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12368,6 +12368,7 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        cpuflow_prep.to(PrepStage::BufferSends, settled);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
@@ -12385,10 +12386,12 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
+        cpuflow_prep.to(PrepStage::BufferSignal, settled);
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        cpuflow_prep.to(PrepStage::BufferSparse, settled);
         crate::sparse::send(self);
         cpuflow_prep.to(PrepStage::Card, settled);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);

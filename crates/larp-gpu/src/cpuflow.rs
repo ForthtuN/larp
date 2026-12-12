@@ -14,6 +14,7 @@ struct Flags {
     overlap: bool,
     diag: bool,
     v2: V2Flags,
+    v3: V3Flags,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,6 +38,27 @@ impl V2Flags {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct V3Flags {
+    enabled: bool,
+    buffer_copy: bool,
+    buffer_objects: bool,
+    buffer_feed: bool,
+}
+
+impl V3Flags {
+    fn resolve(submit: bool, values: [Option<&str>; 4]) -> Self {
+        let [v3, copy, objects, feed] = values;
+        let enabled = submit && flag(v3, false);
+        Self {
+            enabled,
+            buffer_copy: enabled && flag(copy, true),
+            buffer_objects: enabled && flag(objects, true),
+            buffer_feed: enabled && flag(feed, true),
+        }
+    }
+}
+
 fn flag(value: Option<&str>, default: bool) -> bool {
     match value.map(str::trim) {
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
@@ -46,7 +68,7 @@ fn flag(value: Option<&str>, default: bool) -> bool {
 }
 
 impl Flags {
-    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>, v2: [Option<&str>; 4]) -> Self {
+    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>, v2: [Option<&str>; 4], v3: [Option<&str>; 4]) -> Self {
         let enabled = flag(master, false);
         let advanced = flag(advanced, false);
         let submit = enabled && flag(submit, true);
@@ -60,6 +82,7 @@ impl Flags {
             // Diagnostics also work with the master disabled for baseline measurements.
             diag: flag(diag, false),
             v2: V2Flags::resolve(enabled, mips, submit, v2),
+            v3: V3Flags::resolve(submit, v3),
         }
     }
 }
@@ -81,8 +104,14 @@ fn flags() -> &'static Flags {
                 std::env::var("LARP_CPUFLOW_DEFERRED_FAST").ok().as_deref(),
                 std::env::var("LARP_CPUFLOW_DRAW_FAST").ok().as_deref(),
             ],
+            [
+                std::env::var("LARP_CPUFLOW_V3").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_BUFFER_COPY").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_BUFFER_OBJECTS").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_BUFFER_FEED").ok().as_deref(),
+            ],
         );
-        tracing::info!(version = "v2-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, v2 = f.v2.enabled, mip_waves = f.v2.mip_waves, deferred_fast = f.v2.deferred_fast, draw_fast = f.v2.draw_fast, "CPUFlow flags");
+        tracing::info!(version = "v3-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, v2 = f.v2.enabled, mip_waves = f.v2.mip_waves, deferred_fast = f.v2.deferred_fast, draw_fast = f.v2.draw_fast, v3 = f.v3.enabled, buffer_copy = f.v3.buffer_copy, buffer_objects = f.v3.buffer_objects, buffer_feed = f.v3.buffer_feed, "CPUFlow flags");
         f
     })
 }
@@ -108,6 +137,18 @@ pub(crate) fn deferred_fast() -> bool { flags().v2.deferred_fast }
 #[inline]
 pub(crate) fn draw_fast() -> bool { flags().v2.draw_fast }
 
+#[inline]
+pub(crate) fn buffer_copy_fast() -> bool { flags().v3.buffer_copy }
+
+#[inline]
+pub(crate) fn buffer_objects_fast() -> bool { flags().v3.buffer_objects }
+
+#[inline]
+pub(crate) fn buffer_feed_fast() -> bool { flags().v3.buffer_feed }
+
+#[inline]
+pub(crate) fn diagnostics() -> bool { flags().diag }
+
 /// Optional aggregate wall-time diagnostics (not exclusive CPU time).
 /// The hot path does not query the clock when diagnostics are disabled.
 #[derive(Clone, Copy)]
@@ -117,10 +158,11 @@ pub(crate) enum Phase {
     SubmitLock, BeforePrepare, PrepareSetup, PrepareAsk, PrepareSteps, PreparePreludes,
     PrepareFlush, PrepareSnapshots, PrepareTextures, PrepareBuffers, PrepareCard,
     PrepareTotal, PostPrepareTouch, SubmitExecute,
+    BufferOpenUses, BufferSends, BufferSignal, BufferSparse,
 }
 
 impl Phase {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 27] = [
         Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges,
         Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend, Self::PlanIndexBuild,
         Self::OverlapIndexBuild, Self::SubmitLock, Self::BeforePrepare,
@@ -128,6 +170,7 @@ impl Phase {
         Self::PrepareFlush, Self::PrepareSnapshots, Self::PrepareTextures,
         Self::PrepareBuffers, Self::PrepareCard, Self::PrepareTotal,
         Self::PostPrepareTouch, Self::SubmitExecute,
+        Self::BufferOpenUses, Self::BufferSends, Self::BufferSignal, Self::BufferSparse,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -154,6 +197,10 @@ impl Phase {
             Self::PrepareTotal => "prepare_total",
             Self::PostPrepareTouch => "post_prepare_touch",
             Self::SubmitExecute => "submit_execute",
+            Self::BufferOpenUses => "buffer_open_uses",
+            Self::BufferSends => "buffer_sends",
+            Self::BufferSignal => "buffer_signal",
+            Self::BufferSparse => "buffer_sparse",
         }
     }
 }
@@ -210,12 +257,13 @@ fn record(phase: Phase, items: u64, us: u64) {
 // waits are subtracted in the same manner as the late submission headline.
 // This measures wall time, not CPU thread time. It does not instrument draws.
 #[derive(Clone, Copy)]
-pub(crate) enum PrepStage { Setup, Ask, Steps, Preludes, Flush, Snapshots, Textures, Buffers, Card }
+pub(crate) enum PrepStage { Setup, Ask, Steps, Preludes, Flush, Snapshots, Textures, BufferOpenUses, BufferSends, BufferSignal, BufferSparse, Card }
 
 impl PrepStage {
-    const PHASES: [Phase; 9] = [Phase::PrepareSetup, Phase::PrepareAsk,
+    const PHASES: [Phase; 12] = [Phase::PrepareSetup, Phase::PrepareAsk,
         Phase::PrepareSteps, Phase::PreparePreludes, Phase::PrepareFlush,
-        Phase::PrepareSnapshots, Phase::PrepareTextures, Phase::PrepareBuffers, Phase::PrepareCard];
+        Phase::PrepareSnapshots, Phase::PrepareTextures, Phase::BufferOpenUses,
+        Phase::BufferSends, Phase::BufferSignal, Phase::BufferSparse, Phase::PrepareCard];
 }
 
 struct PrepState {
@@ -264,6 +312,9 @@ impl PrepTrace {
         for (i, phase) in PrepStage::PHASES.into_iter().enumerate() {
             if s.visits[i] != 0 { record(phase, s.visits[i], us(s.times[i])); }
         }
+        let buffer_time = s.times[PrepStage::BufferOpenUses as usize..=PrepStage::BufferSparse as usize]
+            .iter().copied().sum::<std::time::Duration>();
+        record(Phase::PrepareBuffers, 0, us(buffer_time));
         record(Phase::PrepareTotal, 0, us(end.saturating_duration_since(s.start).saturating_sub(settled)));
     }
 }
@@ -325,12 +376,12 @@ mod tests {
 
     #[test]
     fn cpuflow_defaults_and_master_gate() {
-        assert_eq!(Flags::resolve(None, None, None, None, None, None, None, [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
-        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true, v2: V2Flags::default() });
-        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None, [None; 4]), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
-        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None, [None; 4]), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
-        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1"), [None; 4]), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
-        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None, [None; 4]).enabled);
+        assert_eq!(Flags::resolve(None, None, None, None, None, None, None, [None; 4], [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default() });
+        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), [None; 4], [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true, v2: V2Flags::default(), v3: V3Flags::default() });
+        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None, [None; 4], [None; 4]), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default() });
+        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None, [None; 4], [None; 4]), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default() });
+        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1"), [None; 4], [None; 4]), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default() });
+        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None, [None; 4], [None; 4]).enabled);
     }
 
     #[test]
@@ -345,6 +396,18 @@ mod tests {
         assert!(x.enabled && !x.mip_waves && !x.deferred_fast && x.draw_fast);
         let x = V2Flags::resolve(true, true, true, [Some("1"), Some("0"), Some("0"), Some("0")]);
         assert!(x.enabled && !x.mip_waves && !x.deferred_fast && !x.draw_fast);
+    }
+
+    #[test]
+    fn cpuflow_v3_independent_from_v2() {
+        let v3 = [Some("1"), None, None, None];
+        let f = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], v3);
+        assert!(f.v3.enabled && f.v3.buffer_copy && f.v3.buffer_objects && f.v3.buffer_feed);
+        assert_eq!(f.v2, V2Flags::default());
+        assert_eq!(V3Flags::resolve(false, v3), V3Flags::default());
+        assert_eq!(V3Flags::resolve(true, [None, Some("1"), Some("1"), Some("1")]), V3Flags::default());
+        let f = V3Flags::resolve(true, [Some("1"), Some("0"), Some("0"), Some("0")]);
+        assert!(f.enabled && !f.buffer_copy && !f.buffer_objects && !f.buffer_feed);
     }
 
     #[test]
@@ -370,11 +433,11 @@ mod tests {
 
     #[test]
     fn cpuflow_advanced_gate_and_individual_overrides() {
-        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4]);
+        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], [None; 4]);
         assert!(both.plan && both.overlap);
-        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"), [None; 4]);
+        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"), [None; 4], [None; 4]);
         assert!(plan_only.plan && !plan_only.overlap);
-        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"), [None; 4]);
+        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"), [None; 4], [None; 4]);
         assert!(!overlap_only.plan && overlap_only.overlap);
     }
 }
