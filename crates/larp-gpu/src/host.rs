@@ -11835,6 +11835,7 @@ impl Host {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        batch.fast = crate::cpuflow::deferred_fast();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
@@ -14274,6 +14275,11 @@ impl HostList {
         if !had_deferred {
             return false;
         }
+        // PLANNED is thread-local and its writers run under the submission
+        // mutex, before this loop. Never borrow it across arbitrary work;
+        // re-read the empty-plan shortcut after every opaque callback.
+        let fast = batch.fast;
+        let mut may_plan = !fast || PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -14307,7 +14313,7 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                    if may_plan && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
                         _ => None,
                     }) {
@@ -14344,7 +14350,7 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                    if may_plan && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
                         _ => None,
                     }) {
@@ -14380,38 +14386,40 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if may_plan {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -14436,6 +14444,9 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                     }
+                    if fast {
+                        may_plan = PLANNED.with(|p| !p.borrow().is_empty());
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
@@ -14449,7 +14460,14 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
-                    if batch.has(shadow) {
+                    if fast {
+                        // Remove once rather than checking membership and
+                        // then looking up the same entry again.
+                        if let Some(gathered) = batch.take_one(shadow) {
+                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
+                            Batch::update(gathered);
+                        }
+                    } else if batch.has(shadow) {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
                         batch.flush_one(shadow);
                     }
@@ -14502,6 +14520,7 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct Batch {
+    fast: bool,
     refreshes: Vec<Gathered>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
@@ -14527,27 +14546,128 @@ struct Gathered {
     exact_members: Vec<(usize, usize, Ask)>,
 }
 
+/// Find the existing slot or reserve the next one, without a second hash
+/// lookup on a miss in the fast path. Slots are never reordered here.
+#[inline]
+fn batch_slot(index: &mut FastMap<usize, usize>, key: usize, next: usize, fast: bool) -> usize {
+    if fast {
+        *index.entry(key).or_insert(next)
+    } else if let Some(&at) = index.get(&key) {
+        at
+    } else {
+        index.insert(key, next);
+        next
+    }
+}
+
+/// Remove a pending entry once and repair the index of the last entry
+/// moved into its place, exactly as the original flush_one did.
+#[inline]
+fn batch_take<T>(
+    entries: &mut Vec<T>,
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    key_of: impl FnOnce(&T) -> usize,
+) -> Option<T> {
+    let at = index.remove(&key)?;
+    let gathered = entries.swap_remove(at);
+    if let Some(moved) = entries.get(at) {
+        index.insert(key_of(moved), at);
+    }
+    Some(gathered)
+}
+
+#[cfg(test)]
+mod cpuflow_deferred_batch_tests {
+    use super::{batch_slot, batch_take, FastMap};
+
+    #[test]
+    fn cpuflow_batch_slots_and_removals_match_original() {
+        let mut reference: Vec<(usize, usize)> = Vec::new();
+        let mut reference_index: FastMap<usize, usize> = FastMap::default();
+        let mut actual = Vec::new();
+        let mut actual_index = FastMap::default();
+        let mut seed = 0xC0FFEE_u64;
+        for n in 0..2048 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = ((seed >> 32) % 31) as usize;
+            if n % 3 == 0 {
+                let expected = reference_index.remove(&key).map(|at| {
+                    let item = reference.swap_remove(at);
+                    if let Some(&(moved, _)) = reference.get(at) {
+                        reference_index.insert(moved, at);
+                    }
+                    item
+                });
+                assert_eq!(batch_take(&mut actual, &mut actual_index, key, |r: &(usize, usize)| r.0), expected);
+            } else {
+                let expected = match reference_index.get(&key) {
+                    Some(&at) => at,
+                    None => {
+                        let at = reference.len();
+                        reference_index.insert(key, at);
+                        reference.push((key, 0));
+                        at
+                    }
+                };
+                let at = batch_slot(&mut actual_index, key, actual.len(), true);
+                assert_eq!(at, expected);
+                if at == actual.len() {
+                    actual.push((key, 0));
+                }
+                reference[expected].1 += 1;
+                actual[at].1 += 1;
+            }
+            assert_eq!(actual, reference);
+            assert_eq!(actual_index, reference_index);
+        }
+        // The gated-off lookup and insertion path remains identical.
+        let mut index = FastMap::default();
+        assert_eq!(batch_slot(&mut index, 7, 0, false), 0);
+        assert_eq!(batch_slot(&mut index, 7, 1, false), 0);
+        assert_eq!(batch_slot(&mut index, 8, 1, false), 1);
+    }
+
+    #[test]
+    fn cpuflow_batch_take_preserves_owner_until_update() {
+        use std::sync::Arc;
+        let a = Arc::new(1u8);
+        let b = Arc::new(1u8);
+        let key = |r: &Arc<u8>| Arc::as_ptr(r) as usize;
+        let (ka, kb) = (key(&a), key(&b));
+        let (wa, wb) = (Arc::downgrade(&a), Arc::downgrade(&b));
+        let mut entries = vec![a, b];
+        let mut index: FastMap<usize, usize> = [(ka, 0), (kb, 1)].into_iter().collect();
+        let removed = batch_take(&mut entries, &mut index, ka, key).unwrap();
+        assert!(wa.upgrade().is_some());
+        assert_eq!(index.get(&kb), Some(&0));
+        assert!(batch_take(&mut entries, &mut index, ka, key).is_none());
+        drop(removed);
+        assert!(wa.upgrade().is_none());
+        assert!(wb.upgrade().is_some());
+        drop(batch_take(&mut entries, &mut index, kb, key));
+        assert!(wb.upgrade().is_none());
+        assert!(index.is_empty() && entries.is_empty());
+    }
+}
+
 impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
+        let at = batch_slot(&mut self.index, key, self.refreshes.len(), self.fast);
+        if at == self.refreshes.len() {
+            self.refreshes.push(Gathered {
+                shadow: shadow.clone(),
+                from: usize::MAX,
+                to: 0,
+                exact: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                members: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact_members: Vec::new(),
+            });
+        }
         &mut self.refreshes[at]
     }
 
@@ -14584,15 +14704,18 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
-            return;
-        };
-        let gathered = self.refreshes.swap_remove(at);
-        // The last entry took its place.
-        if let Some(moved) = self.refreshes.get(at) {
-            self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
+        if let Some(gathered) = self.take_one(shadow) {
+            Self::update(gathered);
         }
-        Self::update(gathered);
+    }
+
+    fn take_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Gathered> {
+        batch_take(
+            &mut self.refreshes,
+            &mut self.index,
+            std::sync::Arc::as_ptr(shadow) as usize,
+            |r| std::sync::Arc::as_ptr(&r.shadow) as usize,
+        )
     }
 
     /// Brings what was gathered for a copy up to date, timed.
