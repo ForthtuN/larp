@@ -1,0 +1,51 @@
+name: Heap quick laboratory
+on:
+  push:
+    branches: [work/heap-bench]
+    paths:
+      - 'tools/heap-bench/**'
+      - 'crates/larp-gpu/src/heaps.rs'
+      - '.github/workflows/heap-bench.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: heap-lab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  heap-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned compiler
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Extract exact production helpers
+        run: |
+          mkdir -p "$RUNNER_TEMP/heap-lab" results
+          python3 tools/heap-bench/extract.py "$RUNNER_TEMP/heap-lab/helpers.rs"
+          echo "HEAP_HELPERS=$RUNNER_TEMP/heap-lab/helpers.rs" >> "$GITHUB_ENV"
+          git rev-parse HEAD > results/source.txt
+          sha256sum crates/larp-gpu/src/heaps.rs "$RUNNER_TEMP/heap-lab/helpers.rs" >> results/source.txt
+          rustc +1.98.1 --version >> results/source.txt
+      - name: Production unit tests and model invariants
+        run: |
+          set -o pipefail
+          rustc +1.98.1 --edition=2024 -O --test tools/heap-bench/main.rs -o "$RUNNER_TEMP/heap-lab/tests"
+          "$RUNNER_TEMP/heap-lab/tests" --test-threads=1 | tee results/tests.txt
+      - name: Paired allocator replay
+        run: |
+          set -o pipefail
+          rustc +1.98.1 --edition=2024 -O tools/heap-bench/main.rs -o "$RUNNER_TEMP/heap-lab/bench"
+          "$RUNNER_TEMP/heap-lab/bench" | tee results/replay.csv
+          python3 tools/heap-bench/report.py results/replay.csv results/summary.md
+          cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: heap-lab-results
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
