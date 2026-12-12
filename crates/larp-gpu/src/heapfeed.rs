@@ -3152,22 +3152,27 @@ mod tests {
         }
 
         impl Fixture {
-            fn new(pattern: &str, count: usize) -> Self {
-                let len = match pattern {
+            fn new(pattern: &str, count: usize, write_size: Option<usize>) -> Self {
+                let len = write_size.unwrap_or(match pattern {
                     "overlap" => 96,
                     "scratch_cap" => 768,
                     _ => 64,
-                };
+                });
+                let overlap_stride = if write_size.is_some() { len / 2 } else { 32 };
+                assert!(len <= SMALL_MAX && len.is_multiple_of(16));
                 let destinations: Vec<_> = (0..count)
                     .map(|i| match pattern {
                         "adjacent" | "scratch_cap" => i * len,
-                        "overlap" => i * 32,
+                        "overlap" => i * overlap_stride,
                         "interleaved" => (i / 2) * len + (i % 2) * (count.div_ceil(2) * len + 256),
                         "sparse" => i * (len + 64),
                         _ => unreachable!(),
                     })
                     .collect();
                 let extent = destinations.iter().copied().max().unwrap() + len + 64;
+                // Largest fixture: 13,400 x 3 KiB plus 64-byte sparse gaps.
+                // Keep both the payload and independent replay buffers bounded.
+                assert!(count * len <= 42 << 20 && extent <= 42 << 20);
                 let payload = (0..count * len)
                     .map(|i| {
                         // Different chronological snapshots even when the addresses overlap.
@@ -3357,9 +3362,19 @@ mod tests {
                         }
                     }
                     if let Some(reference) = reference.as_ref() {
-                        assert_eq!(result.as_ref().unwrap(), reference, "batch at {first}");
+                        // Every emitted byte was checked against the touched
+                        // mask above. Outside it, previous equality holds.
+                        // Checking the announced ranges therefore proves
+                        // complete batch equality without rescanning the
+                        // entire multi-MiB fixture on every small submission.
+                        let result = result.as_ref().unwrap();
                         for i in first..end {
                             let at = fixture.destinations[i];
+                            assert_eq!(
+                                &result[at..at + fixture.len],
+                                &reference[at..at + fixture.len],
+                                "batch at {first}, write {i}",
+                            );
                             touched.as_mut().unwrap()[at..at + fixture.len].fill(false);
                         }
                     }
@@ -3367,14 +3382,29 @@ mod tests {
                     black_box(&queue);
                     self.used = 0;
                 }
+                if let Some(reference) = reference.as_ref() {
+                    assert!(result.as_ref().unwrap() == reference, "final heap bytes differ");
+                }
                 std::mem::take(&mut self.metrics)
             }
         }
 
-        for count in [6_000, 13_400] {
+        // Realistic-size cases use up to 12 MiB of mock staging per arm,
+        // with 4 MiB production scratch flushes even within one submission.
+        // Keep the original small-write cases for comparison.
+        for (count, write_size, batches) in [
+            (6_000, None, [128, 2048, 6_000]),
+            (13_400, None, [128, 2048, 13_400]),
+            (13_400, Some(2048), [128, 2048, 4096]),
+            (13_400, Some(3072), [128, 2048, 4096]),
+        ] {
             for pattern in ["adjacent", "overlap", "interleaved", "sparse", "scratch_cap"] {
-                let fixture = Fixture::new(pattern, count);
-                for batch in [128, 2048, count] {
+                if write_size.is_some() && pattern == "scratch_cap" {
+                    continue; // Large realistic batches already hit the scratch cap.
+                }
+                let fixture = Fixture::new(pattern, count, write_size);
+                let size_label = write_size.map_or_else(String::new, |n| format!("_{n}B"));
+                for batch in batches {
                     if pattern == "scratch_cap" && batch != count {
                         continue; // Only the full batch exercises the payload cap.
                     }
@@ -3382,10 +3412,14 @@ mod tests {
                         // feed_mock: immediate vs optimized coalescing.
                         // feed_opt: original vs optimized coalescing, same runner.
                         let prefix = if compare_opt { "feed_opt" } else { "feed_mock" };
-                        let case = format!("{prefix}_{pattern}_{count}_batch_{batch}");
+                        let case = format!("{prefix}_{pattern}{size_label}_{count}_batch_{batch}");
                         let mut arms = [Sink::new(batch, fixture.len, false), Sink::new(batch, fixture.len, true)];
                         let baseline = arms[0].run(&fixture, batch, compare_opt, true);
                         let candidate = arms[1].run(&fixture, batch, true, true);
+                        if write_size.is_some() && batch * fixture.len > SCRATCH_CAP {
+                            assert!(candidate.flushes > count.div_ceil(batch));
+                            assert!(candidate.scratch_bytes >= SCRATCH_CAP);
+                        }
                         if compare_opt {
                             assert_eq!(baseline, candidate);
                         } else {
