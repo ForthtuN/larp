@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 
+/README.work.md
+/README.cpuflow.md
+/README.local*.md
