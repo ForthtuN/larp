@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::cpuflow::locks::{Guard, Kind, Owner};
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
@@ -228,7 +229,14 @@ const MAX_SPAN_BYTES: u64 = 256 << 10;
 const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 
 fn coalesce_on() -> bool {
-    crate::cpuflow::feed_coalesce()
+    crate::cpuflow::feed_coalesce() || crate::cpuflow::v5_feed()
+}
+
+fn adaptive_on() -> bool {
+    // Standalone V5 uses the existing adaptive policy. Preserve the explicit
+    // V4 forced-coalescing mode when that feature is also enabled.
+    crate::cpuflow::feed_adaptive()
+        || (!crate::cpuflow::feed_coalesce() && crate::cpuflow::v5_feed())
 }
 
 /// Conservative submission-local predictor. Probe 32 small successful
@@ -588,6 +596,77 @@ fn assemble_block(
     }
 }
 
+/// Exact production plans (gap=0) preserve full coverage when splitting the
+/// overlap chain into disjoint windows. Verify coverage and sort in capture
+/// order on the first successfully allocated window of each shared group.
+/// The marker is local to one flush; a partial retry builds a fresh plan.
+fn assemble_exact_overlap(
+    block: &CoalescedBlock,
+    group: &mut [SmallWrite],
+    scratch: &[u8],
+    out: &mut Vec<u8>,
+    sorted_group: &mut Option<(usize, u64, u64)>,
+) -> (u64, bool) {
+    debug_assert!(block.has_overlap);
+    let sorted = sorted_group.as_ref().is_none_or(|&(first, _, _)| first != block.first);
+    if sorted {
+        // The planner left this group in destination order. Prove coverage
+        // once before changing its ordering, including later split windows.
+        let start = group.first().expect("nonempty exact overlap group").at;
+        let mut end = start;
+        for w in group.iter() {
+            assert!(w.at <= end, "CPUFlow fed-heap span contains a gap");
+            end = end.max(w.at + u64::from(w.len));
+        }
+        group.sort_unstable_by_key(|w| w.scratch_off);
+        *sorted_group = Some((block.first, start, end));
+    }
+    let (_, start, end) = (*sorted_group).expect("exact overlap coverage");
+    assert!(start <= block.start && block.end <= end);
+    resize_bounded_bytes(out, (block.end - block.start) as usize, MAX_SPAN_BYTES as usize);
+    let mut copies = 0;
+    for w in group.iter() {
+        let a = w.at.max(block.start);
+        let b = (w.at + u64::from(w.len)).min(block.end);
+        if a >= b {
+            continue;
+        }
+        let dst = (a - block.start) as usize;
+        let src = w.scratch_off as usize + (a - w.at) as usize;
+        let len = (b - a) as usize;
+        out[dst..dst + len].copy_from_slice(&scratch[src..src + len]);
+        copies += 1;
+    }
+    (copies, sorted)
+}
+
+#[inline]
+fn wc_fallback_on(threshold: usize, count: usize) -> bool {
+    matches!(threshold, 4 | 8 | 16 | 32) && count >= threshold
+}
+
+/// Assemble exact, non-overlapping fragments in cached memory before one
+/// sequential WC upload. No title reads, gaps, or reused stale bytes.
+fn assemble_exact_nonoverlap(
+    block: &CoalescedBlock,
+    group: &[SmallWrite],
+    scratch: &[u8],
+    out: &mut Vec<u8>,
+) {
+    assert!(!block.has_overlap);
+    resize_bounded_bytes(out, (block.end - block.start) as usize, MAX_SPAN_BYTES as usize);
+    let mut cursor = block.start;
+    for w in group {
+        assert_eq!(w.at, cursor, "CPUFlow fed-heap span contains a gap");
+        let dst = (w.at - block.start) as usize;
+        let src = w.scratch_off as usize;
+        let len = w.len as usize;
+        out[dst..dst + len].copy_from_slice(&scratch[src..src + len]);
+        cursor += u64::from(w.len);
+    }
+    assert_eq!(cursor, block.end);
+}
+
 /// Compacts `scratch` in-place to retain only the bytes referenced by `pending`,
 /// preserving chronological `scratch_off` ordering.
 fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
@@ -694,6 +773,26 @@ struct Feed {
 }
 
 #[derive(Clone, Copy, Default)]
+struct FeedPathCounts {
+    blocks: u64,
+    bytes: u64,
+    ram_copies: u64,
+    wc_copies: u64,
+}
+
+impl FeedPathCounts {
+    const fn new() -> Self {
+        Self { blocks: 0, bytes: 0, ram_copies: 0, wc_copies: 0 }
+    }
+    fn note(&mut self, bytes: u64, ram_copies: u64, wc_copies: u64) {
+        self.blocks += 1;
+        self.bytes += bytes;
+        self.ram_copies += ram_copies;
+        self.wc_copies += wc_copies;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct FeedSampleCounts {
     direct: u64, direct_bytes: u64,
     buffered: u64, buffered_bytes: u64,
@@ -701,14 +800,21 @@ struct FeedSampleCounts {
     flushed_blocks: u64, flushed_bytes: u64,
     queued_merges: u64, queued_new: u64,
     predictor_enters: u64, predictor_exits: u64,
+    linear: FeedPathCounts, scatter: FeedPathCounts,
+    wc: FeedPathCounts, overlap: FeedPathCounts,
+    overlap_chronological_sorts: u64,
 }
 
 impl FeedSampleCounts {
     const fn new() -> Self { Self { direct: 0, direct_bytes: 0, buffered: 0, buffered_bytes: 0,
         flush_attempts: 0, flush_retries: 0, flushed_blocks: 0, flushed_bytes: 0,
-        queued_merges: 0, queued_new: 0, predictor_enters: 0, predictor_exits: 0 } }
+        queued_merges: 0, queued_new: 0, predictor_enters: 0, predictor_exits: 0,
+        linear: FeedPathCounts::new(), scatter: FeedPathCounts::new(),
+        wc: FeedPathCounts::new(), overlap: FeedPathCounts::new(),
+        overlap_chronological_sorts: 0 } }
 }
 
+static FEED_OWNER: Owner = Owner::new();
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
@@ -748,18 +854,19 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
+fn feed() -> Guard<'static, std::sync::MutexGuard<'static, Feed>> {
     feed_sample(crate::cpuflow::sample::Stage::FeedWait)
 }
 
-fn feed_sample(stage: crate::cpuflow::sample::Stage) -> std::sync::MutexGuard<'static, Feed> {
+fn feed_sample(stage: crate::cpuflow::sample::Stage) -> Guard<'static, std::sync::MutexGuard<'static, Feed>> {
     let _sample = crate::cpuflow::sample::Scope::new(stage, 1);
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    FEED_OWNER.wait(Kind::Feed).acquired(FEED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let wait = FEED_OWNER.wait(Kind::Feed);
     let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
+        Ok(guard) => wait.acquired(guard).staging.trim(finished, now),
         Err(_) => return,
     };
     if !released.is_empty() {
@@ -895,6 +1002,9 @@ impl Feed {
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_exact_spans_into(&mut writes, &mut blocks);
+        let v5 = crate::cpuflow::v5_feed();
+        let wc_threshold = if v5 { crate::cpuflow::v5_wc_threshold() } else { 0 };
+        let mut sorted_group = None;
         for block in &blocks {
             let block_len = (block.end - block.start) as usize;
             let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
@@ -918,6 +1028,13 @@ impl Feed {
                     // SAFETY: the snapshot is exactly block_len bytes, and
                     // data is the disjoint mapped staging piece for this block.
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                    if diag { self.sample_counts.linear.note(block_len as u64, 0, 1); }
+                } else if wc_fallback_on(wc_threshold, group.len()) {
+                    assemble_exact_nonoverlap(block, group, self.scratch.as_slice(), &mut self.block_buf);
+                    // SAFETY: assembly initialized the entire exact span; the
+                    // staging piece is disjoint and at least block_len bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len) };
+                    if diag { self.sample_counts.wc.note(block_len as u64, group.len() as u64, 1); }
                 } else {
                     // Non-overlapping writes are already sorted by `w.at`: stream
                     // strictly sequentially into write-combined upload memory.
@@ -934,11 +1051,29 @@ impl Feed {
                         cursor = w.at + u64::from(w.len);
                     }
                     assert_eq!(cursor, block.end);
+                    if diag { self.sample_counts.scatter.note(block_len as u64, 0, group.len() as u64); }
                 }
             } else {
-                assemble_block(block.start, block.end, group, self.scratch.as_slice(), &mut self.block_buf, |_, _| {
-                    unreachable!("CPUFlow fed-heap span contains a gap");
-                });
+                if v5 {
+                    let (copies, sorted) = assemble_exact_overlap(
+                        block, group, self.scratch.as_slice(), &mut self.block_buf, &mut sorted_group,
+                    );
+                    if diag {
+                        self.sample_counts.overlap.note(block_len as u64, copies, 1);
+                        self.sample_counts.overlap_chronological_sorts += u64::from(sorted);
+                    }
+                } else {
+                    assemble_block(block.start, block.end, group, self.scratch.as_slice(), &mut self.block_buf, |_, _| {
+                        unreachable!("CPUFlow fed-heap span contains a gap");
+                    });
+                    if diag {
+                        let copies = group.iter().filter(|w| {
+                            w.at < block.end && w.at + u64::from(w.len) > block.start
+                        }).count() as u64;
+                        self.sample_counts.overlap.note(block_len as u64, copies, 1);
+                        self.sample_counts.overlap_chronological_sorts += u64::from(group.len() > 1);
+                    }
+                }
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                 // written sequentially in one burst.
                 unsafe {
@@ -1003,7 +1138,7 @@ impl Feed {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         let enabled = coalesce_on();
-        let adaptive = enabled && crate::cpuflow::feed_adaptive();
+        let adaptive = enabled && adaptive_on();
         let diag = crate::cpuflow::sample::enabled();
         if enabled && (!adaptive || self.overlap_predictor.buffering()) && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
@@ -2307,7 +2442,9 @@ pub(crate) fn line(frames: f64) {
     if crate::cpuflow::sample::enabled() {
         static REPORT_FRAMES: AtomicU64 = AtomicU64::new(0);
         REPORT_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
-        let snapshot = FEED.try_lock().ok().map(|mut f| {
+        let wait = FEED_OWNER.wait(Kind::Feed);
+        let snapshot = FEED.try_lock().ok().map(|guard| {
+            let mut f = wait.acquired(guard);
             (std::mem::take(&mut f.sample_counts), f.pending_small.len(), f.scratch.len(),
                 REPORT_FRAMES.swap(0, Ordering::Relaxed))
         });
@@ -2319,6 +2456,17 @@ pub(crate) fn line(frames: f64) {
                 queued_merges = c.queued_merges, queued_new = c.queued_new,
                 predictor_enters = c.predictor_enters, predictor_exits = c.predictor_exits,
                 pending, scratch_bytes, "CPUFlow FEED work totals (pending may cross windows)");
+            tracing::info!(frames,
+                linear_blocks = c.linear.blocks, linear_bytes = c.linear.bytes,
+                linear_wc_copies = c.linear.wc_copies,
+                scatter_blocks = c.scatter.blocks, scatter_bytes = c.scatter.bytes,
+                scatter_wc_copies = c.scatter.wc_copies,
+                wc_blocks = c.wc.blocks, wc_bytes = c.wc.bytes,
+                wc_ram_copies = c.wc.ram_copies, wc_wc_copies = c.wc.wc_copies,
+                overlap_blocks = c.overlap.blocks, overlap_bytes = c.overlap.bytes,
+                overlap_ram_copies = c.overlap.ram_copies, overlap_wc_copies = c.overlap.wc_copies,
+                overlap_chronological_sorts = c.overlap_chronological_sorts,
+                "CPUFlow FEED assembly path totals (copies are CPU copy calls)");
         }
     }
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
@@ -2484,7 +2632,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let mut sample = Scope::new(Stage::FeedDrainWork, 0);
         // No pending snapshots: use the original direct drain path. In
         // particular do not start a timer/flush for sparse probe submissions.
-        if crate::cpuflow::feed_adaptive() && made.is_none() && guard.pending_small.is_empty() {
+        if adaptive_on() && made.is_none() && guard.pending_small.is_empty() {
             let out = take_queued_locked(&mut guard, number);
             drop(guard);
             if sample.active() { sample.work(out.as_ref().map_or(0, |(q, _)| q.len() as u64), 0); }
@@ -2529,7 +2677,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 }
 
 fn take_queued_locked(guard: &mut Feed, number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    if crate::cpuflow::feed_adaptive() {
+    if adaptive_on() {
         guard.overlap_predictor.finish_submission(!guard.pending_small.is_empty());
     }
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
@@ -2780,6 +2928,164 @@ mod coalesce_tests {
             let start = group[0].scratch_off as usize;
             assert_eq!(linear_snapshot(b, group, &scratch), Some(&scratch[start..start + 8]));
         }
+    }
+
+    #[test]
+    fn cpuflow_v5_overlap_replay_matches_chronological_reference_and_preserves_gaps() {
+        // Vary overlapping and disjoint capture order. Small windows stress
+        // clipped writes across boundaries without allocating large fixtures.
+        let mut seed = 0x3210_FEDC_BA98_7654u64;
+        for trial in 0..96 {
+            let mut writes = Vec::new();
+            let mut scratch = Vec::new();
+            let mut expected = vec![0xA5; 256];
+            for i in 0..(16 + trial) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                // Leave [120..136) completely unannounced.
+                let at = ((seed >> 32) as usize % 104) + if seed & 1 == 0 { 0 } else { 136 };
+                let len = 1 + ((seed >> 48) as usize % 16);
+                let off = scratch.len();
+                for j in 0..len {
+                    scratch.push((i * 13 + j * 7) as u8);
+                }
+                expected[at..at + len].copy_from_slice(&scratch[off..off + len]);
+                writes.push(SmallWrite { at: at as u64, scratch_off: off as u32, len: len as u32 });
+            }
+            let mut blocks = Vec::new();
+            coalesce_spans_into(&mut writes, 0, &[], 0, 17, 0, &mut blocks);
+            let mut actual = vec![0xA5; expected.len()];
+            let mut out = vec![0xFE; 17];
+            let mut sorted_first = None;
+            let mut sorts = 0;
+            let mut unique_overlap_groups = 0;
+            let mut last_overlap_group = None;
+            for b in &blocks {
+                let group = &mut writes[b.first..b.first + b.count];
+                if b.has_overlap {
+                    unique_overlap_groups += usize::from(last_overlap_group != Some(b.first));
+                    last_overlap_group = Some(b.first);
+                    let (_, sorted) = assemble_exact_overlap(b, group, &scratch, &mut out, &mut sorted_first);
+                    sorts += usize::from(sorted);
+                } else {
+                    assemble_exact_nonoverlap(b, group, &scratch, &mut out);
+                }
+                actual[b.start as usize..b.end as usize].copy_from_slice(&out);
+            }
+            assert_eq!(actual, expected, "trial {trial}");
+            assert_eq!(sorts, unique_overlap_groups);
+        }
+    }
+
+    #[test]
+    fn cpuflow_v5_split_group_sorts_once_and_retry_keeps_only_unflushed_bytes() {
+        let cap = MAX_SPAN_BYTES as usize;
+        let mut captured = Vec::new();
+        let mut snapshot = Vec::new();
+        let mut expected = vec![0xAB; 3 * cap];
+        // 330 writes, each overlapping the next by 2048 bytes. The
+        // permutation deliberately reverses portions of destination order.
+        for i in 0..330 {
+            let at = ((i * 97) % 330) * 2048;
+            let off = snapshot.len();
+            snapshot.extend((0..4096).map(|j| (i * 31 + j * 3) as u8));
+            expected[at..at + 4096].copy_from_slice(&snapshot[off..off + 4096]);
+            captured.push(SmallWrite { at: at as u64, scratch_off: off as u32, len: 4096 });
+        }
+        // First prove that the real 256KiB cap shares one group across
+        // multiple windows and that normal replay sorts it only once.
+        let mut writes = captured.clone();
+        let mut blocks = Vec::new();
+        coalesce_exact_spans_into(&mut writes, &mut blocks);
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks.iter().all(|b| b.has_overlap && b.first == 0 && b.count == 330));
+        let mut sorted_first = None;
+        let mut out = Vec::new();
+        let mut actual = vec![0xAB; expected.len()];
+        for (i, b) in blocks.iter().enumerate() {
+            let (_, sorted) = assemble_exact_overlap(b, &mut writes[b.first..b.first + b.count], &snapshot, &mut out, &mut sorted_first);
+            assert_eq!(sorted, i == 0);
+            actual[b.start as usize..b.end as usize].copy_from_slice(&out);
+        }
+        assert_eq!(actual, expected);
+
+        // Simulate each possible failed staging cut in the shared group,
+        // after any previous window was actually assembled. Retry starts
+        // from the original capture chronology with the completed prefix
+        // removed, even though its group was previously sorted.
+        for failed in 0..3 {
+            let mut writes = captured.clone();
+            let mut scratch = snapshot.clone();
+            let mut actual = vec![0xAB; expected.len()];
+            let mut target = expected.clone();
+            coalesce_exact_spans_into(&mut writes, &mut blocks);
+            let failed_block = blocks[failed];
+            let mut sorted_first = None;
+            for b in &blocks[..failed] {
+                assemble_exact_overlap(b, &mut writes[b.first..b.first + b.count], &scratch, &mut out, &mut sorted_first);
+                actual[b.start as usize..b.end as usize].copy_from_slice(&out);
+            }
+            retain_unflushed_exact_writes(&mut writes, failed_block.first, failed_block.start);
+            compact_pending_writes(&mut writes, &mut scratch);
+            assert!(writes.iter().all(|w| w.at >= failed_block.start));
+            if failed > 0 {
+                // A disjoint direct announcement can already be submitted
+                // into the completed prefix during the unlocked retry.
+                // Replaying the old prefix would overwrite these bytes.
+                assert!(!pending_conflicts(&writes, failed_block.start, u64::MAX, 0, 64, 0));
+                actual[..64].fill(0xE2);
+                target[..64].fill(0xE2);
+            }
+            // A newer announcement arrives while FEED is unlocked. It
+            // straddles the failed boundary whenever a prefix exists.
+            let at = (failed_block.start as usize).saturating_sub(1024);
+            let off = scratch.len();
+            scratch.extend(std::iter::repeat_n(0xD7, 2048));
+            writes.push(SmallWrite { at: at as u64, scratch_off: off as u32, len: 2048 });
+            target[at..at + 2048].fill(0xD7);
+            coalesce_exact_spans_into(&mut writes, &mut blocks);
+            let mut sorted_first = None;
+            for b in &blocks {
+                let group = &mut writes[b.first..b.first + b.count];
+                if b.has_overlap {
+                    assemble_exact_overlap(b, group, &scratch, &mut out, &mut sorted_first);
+                } else {
+                    assemble_exact_nonoverlap(b, group, &scratch, &mut out);
+                }
+                actual[b.start as usize..b.end as usize].copy_from_slice(&out);
+            }
+            assert_eq!(actual, target, "failed window {failed}");
+        }
+    }
+
+    #[test]
+    fn cpuflow_v5_wc_fallback_assembles_only_exact_nonoverlapping_fragments() {
+        for threshold in [0, 1, 2, 4, 8, 16, 32, 64] {
+            for count in 0..65 {
+                assert_eq!(wc_fallback_on(threshold, count),
+                    [4, 8, 16, 32].contains(&threshold) && count >= threshold);
+            }
+        }
+        // Capture adjacent fragments in reverse order, so the existing
+        // linear snapshot fast path cannot be used. The output must match
+        // sequential direct WC writes even with stale contents in block_buf.
+        let mut writes = Vec::new();
+        let mut scratch = Vec::new();
+        let mut expected = vec![0; 64 * 8];
+        for i in (0..64).rev() {
+            let off = scratch.len();
+            scratch.extend((0..8).map(|j| (i * 19 + j) as u8));
+            expected[i * 8..i * 8 + 8].copy_from_slice(&scratch[off..off + 8]);
+            writes.push(SmallWrite { at: (100 + i * 8) as u64, scratch_off: off as u32, len: 8 });
+        }
+        let mut blocks = Vec::new();
+        coalesce_exact_spans_into(&mut writes, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        let block = &blocks[0];
+        assert!(linear_snapshot(block, &writes, &scratch).is_none());
+        assert!(wc_fallback_on(32, writes.len()));
+        let mut out = vec![0xFF; expected.len() + 16];
+        assemble_exact_nonoverlap(block, &writes, &scratch, &mut out);
+        assert_eq!(out, expected);
     }
 
     #[test]
