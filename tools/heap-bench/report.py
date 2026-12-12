@@ -5,8 +5,8 @@ import statistics
 import sys
 
 rows = list(csv.DictReader(pathlib.Path(sys.argv[1]).open(encoding="utf-8")))
-policies = ("first_fit_v28_model", "best_fit_v28_model", "best_fit_v29_model", "fast_best_fit_v29_model")
-workloads = ("streaming", "fragmented", "burst_idle", "pressure")
+policies = ("first_fit_v28_model", "best_fit_v28_model", "best_fit_v29_model", "fast_best_fit_v29_model", "cold_30_model", "cold_adaptive_model")
+workloads = ("streaming", "fragmented", "burst_idle", "pressure", "long_idle", "pressure_idle")
 seeds = {17, 103, 20261212}
 expected = {(w, p, s) for w in workloads for p in policies for s in seeds}
 actual = {(r["workload"], r["policy"], int(r["seed"])) for r in rows}
@@ -70,6 +70,21 @@ lines += [
 for w in workloads:
     ratios = [float(index[w, policies[2], s]["replay_ms"]) / float(index[w, policies[3], s]["replay_ms"]) for s in seeds]
     lines.append(f"| {w} | {statistics.median(ratios):.2f}x | {min(ratios):.2f}–{max(ratios):.2f}x | identical |")
+lines += [
+    "",
+    "### Alternative trim policies (model only), vs current 60s V2.9",
+    "",
+    "| Workload | Candidate | Avg PC change MiB | Avg card change MiB | Creates change |",
+    "|---|---|---:|---:|---:|",
+]
+for w in workloads:
+    for candidate in policies[4:]:
+        def diff(key):
+            return statistics.median(
+                float(index[w, candidate, s][key]) - float(index[w, policies[3], s][key])
+                for s in seeds
+            )
+        lines.append(f"| {w} | {candidate} | {diff('avg_pc_mib'):+.1f} | {diff('avg_card_mib'):+.1f} | {diff('creates'):+.0f} |")
 lines += [
     "",
     "No wall-clock thresholds: shared runners vary. Replay time includes model accounting",

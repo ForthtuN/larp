@@ -23,21 +23,23 @@ include!(env!("HEAP_HELPERS"));
 
 const MIB: u64 = 1 << 20;
 const TICK: Duration = Duration::from_millis(100);
-const TICKS: usize = 2400;
+const TICKS: usize = 4800;
 const SEEDS: [u64; 3] = [17, 103, 20261212];
 const KINDS: [Kind; 4] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared];
 
 #[derive(Clone, Copy, Debug)]
-enum Workload { Streaming, Fragmented, BurstIdle, Pressure }
+enum Workload { Streaming, Fragmented, BurstIdle, Pressure, LongIdle, PressureIdle }
 
 impl Workload {
-    const ALL: [Self; 4] = [Self::Streaming, Self::Fragmented, Self::BurstIdle, Self::Pressure];
+    const ALL: [Self; 6] = [Self::Streaming, Self::Fragmented, Self::BurstIdle, Self::Pressure, Self::LongIdle, Self::PressureIdle];
     fn name(self) -> &'static str {
         match self {
             Self::Streaming => "streaming",
             Self::Fragmented => "fragmented",
             Self::BurstIdle => "burst_idle",
             Self::Pressure => "pressure",
+            Self::LongIdle => "long_idle",
+            Self::PressureIdle => "pressure_idle",
         }
     }
 }
@@ -48,14 +50,31 @@ struct Policy {
     best_fit: bool,
     cold_trim: bool,
     fast_fit: bool,
+    // Alternate cold-age policies are experiments in the lifecycle model.
+    // Zero uses the exact current production helper.
+    cold_age_secs: u64,
+    pressure_age_secs: u64,
 }
 
-const POLICIES: [Policy; 4] = [
-    Policy { name: "first_fit_v28_model", best_fit: false, cold_trim: false, fast_fit: false },
-    Policy { name: "best_fit_v28_model", best_fit: true, cold_trim: false, fast_fit: false },
-    Policy { name: "best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: false },
-    Policy { name: "fast_best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: true },
+const POLICIES: [Policy; 6] = [
+    Policy { name: "first_fit_v28_model", best_fit: false, cold_trim: false, fast_fit: false, cold_age_secs: 0, pressure_age_secs: 0 },
+    Policy { name: "best_fit_v28_model", best_fit: true, cold_trim: false, fast_fit: false, cold_age_secs: 0, pressure_age_secs: 0 },
+    Policy { name: "best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: false, cold_age_secs: 0, pressure_age_secs: 0 },
+    Policy { name: "fast_best_fit_v29_model", best_fit: true, cold_trim: true, fast_fit: true, cold_age_secs: 0, pressure_age_secs: 0 },
+    Policy { name: "cold_30_model", best_fit: true, cold_trim: true, fast_fit: true, cold_age_secs: 30, pressure_age_secs: 30 },
+    Policy { name: "cold_adaptive_model", best_fit: true, cold_trim: true, fast_fit: true, cold_age_secs: 120, pressure_age_secs: 30 },
 ];
+
+fn model_cold_eligible(policy: Policy, now: Instant, empty_since: Option<Instant>,
+    last_growth: Option<Instant>, backoff: Option<Instant>, pressure: bool) -> bool {
+    if policy.cold_age_secs == 0 {
+        return cold_trim_eligible(now, empty_since, last_growth, backoff);
+    }
+    let age = Duration::from_secs(if pressure { policy.pressure_age_secs } else { policy.cold_age_secs });
+    empty_since.is_some_and(|at| now.saturating_duration_since(at) >= age)
+        && last_growth.is_none_or(|at| now.saturating_duration_since(at) >= age)
+        && backoff.is_none_or(|at| now >= at)
+}
 
 struct Rng(u64);
 impl Rng {
@@ -88,8 +107,8 @@ fn make_trace(workload: Workload, seed: u64, ticks: usize) -> Vec<Tick> {
     let mut id = 0;
     for t in 0..ticks {
         let phase = t % 1200;
-        let low_ram = matches!(workload, Workload::Pressure) && phase >= 400 && phase < 850;
-        let over_card_target = matches!(workload, Workload::Pressure) && phase >= 550 && phase < 950;
+        let low_ram = matches!(workload, Workload::Pressure | Workload::PressureIdle) && phase >= 400 && phase < 850;
+        let over_card_target = matches!(workload, Workload::Pressure | Workload::PressureIdle) && phase >= 550 && phase < 950;
         trace[t].low_ram = low_ram;
         trace[t].over_card_target = over_card_target;
         if t + 1 == ticks { continue; }
@@ -99,6 +118,10 @@ fn make_trace(workload: Workload, seed: u64, ticks: usize) -> Vec<Tick> {
             Workload::BurstIdle if phase < 280 => 72 + rng.next(24),
             Workload::BurstIdle => 0,
             Workload::Pressure => 30 + rng.next(35),
+            Workload::LongIdle if t % 2400 < 280 => 72 + rng.next(24),
+            Workload::LongIdle => 0,
+            Workload::PressureIdle if phase < 280 || phase >= 900 => 60 + rng.next(24),
+            Workload::PressureIdle => 0,
         };
         for _ in 0..count {
             let k = rng.next(100);
@@ -266,7 +289,8 @@ impl Model {
                 }
                 let candidate = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
                     let h = h.as_ref()?;
-                    (h.empty() && cold_trim_eligible(now, h.empty_since, pool.last_growth, pool.backoff_until))
+                    (h.empty() && model_cold_eligible(self.policy, now, h.empty_since, pool.last_growth, pool.backoff_until,
+                        if kind == Kind::Card { over_target } else { low_ram }))
                         .then(|| (i, h.empty_since.unwrap()))
                 }).min_by_key(|&(_, at)| at);
                 if let Some((i, _)) = candidate {
