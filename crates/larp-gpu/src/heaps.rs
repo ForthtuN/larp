@@ -352,6 +352,87 @@ static OPTIONAL_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 // Deferred optional starts, mandatory overlap, redundant mandatory makes,
 // failed mandatory makes recovered from capacity that appeared meanwhile.
 static PRIORITY_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+// V3.1 diagnostics are independent of priority scheduling. Measure the same
+// slow requests and driver calls with priority enabled and disabled.
+struct GrowthLatency {
+    count: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+    // Upper bounds in microseconds, plus a final overflow bucket.
+    buckets: [AtomicU64; 8],
+}
+
+impl GrowthLatency {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            total_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+            buckets: [const { AtomicU64::new(0) }; 8],
+        }
+    }
+
+    fn record(&self, us: u64) {
+        let bucket = [100, 500, 1000, 2000, 5000, 10000, 50000]
+            .iter().position(|&bound| us <= bound).unwrap_or(7);
+        self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn report(&self, operation: &str) {
+        tracing::info!(
+            operation,
+            count = self.count.load(Ordering::Relaxed),
+            total_us = self.total_us.load(Ordering::Relaxed),
+            max_us = self.max_us.load(Ordering::Relaxed),
+            buckets_us_100_500_1000_2000_5000_10000_50000_over =
+                ?self.buckets.each_ref().map(|n| n.load(Ordering::Relaxed)),
+            "heap V3.1 growth latency cumulative"
+        );
+    }
+}
+
+static V31_REQUEST_LATENCY: [GrowthLatency; 2] = [const { GrowthLatency::new() }; 2];
+static V31_DRIVER_LATENCY: [GrowthLatency; 2] = [const { GrowthLatency::new() }; 2];
+static V31_DRIVER_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static V31_DRIVER_PEAK: AtomicU32 = AtomicU32::new(0);
+static V31_DRIVER_OVERLAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static V31_OPTIONAL_AVOIDED: AtomicU64 = AtomicU64::new(0);
+static V31_OPTIONAL_REDUNDANT: AtomicU64 = AtomicU64::new(0);
+
+fn growth_elapsed_us(start: std::time::Instant) -> u64 {
+    start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+// Counts overlapping CreateHeap calls in this allocator, not concurrency
+// inside the driver. Its implementation can still serialize these calls.
+struct DriverActivity<'a> {
+    active: &'a AtomicU32,
+    latency: &'a GrowthLatency,
+    started: std::time::Instant,
+}
+
+impl<'a> DriverActivity<'a> {
+    fn begin(active: &'a AtomicU32, peak: &AtomicU32, overlap: &[AtomicU64; 2],
+        latency: &'a [GrowthLatency; 2], optional: bool) -> Self {
+        let role = usize::from(optional);
+        let previous = active.fetch_add(1, Ordering::SeqCst);
+        peak.fetch_max(previous + 1, Ordering::Relaxed);
+        if previous != 0 { overlap[role].fetch_add(1, Ordering::Relaxed); }
+        Self { active, latency: &latency[role], started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for DriverActivity<'_> {
+    fn drop(&mut self) {
+        let us = growth_elapsed_us(self.started);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.latency.record(us);
+    }
+}
 // Logical placed Upload bytes, including reservations before resource
 // creation. This is not the physical working set or committed fallback.
 static UPLOAD_LIVE: AtomicU64 = AtomicU64::new(0);
@@ -501,6 +582,24 @@ pub(crate) fn report_upload_growth() {
         tracing::info!(deferred, mandatory_overlap, redundant_makes, failure_reused, failure_not_latched,
             "heap priority growth cumulative");
     }
+    if crate::perf_flags::heap_v31_growth_diag() {
+        V31_REQUEST_LATENCY[0].report("upload piece request: growth miss, no piece");
+        V31_REQUEST_LATENCY[1].report("upload piece request: growth miss, piece returned");
+        V31_DRIVER_LATENCY[0].report("upload CreateHeap: mandatory");
+        V31_DRIVER_LATENCY[1].report("upload CreateHeap: optional");
+        let [mandatory_overlap, optional_overlap] =
+            V31_DRIVER_OVERLAP.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(
+            active = V31_DRIVER_ACTIVE.load(Ordering::Relaxed),
+            peak = V31_DRIVER_PEAK.load(Ordering::Relaxed),
+            mandatory_overlap, optional_overlap,
+            optional_avoided = V31_OPTIONAL_AVOIDED.load(Ordering::Relaxed),
+            optional_redundant_bytes = V31_OPTIONAL_REDUNDANT.load(Ordering::Relaxed).saturating_mul(HEAP),
+            optional_discarded_bytes = PRECREATE_STATS[PRE_DISCARDED].load(Ordering::Relaxed).saturating_mul(HEAP),
+            mandatory_redundant_bytes = PRIORITY_STATS[2].load(Ordering::Relaxed).saturating_mul(HEAP),
+            "heap V3.1 growth concurrency and redundancy cumulative"
+        );
+    }
     if !crate::perf_flags::heap_v28() { return; }
     let s = &UPLOAD_GROWTH_STATS;
     tracing::info!(
@@ -628,6 +727,13 @@ enum PrecreateDecision {
     Make,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityFailure {
+    Deferred,
+    AlreadyRefused,
+    RefusedNow,
+}
+
 fn precreate_decision(fit: bool, refused: bool, empty: usize, limit: usize, reserved: bool) -> PrecreateDecision {
     if fit {
         PrecreateDecision::Fit
@@ -641,6 +747,18 @@ fn precreate_decision(fit: bool, refused: bool, empty: usize, limit: usize, rese
 }
 
 impl Pool {
+    // Called with the same pool lock that protects reservation publication.
+    fn priority_failure(&mut self) -> PriorityFailure {
+        if self.precreate_reserved {
+            PriorityFailure::Deferred
+        } else if self.refused {
+            PriorityFailure::AlreadyRefused
+        } else {
+            self.refused = true;
+            PriorityFailure::RefusedNow
+        }
+    }
+
     fn precreate_decision(&self, len: u64, reserved: bool) -> PrecreateDecision {
         let fast_exists = crate::perf_flags::heap_fast_exists();
         let fit = self.heaps.iter().flatten().any(|h| {
@@ -724,6 +842,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 
 #[track_caller]
 fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> Option<(ID3D12Heap, usize, u64)> {
+    // Start before the initial probe; record only actual growth misses.
+    let started = (grow && kind == Kind::Upload && crate::perf_flags::heap_v31_growth_diag())
+        .then(std::time::Instant::now);
     // Resolve diagnostics/policy flags before the first pool acquisition.
     if kind == Kind::Upload && reserve_tracking() { let _ = reserve_now_ms(); }
     match probe_piece(kind, len) {
@@ -732,7 +853,7 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
         Probe::Miss if !grow => return None,
         Probe::Miss => {}
     }
-    if kind == Kind::Upload && crate::perf_flags::heap_v28() {
+    let result = if kind == Kind::Upload && crate::perf_flags::heap_v28() {
         let _pending = PendingMandatory::new(&MANDATORY_PENDING, crate::perf_flags::heap_priority_growth()
             || crate::perf_flags::heap_v30_predict());
         match singleflight(
@@ -753,7 +874,11 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
         }
     } else {
         create_heap_piece(device, kind, len)
+    };
+    if let Some(started) = started {
+        V31_REQUEST_LATENCY[usize::from(result.is_some())].record(growth_elapsed_us(started));
     }
+    result
 }
 
 #[inline]
@@ -834,6 +959,12 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
         let (result, reused, warn) = {
             let mut pool = measured_pool(kind as usize, pool_lock::Op::Install);
             let choice = choose_piece(&pool, len, crate::perf_flags::heap_v29_fast_fit());
+            // Record the actual post-driver recheck before any allocation or
+            // refusal changes the state. Replay can verify the exact fit.
+            let outcome = if choice.is_some() { 1 } else if pool.refused { 2 } else { 0 };
+            let (heap_id, offset) = choice.map_or((0, 0), |(_, i, at, _)| (trace::heap_id(kind as usize, i), at));
+            trace::event(trace::Event::Probe, kind as u64, len, outcome, heap_id, offset);
+            if outcome == 0 { trace::miss(); }
             if let Some((_, i, at, n)) = choice
                 && let Some(h) = pool.heaps[i].as_mut()
             {
@@ -848,14 +979,15 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
                 trace::event(trace::Event::Alloc,trace::heap_id(kind as usize,number),0,len,trace::current_id(),1);
                 upload_taken(kind, len);
                 (Some((heap, number, 0)), false, false)
-            } else if OPTIONAL_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
-                // A failed mandatory create must not permanently refuse
-                // the pool while an optional heap may still be published.
-                PRIORITY_STATS[4].fetch_add(1, Ordering::Relaxed);
-                (None, false, false)
             } else {
-                let warn = !pool.refused;
-                pool.refused = true;
+                // A failed mandatory create must not permanently refuse the
+                // pool while a reserved optional heap may still be published,
+                // including the interval before its driver call.
+                let failure = pool.priority_failure();
+                if failure == PriorityFailure::Deferred {
+                    PRIORITY_STATS[4].fetch_add(1, Ordering::Relaxed);
+                }
+                let warn = failure == PriorityFailure::RefusedNow;
                 if warn { trace::event(trace::Event::Refused,kind as u64,0,0,0,0); }
                 (None, false, warn)
             }
@@ -944,7 +1076,11 @@ fn make_heap_with_origin(device: &ID3D12Device, kind: Kind, optional: bool) -> O
         let driver_id = trace::id();
         trace::growth();
         trace::event(trace::Event::DriverBegin,driver_id,kind as u64,HEAP,u64::from(optional),trace::current_id());
+        let activity = (kind == Kind::Upload && crate::perf_flags::heap_v31_growth_diag())
+            .then(|| DriverActivity::begin(&V31_DRIVER_ACTIVE, &V31_DRIVER_PEAK, &V31_DRIVER_OVERLAP,
+                &V31_DRIVER_LATENCY, optional));
         let result = unsafe { device.CreateHeap(&desc, &mut heap) };
+        drop(activity);
         let ok = result.is_ok() && heap.is_some();
         trace::event(trace::Event::DriverEnd,driver_id,kind as u64,HEAP,u64::from(optional),u64::from(ok));
         if let Some(began) = began {
@@ -1214,6 +1350,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     let len = piece_len(size).ok_or(Failed)?;
     let mut trace_scope = trace::Scope::with_flags(trace::Source::Precreate,len,Kind::Upload as u64);
     let priority = crate::perf_flags::heap_priority_growth();
+    let growth_diag = crate::perf_flags::heap_v31_growth_diag();
     let defer = priority || crate::perf_flags::heap_v30_predict();
     let _ = crate::perf_flags::heap_fast_exists();
     // Keep an independent optional gate until the reservation is completed.
@@ -1264,6 +1401,25 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     if optional_deferred(defer) { return Err(NoFit); }
     // No quiet-period delay. A demand arriving after this point can enter
     // the mandatory gate, but still only one mandatory create is allowed.
+    if priority {
+        // Capacity or the spare policy may have changed during the fresh
+        // RAM query. Never hold POOLS during the driver call.
+        let pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Reserve);
+        match pool.precreate_decision(len, false) {
+            PrecreateDecision::Fit => {
+                pre_count(PRE_FIT);
+                if growth_diag {
+                    V31_OPTIONAL_AVOIDED.fetch_add(1, Ordering::Relaxed);
+                }
+                trace_scope.success();
+                return Ok(());
+            }
+            PrecreateDecision::Refused => { pre_count(PRE_REFUSED); return Err(Failed); }
+            PrecreateDecision::Cap => { pre_count(PRE_CAP); return Err(NoFit); }
+            PrecreateDecision::Make => {}
+        }
+    }
+    if optional_deferred(priority) { return Err(NoFit); }
     let _in_flight = PendingMandatory::new(&OPTIONAL_IN_FLIGHT, priority);
     pre_count(PRE_ATTEMPT);
     let Some(heap) = make_heap_with_origin(device, Kind::Upload, true) else {
@@ -1281,7 +1437,13 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
             // Exclude our own reservation: this would replace it, not add
             // another empty heap. Recheck current spare policy and capacity.
             match pool.precreate_decision(len, false) {
-                PrecreateDecision::Fit => { pre_count(PRE_FIT); Ok(()) }
+                PrecreateDecision::Fit => {
+                    pre_count(PRE_FIT);
+                    if growth_diag {
+                        V31_OPTIONAL_REDUNDANT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }
                 PrecreateDecision::Refused => { pre_count(PRE_REFUSED); Err(Failed) }
                 PrecreateDecision::Cap => { pre_count(PRE_CAP); Err(NoFit) }
                 PrecreateDecision::Make => {
@@ -1547,6 +1709,87 @@ mod tests {
             assert_eq!(counter.load(Ordering::SeqCst), 2);
         }
         assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn v31_priority_failure_cannot_latch_during_reserved_capacity() {
+        let pool = Mutex::new(Pool::default());
+        let reserved = std::sync::Barrier::new(2);
+        let failed = std::sync::Barrier::new(2);
+        let released = std::sync::Barrier::new(2);
+        let (initial, during, after) = std::thread::scope(|scope| {
+            let optional = scope.spawn(|| {
+                let initial = {
+                    let mut pool = pool.lock().unwrap();
+                    let decision = pool.precreate_decision(MOST, false);
+                    pool.precreate_reserved = true;
+                    decision
+                };
+                reserved.wait();
+                failed.wait();
+                // Optional work aborts before CreateHeap or discards its
+                // result. The next actual mandatory failure may latch.
+                pool.lock().unwrap().precreate_reserved = false;
+                released.wait();
+                initial
+            });
+            let mandatory = scope.spawn(|| {
+                reserved.wait();
+                let during = {
+                    let mut pool = pool.lock().unwrap();
+                    (pool.priority_failure(), pool.refused, pool.precreate_decision(MOST, true))
+                };
+                failed.wait();
+                released.wait();
+                let mut pool = pool.lock().unwrap();
+                let after = (pool.priority_failure(), pool.priority_failure(),
+                    pool.precreate_decision(MOST, false));
+                (during, after)
+            });
+            let (during, after) = mandatory.join().unwrap();
+            (optional.join().unwrap(), during, after)
+        });
+        assert_eq!(initial, PrecreateDecision::Make);
+        assert_eq!(during, (PriorityFailure::Deferred, false, PrecreateDecision::Cap));
+        assert_eq!(after, (PriorityFailure::RefusedNow, PriorityFailure::AlreadyRefused,
+            PrecreateDecision::Refused));
+    }
+
+    #[test]
+    fn v31_driver_overlap_counts_only_concurrent_call_entries() {
+        let active = AtomicU32::new(0);
+        let peak = AtomicU32::new(0);
+        let overlap = [const { AtomicU64::new(0) }; 2];
+        let latency = [const { GrowthLatency::new() }; 2];
+        let optional_entered = std::sync::Barrier::new(2);
+        let mandatory_entered = std::sync::Barrier::new(2);
+        let concurrent = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _driver = DriverActivity::begin(&active, &peak, &overlap, &latency, true);
+                optional_entered.wait();
+                mandatory_entered.wait();
+            });
+            let mandatory = scope.spawn(|| {
+                optional_entered.wait();
+                let _driver = DriverActivity::begin(&active, &peak, &overlap, &latency, false);
+                let concurrent = active.load(Ordering::SeqCst);
+                mandatory_entered.wait();
+                concurrent
+            });
+            mandatory.join().unwrap()
+        });
+        assert_eq!(concurrent, 2);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(peak.load(Ordering::Relaxed), 2);
+        assert_eq!(overlap[0].load(Ordering::Relaxed), 1);
+        assert_eq!(overlap[1].load(Ordering::Relaxed), 0);
+        for stats in &latency {
+            assert_eq!(stats.count.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.buckets.iter().map(|n| n.load(Ordering::Relaxed)).sum::<u64>(), 1);
+        }
+        drop(DriverActivity::begin(&active, &peak, &overlap, &latency, false));
+        assert_eq!(overlap[0].load(Ordering::Relaxed), 1);
+        assert_eq!(latency[0].count.load(Ordering::Relaxed), 2);
     }
 
     #[test]
