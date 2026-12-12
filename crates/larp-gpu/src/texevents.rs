@@ -1119,6 +1119,29 @@ struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    trace_id: u64,
+    trace_source: u64,
+    // Only the never-written standby interval is timed here. Actual GPU
+    // ownership remains tied to the live resource and its existing users.
+    ready_ms: Option<u64>,
+}
+
+impl Arena {
+    fn new(buffer: ID3D12Resource, data: *mut u8, source: trace::Source) -> Self {
+        Self { buffer, data, used: 0, trace_id: trace::id(), trace_source: source as u64, ready_ms: None }
+    }
+
+    fn trace_install(&self, standby: bool) {
+        if self.trace_id != 0 {
+            trace::event(trace::Event::ArenaInstall,self.trace_id,ARENA,self.trace_source,u64::from(standby),0);
+        }
+    }
+
+    fn trace_remove(&self) {
+        if self.trace_id != 0 {
+            trace::event(trace::Event::ArenaRemove,self.trace_id,self.trace_source,0,0,0);
+        }
+    }
 }
 
 // SAFETY: the live, mapped D3D12 resource owns the mapping. Moving an arena
@@ -1200,6 +1223,66 @@ impl<T> Ahead<T> {
 }
 
 static AHEAD: Mutex<Ahead<Arena>> = Mutex::new(Ahead::new());
+use crate::heaps::{trace, reserve_v30};
+// Advisory only: never replace the authoritative slot state, retry deadline
+// or try_lock. Updated with AHEAD held, not on the hot producer fast path.
+static AHEAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static V30_AHEAD: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// Forecast-requested, redundant lock attempts avoided, proactive prepares,
+// proactive success, proactive failure/defer, ready reused, ready dropped,
+// completed standby byte-ms (never counts live time twice).
+
+fn update_ahead_hint(slot: &Ahead<Arena>) {
+    if crate::perf_flags::heap_v30_standby() {
+        AHEAD_ACTIVE.store(!matches!(slot.slot,AheadSlot::Idle), Relaxed);
+    }
+}
+
+fn standby_tracking() -> bool {
+    crate::perf_flags::heap_v30_diag() || crate::perf_flags::heap_v30_standby()
+}
+
+fn standby_ready(arena: &mut Arena) {
+    arena.trace_install(true);
+    if standby_tracking() { arena.ready_ms = Some(crate::heaps::reserve_now_ms()); }
+}
+
+fn standby_end(arena: &mut Arena, used: bool) {
+    if let Some(born) = arena.ready_ms.take() {
+        let age = crate::heaps::reserve_now_ms().saturating_sub(born);
+        V30_AHEAD[if used {5} else {6}].fetch_add(1,Relaxed);
+        V30_AHEAD[7].fetch_add(ARENA.saturating_mul(age),Relaxed);
+    }
+}
+
+fn v30_refill(q: &Queue, legacy: bool) -> bool {
+    if !crate::perf_flags::heap_v30_standby() && !crate::perf_flags::heap_v30_predict() { return legacy; }
+    let remaining = q.arena.as_ref().map_or(0, |a| ARENA.saturating_sub(a.used));
+    let forecast = reserve_v30::forecast(crate::heaps::reserve_now_ms(),remaining) == Some(true);
+    if forecast {
+        crate::heaps::note_predicted_demand();
+        if !legacy && crate::perf_flags::heap_v30_standby() {
+            V30_AHEAD[0].fetch_add(1,Relaxed);
+        }
+    }
+    legacy || (forecast && crate::perf_flags::heap_v30_standby())
+}
+
+// Only the existing single worker may prepare a further backing heap. The
+// mapped standby is published first, so this never delays its availability.
+// The heap allocator still requires a genuine NoFit, RAM and spare cap.
+fn v30_prepare_after_ready() {
+    if !crate::perf_flags::heap_v30_predict() || !crate::perf_flags::heap_v28_precreate()
+        || reserve_v30::forecast(crate::heaps::reserve_now_ms(),ARENA) != Some(true)
+        || !ahead_ram_ok()
+    { return; }
+    if !AHEAD.try_lock().is_ok_and(|s| matches!(s.slot,AheadSlot::Ready(_))) { return; }
+    crate::heaps::note_predicted_demand();
+    let Some(host) = crate::host::host() else { return; };
+    V30_AHEAD[2].fetch_add(1,Relaxed);
+    let result = host.prepare_upload_heap_ahead(ARENA);
+    V30_AHEAD[if result.is_ok() {3} else {4}].fetch_add(1,Relaxed);
+}
 static AHEAD_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 // Cumulative: standby hits, inline misses, created, failed, pressure drops.
 static AHEAD_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -1244,15 +1327,18 @@ fn ahead_worker() {
         };
         if create {
             arena_diag::request(arena_diag::Kind::Ahead, ARENA);
+            let mut trace_scope = trace::Scope::new(trace::Source::TexAhead,ARENA);
             if crate::perf_flags::heap_v28() {
                 let result = make_ahead_v28();
                 let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
-                    Ok(arena) => {
+                    Ok(mut arena) => {
+                        standby_ready(&mut arena);
                         arena_diag::ahead_ready();
                         AHEAD_COUNTS[2].fetch_add(1, Relaxed);
                         AHEAD_RECOVERING.store(false, Relaxed);
                         slot.complete(Some(arena), Instant::now());
+                        trace_scope.success();
                     }
                     Err(failure) => {
                         AHEAD_COUNTS[3].fetch_add(1, Relaxed);
@@ -1262,6 +1348,10 @@ fn ahead_worker() {
                         slot.complete_with_retry(None, Instant::now(), ahead_retry(failure));
                     }
                 }
+                update_ahead_hint(&slot);
+                let ready = matches!(slot.slot,AheadSlot::Ready(_));
+                drop(slot);
+                if ready { v30_prepare_after_ready(); }
             } else {
                 // Optional work fails closed on unknown/low available RAM.
                 // Driver allocation and mapping are entirely outside QUEUE/AHEAD.
@@ -1271,7 +1361,7 @@ fn ahead_worker() {
                     let made = crate::host::host().and_then(|host| {
                         let (buffer, data) = host.upload_buffer_ahead(ARENA)?;
                         crate::host::name(&buffer, || "texture events' standby upload memory".into());
-                        Some(Arena { buffer, data, used: 0 })
+                        Some(Arena::new(buffer,data,trace::Source::TexAhead))
                     });
                     attempt.finish(made.is_some());
                     made
@@ -1279,16 +1369,22 @@ fn ahead_worker() {
                     None
                 };
                 // RAM can change during the driver call. Drop outside both locks.
-                let made = if made.is_some() && !ahead_ram_ok() {
+                let mut made = if made.is_some() && !ahead_ram_ok() {
                     arena_diag::ahead_pressure_drop();
                     None
                 } else { made };
-                if made.is_some() { arena_diag::ahead_ready(); }
+                if let Some(arena) = &mut made { arena_diag::ahead_ready(); standby_ready(arena); trace_scope.success(); }
                 AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
-                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).complete(made, Instant::now());
+                let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+                slot.complete(made, Instant::now());
+                update_ahead_hint(&slot);
             }
         } else if ready && !ahead_ram_ok() {
-            let spare = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).discard(Instant::now());
+            let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spare = slot.discard(Instant::now());
+            if let Some(arena) = &mut spare { standby_end(arena,false); arena.trace_remove(); }
+            update_ahead_hint(&slot);
+            drop(slot);
             if spare.is_some() {
                 arena_diag::ahead_pressure_drop();
                 AHEAD_COUNTS[4].fetch_add(1, Relaxed);
@@ -1389,11 +1485,17 @@ fn make_ahead_v28() -> Result<Arena, AheadFailure> {
         },
     )?;
     crate::host::name(&buffer, || "texture events' standby upload memory".into());
-    Ok(Arena { buffer, data, used: 0 })
+    Ok(Arena::new(buffer,data,trace::Source::TexAhead))
 }
 
 pub(crate) fn report_upload_ahead() {
     arena_diag::report();
+    if crate::perf_flags::heap_v30_standby() || crate::perf_flags::heap_v30_predict() || crate::perf_flags::heap_v30_diag() {
+        let [forecast_requests,skipped,proactive_attempts,proactive_ok,proactive_deferred,standby_used,standby_dropped,standby_byte_ms] =
+            V30_AHEAD.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(forecast_requests,skipped,proactive_attempts,proactive_ok,proactive_deferred,
+            standby_used,standby_dropped,standby_byte_ms,"heap V3 standby cumulative");
+    }
     if crate::perf_flags::heap_v27() {
         tracing::info!(
             hits = AHEAD_COUNTS[0].load(Relaxed),
@@ -1431,10 +1533,17 @@ fn request_ahead() {
     if AHEAD_THREAD.get().is_some_and(Option::is_none) {
         return;
     }
+    if crate::perf_flags::heap_v30_standby() && AHEAD_ACTIVE.load(Relaxed) {
+        // Ready/creating/requested; original authoritative slot would
+        // reject this request anyway. Never suppress Idle/recovery.
+        if crate::perf_flags::heap_v30_diag() { V30_AHEAD[1].fetch_add(1,Relaxed); }
+        return;
+    }
     let requested = AHEAD.try_lock().is_ok_and(|mut slot| {
         if !slot.request(Instant::now()) {
             return false;
         }
+        update_ahead_hint(&slot);
         if crate::perf_flags::heap_v28() && AHEAD_RECOVERING.swap(false, Relaxed) {
             AHEAD_V28_COUNTS[2].fetch_add(1, Relaxed);
         }
@@ -1647,6 +1756,7 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    let mut trace_scope = trace::Scope::new(match &want {Want::Arena=>trace::Source::TexArena,Want::Own(_)=>trace::Source::TexOwn},want.diag_bytes());
     let attempt = arena_diag::begin(want.diag_kind(), want.diag_bytes());
     let _diag = crate::stream_diag::Scope::new("texevents.upload_allocate");
     let host = crate::host::host()?;
@@ -1658,10 +1768,11 @@ fn make_upload(want: Want) -> Option<Made> {
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena::new(buffer,data,trace::Source::TexArena))
         }
     };
     attempt.finish(true);
+    trace_scope.success();
     Some(made)
 }
 
@@ -1682,7 +1793,11 @@ impl Queue {
         let len = len.next_multiple_of(PLACEMENT);
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                Some(Made::Arena(a)) => {
+                    // A standby was already published under AHEAD.
+                    if a.trace_source != trace::Source::TexAhead as u64 { a.trace_install(false); }
+                    self.arena.replace(a).map(|old| {old.trace_remove(); Made::Arena(old)})
+                }
                 _ => return Err(Want::Arena),
             }
         } else {
@@ -1691,6 +1806,12 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        if a.trace_id != 0 {
+            trace::event(trace::Event::ArenaCut,a.trace_id,at,len,trace::current_id(),a.trace_source);
+        }
+        if crate::perf_flags::heap_v30_predict() || crate::perf_flags::heap_v30_standby() {
+            reserve_v30::observe_cut(crate::heaps::reserve_now_ms(),len);
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -1708,6 +1829,8 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    let mut trace_scope = trace::Scope::new(trace::Source::TextureLogical,len);
+    let then = |q: &mut Queue, cut: Cut| { trace_scope.success(); then(q,cut) };
     let _ = crate::perf_flags::heap_arena_diag();
     if len <= OWN_UPLOAD && crate::perf_flags::heap_v27() {
         return upload_then_ahead(len, may, then);
@@ -1782,10 +1905,12 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
         // The worker never takes QUEUE; try_lock cannot stall this caller.
         let cut = cut.or_else(|| {
             let mut slot = AHEAD.try_lock().ok()?;
-            let arena = slot.take()?;
+            let mut arena = slot.take()?;
+            standby_end(&mut arena,true);
             // Consuming a fresh standby guarantees the next refill request,
             // even if the worker's pressure check races with this cut.
             let requested = slot.request(Instant::now());
+            update_ahead_hint(&slot);
             debug_assert!(requested);
             drop(slot);
             debug_assert_eq!(arena.used, 0);
@@ -1797,8 +1922,8 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
             if hit { arena_diag::installed(arena_diag::Kind::Ahead); }
             arena_diag::payload(if hit { arena_diag::Kind::Ahead } else { arena_diag::Kind::Arena }, len);
             if growth.is_some() { arena_diag::recheck_reuse(hit); }
-            let refill = q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT)
-                || (v28 && AHEAD_RECOVERING.load(Relaxed));
+            let refill = v30_refill(q,q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT)
+                || (v28 && AHEAD_RECOVERING.load(Relaxed)));
             // The piece is already reserved. Wake the next producer before
             // executing the callback; it will recheck under QUEUE.
             drop(growth.take());
@@ -1843,7 +1968,7 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
     // A successful mandatory allocation has just demonstrated capacity.
     // Try the standby even below the usual refill threshold, without
     // bypassing either cooldown or the single-slot admission rule.
-    let refill = v28 || q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT);
+    let refill = v30_refill(q,v28 || q.arena.as_ref().is_some_and(|a| a.used >= AHEAD_REFILL_AT));
     // Publish the arena/cut before releasing the gate, but never hold it
     // while calling the callback, destroying the old arena or refilling.
     drop(growth.take());

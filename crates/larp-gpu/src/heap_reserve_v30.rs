@@ -52,10 +52,11 @@ pub(crate) struct AdaptiveInput {
 
 /// The second empty heap is optional. Unknown/low RAM always restores one.
 /// Re-enter the two-heap state only above the higher recovery threshold.
-/// Recent proven use or actual forecast demand is required to keep it.
+/// Recent proven use or forecast demand is required to enter the state.
+/// Once established, do not cold-trim just because a burst ended.
 pub(crate) fn reserve_limit(input: AdaptiveInput) -> usize {
     let Some(ram) = input.available_ram else { return 1 };
-    if !input.recently_reused && !input.predicted_demand {
+    if input.previous_limit < EMPTY_CAP && !input.recently_reused && !input.predicted_demand {
         return 1;
     }
     let floor = if input.previous_limit >= EMPTY_CAP { RAM_FLOOR } else { RAM_RECOVER };
@@ -364,6 +365,7 @@ mod tests {
         assert_eq!(reserve_limit(AdaptiveInput { available_ram: Some(RAM_FLOOR - 1), previous_limit: 2, ..input }), 1);
         assert_eq!(reserve_limit(AdaptiveInput { available_ram: None, previous_limit: 2, ..input }), 1);
         assert_eq!(reserve_limit(AdaptiveInput { recently_reused: false, ..input }), 1);
+        assert_eq!(reserve_limit(AdaptiveInput { recently_reused: false, previous_limit: 2, ..input }), 2);
         assert_eq!(reserve_limit(AdaptiveInput { recently_reused: false, predicted_demand: true, ..input }), 2);
         let obs = Observations::new();
         assert!(!obs.recently_reused(0));

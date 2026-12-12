@@ -187,7 +187,9 @@ pub(crate) fn id() -> u64 {
     if matches!(RECORDER.get(), Some(Some(_))) { NEXT_ID.fetch_add(1, Ordering::Relaxed) } else { 0 }
 }
 #[inline]
-pub(crate) fn current_id() -> u64 { CONTEXT.try_with(|c| c.get().0).unwrap_or(0) }
+pub(crate) fn current_id() -> u64 {
+    if matches!(RECORDER.get(), Some(Some(_))) { CONTEXT.try_with(|c| c.get().0).unwrap_or(0) } else { 0 }
+}
 #[inline]
 pub(crate) fn source() -> u64 { CONTEXT.try_with(|c| c.get().1).unwrap_or(0) }
 #[inline]
@@ -198,6 +200,7 @@ struct SourceStats {
     requests: AtomicU64, bytes: AtomicU64, success: AtomicU64, failed: AtomicU64,
     ns: AtomicU64, max_ns: AtomicU64, histogram: [AtomicU64; 24],
     misses: AtomicU64, growth: AtomicU64, wait_ns: AtomicU64,
+    cycle_samples: AtomicU64, cycles: AtomicU64,
 }
 impl SourceStats {
     const fn new() -> Self { Self {
@@ -205,6 +208,7 @@ impl SourceStats {
         failed: AtomicU64::new(0), ns: AtomicU64::new(0), max_ns: AtomicU64::new(0),
         histogram: [const { AtomicU64::new(0) }; 24], misses: AtomicU64::new(0),
         growth: AtomicU64::new(0), wait_ns: AtomicU64::new(0),
+        cycle_samples: AtomicU64::new(0), cycles: AtomicU64::new(0),
     } }
     fn end(&self, elapsed: u64, ok: bool) {
         (if ok { &self.success } else { &self.failed }).fetch_add(1, Ordering::Relaxed);
@@ -217,10 +221,19 @@ impl SourceStats {
 }
 static STATS: [SourceStats; 11] = [const { SourceStats::new() }; 11];
 
+fn cycles() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut count=0u64;
+    // SAFETY: pseudo-handle for current thread, writable output.
+    (unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut count) } != 0).then_some(count)
+}
+
 // A physical child keeps the outer logical source as attribution, but has its
 // own ID, raw byte demand and latency. Each scope's total is inclusive.
 pub(crate) struct Scope {
     previous: Option<(u64,u64)>, source: u64, id: u64, start: Option<Instant>, success: bool,
+    cycle_start: Option<u64>,
 }
 impl Scope {
     #[inline]
@@ -230,7 +243,7 @@ impl Scope {
     pub(crate) fn with_flags(source: Source, bytes: u64, flags: u64) -> Self {
         let diag = crate::perf_flags::heap_v30_diag();
         let trace = crate::perf_flags::heap_v30_trace();
-        if !diag && !trace { return Self { previous:None,source:0,id:0,start:None,success:false }; }
+        if !diag && !trace { return Self { previous:None,source:0,id:0,start:None,success:false,cycle_start:None }; }
         if trace { init(); }
         let source = source as u64;
         let prev = CONTEXT.try_with(|c| c.get()).unwrap_or((0,0));
@@ -238,12 +251,13 @@ impl Scope {
         // Keep specific caller attribution through the backing physical layer.
         let attribution = if source == Source::Physical as u64 && prev.1 != 0 { prev.1 } else { source };
         let previous = CONTEXT.try_with(|c| c.replace((id,attribution))).ok();
-        if diag {
-            STATS[source as usize].requests.fetch_add(1, Ordering::Relaxed);
+        let cycle_start = if diag {
+            let n = STATS[source as usize].requests.fetch_add(1, Ordering::Relaxed);
             STATS[source as usize].bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
+            if n & 511 == 0 { cycles() } else { None }
+        } else { None };
         event(Event::DemandStart,id,bytes,source,prev.0,flags);
-        Self { previous,source,id,start:diag.then(Instant::now),success:false }
+        Self { previous,source,id,start:diag.then(Instant::now),success:false,cycle_start }
     }
     pub(crate) fn success(&mut self) {
         self.success = true;
@@ -253,6 +267,13 @@ impl Scope {
     fn finish(&mut self) {
         if self.source == 0 { return; }
         if let Some(start) = self.start.take() { STATS[self.source as usize].end(ns(start.elapsed()),self.success); }
+        if let Some(start) = self.cycle_start.take() {
+            if let Some(delta) = cycles().and_then(|end| end.checked_sub(start)).filter(|n| *n != 0) {
+                let stats = &STATS[self.source as usize];
+                stats.cycle_samples.fetch_add(1,Ordering::Relaxed);
+                stats.cycles.fetch_add(delta,Ordering::Relaxed);
+            }
+        }
         event(Event::DemandEnd,self.id,u64::from(self.success),self.source,0,0);
         if let Some(previous) = self.previous.take() { let _ = CONTEXT.try_with(|c| c.set(previous)); }
         self.source = 0;
@@ -299,6 +320,7 @@ pub(super) fn report() {
                 p999_us_upper=percentile(&hist,999,1000),
                 misses=s.misses.load(Ordering::Relaxed),growth,
                 growth_wait_ns=s.wait_ns.load(Ordering::Relaxed),
+                cycle_samples=s.cycle_samples.load(Ordering::Relaxed), inclusive_cycles=s.cycles.load(Ordering::Relaxed),
                 "heap V3 source latency cumulative");
         }
     }

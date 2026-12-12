@@ -96,11 +96,34 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    empty_since_ms: Option<u64>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
         self.free.empty(HEAP)
+    }
+
+    fn note_reuse(&mut self, kind: Kind) {
+        if kind == Kind::Upload {
+            if let Some(born) = self.empty_since_ms.take() {
+                reserve_v30::reserve_reused(reserve_now_ms(), born, HEAP, 0, 0);
+            }
+        }
+    }
+
+    fn note_empty(&mut self, kind: usize) {
+        if kind == Kind::Upload as usize && reserve_tracking() && self.empty() {
+            self.empty_since_ms = Some(reserve_now_ms());
+        }
+    }
+
+    fn note_trim(&self, kind: usize) {
+        if kind == Kind::Upload as usize {
+            if let Some(born) = self.empty_since_ms {
+                reserve_v30::reserve_trimmed(reserve_now_ms(), born, HEAP);
+            }
+        }
     }
 }
 
@@ -264,6 +287,32 @@ fn fullest_fit_legacy<'a, const COUNT: bool>(
 mod search_diag;
 #[path = "heap_pool_lock.rs"]
 mod pool_lock;
+#[path = "heap_trace.rs"]
+pub(crate) mod trace;
+#[path = "heap_reserve_v30.rs"]
+pub(crate) mod reserve_v30;
+
+pub(crate) fn reserve_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn reserve_tracking() -> bool {
+    crate::perf_flags::heap_v30_adaptive() || crate::perf_flags::heap_v30_diag()
+}
+
+// Only evidence from the existing standby worker/texture arena consumption.
+// The flag is initialized outside the pool lock.
+static PREDICTED_DEMAND_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_predicted_demand() {
+    PREDICTED_DEMAND_MS.store(reserve_now_ms().saturating_add(1), Ordering::Relaxed);
+}
+
+fn predicted_demand(now: u64) -> bool {
+    let stamp = PREDICTED_DEMAND_MS.load(Ordering::Relaxed);
+    stamp != 0 && now.saturating_sub(stamp - 1) <= 2000
+}
 
 #[derive(Default)]
 struct Pool {
@@ -430,6 +479,8 @@ fn pre_count(index: usize) {
 pub(crate) fn report_upload_growth() {
     search_diag::report();
     pool_lock::report();
+    trace::report();
+    if reserve_tracking() { reserve_v30::report(); }
     if crate::perf_flags::heap_arena_diag() {
         tracing::info!(live_placed_bytes = UPLOAD_LIVE.load(Ordering::Relaxed),
             peak_placed_bytes = UPLOAD_PEAK.load(Ordering::Relaxed), "heap upload piece capacity cumulative");
@@ -508,6 +559,7 @@ fn singleflight<'a, T>(
             let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             stats.wait_us.fetch_add(us, Ordering::Relaxed);
             stats.max_wait_us.fetch_max(us, Ordering::Relaxed);
+            trace::wait(us.saturating_mul(1000));
             if tracking {
                 // SAFETY: current thread identifier.
                 let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -676,7 +728,8 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
         Probe::Miss => {}
     }
     if kind == Kind::Upload && crate::perf_flags::heap_v28() {
-        let _pending = PendingMandatory::new(&MANDATORY_PENDING, crate::perf_flags::heap_priority_growth());
+        let _pending = PendingMandatory::new(&MANDATORY_PENDING, crate::perf_flags::heap_priority_growth()
+            || crate::perf_flags::heap_v30_predict());
         match singleflight(
             &UPLOAD_GROWTH,
             &UPLOAD_GROWTH_STATS,
@@ -737,15 +790,21 @@ fn probe_piece_inner(kind: Kind, len: u64, allow_sample: bool) -> Probe<(ID3D12H
     });
     // The real search is authoritative and runs exactly once under the lock.
     let fullest = choose_piece(&pool, len, fast_fit);
+    let outcome = if fullest.is_some() { 1 } else if pool.refused { 2 } else { 0 };
+    let (heap_id, offset) = fullest.map_or((0,0), |(_, i, at, _)| (trace::heap_id(kind as usize,i),at));
+    trace::event(trace::Event::Probe,kind as u64,len,outcome,heap_id,offset);
     let result = if let Some((_, i, at, n)) = fullest
         && let Some(h) = pool.heaps[i].as_mut()
     {
+        h.note_reuse(kind);
         h.free.take(at, n, len);
+        trace::event(trace::Event::Alloc,heap_id,at,len,trace::current_id(),0);
         upload_taken(kind, len);
         Probe::Fit((h.heap.clone(), i, at))
     } else if pool.refused {
         Probe::Refused
     } else {
+        trace::miss();
         Probe::Miss
     };
     drop(pool);
@@ -773,11 +832,15 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
             if let Some((_, i, at, n)) = choice
                 && let Some(h) = pool.heaps[i].as_mut()
             {
+                h.note_reuse(kind);
                 h.free.take(at, n, len);
+                trace::event(trace::Event::Alloc,trace::heap_id(kind as usize,i),at,len,trace::current_id(),0);
                 upload_taken(kind, len);
                 (Some((h.heap.clone(), i, at)), true, false)
             } else if let Some(heap) = created.take() {
-                let number = pool.install(Heap { heap: heap.clone(), free: Free::first_taken(HEAP, len) });
+                let number = pool.install(Heap { heap: heap.clone(), free: Free::first_taken(HEAP, len), empty_since_ms: None });
+                trace::event(trace::Event::HeapInstall,trace::heap_id(kind as usize,number),HEAP,kind as u64,0,0);
+                trace::event(trace::Event::Alloc,trace::heap_id(kind as usize,number),0,len,trace::current_id(),1);
                 upload_taken(kind, len);
                 (Some((heap, number, 0)), false, false)
             } else if OPTIONAL_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
@@ -788,6 +851,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
             } else {
                 let warn = !pool.refused;
                 pool.refused = true;
+                if warn { trace::event(trace::Event::Refused,kind as u64,0,0,0,0); }
                 (None, false, warn)
             }
         };
@@ -814,6 +878,7 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
             let mut pool = measured_pool(kind as usize, pool_lock::Op::Install);
             let warn = !pool.refused;
             pool.refused = true;
+            if warn { trace::event(trace::Event::Refused,kind as u64,0,0,0,0); }
             warn
         };
         if warn {
@@ -824,10 +889,13 @@ fn create_heap_piece(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        empty_since_ms: None,
     };
     let number = {
         let mut pool = measured_pool(kind as usize, pool_lock::Op::Install);
         let number = pool.install(made);
+        trace::event(trace::Event::HeapInstall,trace::heap_id(kind as usize,number),HEAP,kind as u64,0,0);
+        trace::event(trace::Event::Alloc,trace::heap_id(kind as usize,number),0,len,trace::current_id(),1);
         upload_taken(kind, len);
         number
     };
@@ -866,10 +934,20 @@ fn make_heap_with_origin(device: &ID3D12Device, kind: Kind, optional: bool) -> O
         let _origin = crate::perf_flags::heap_lock_diag().then(|| crate::stream_diag::Scope::new(
             if optional { "heaps.create_optional" } else { "heaps.create_mandatory" }
         ));
-        let began = (crate::perf_flags::heap_search_diag() || crate::perf_flags::heap_lock_diag()).then(std::time::Instant::now);
+        let forecast = kind == Kind::Upload && (crate::perf_flags::heap_v30_predict() || crate::perf_flags::heap_v30_standby());
+        let began = (crate::perf_flags::heap_search_diag() || crate::perf_flags::heap_lock_diag() || forecast).then(std::time::Instant::now);
+        let driver_id = trace::id();
+        trace::growth();
+        trace::event(trace::Event::DriverBegin,driver_id,kind as u64,HEAP,u64::from(optional),0);
         let result = unsafe { device.CreateHeap(&desc, &mut heap) };
+        let ok = result.is_ok() && heap.is_some();
+        trace::event(trace::Event::DriverEnd,driver_id,kind as u64,HEAP,u64::from(optional),u64::from(ok));
         if let Some(began) = began {
-            search_diag::driver_create(kind, optional, search_diag::ns(began.elapsed()), result.is_ok() && heap.is_some());
+            let elapsed = began.elapsed();
+            search_diag::driver_create(kind, optional, search_diag::ns(elapsed), ok);
+            if forecast && ok {
+                reserve_v30::observe_create(reserve_now_ms(),elapsed.as_millis().min(u128::from(u64::MAX)) as u64);
+            }
         }
         result
     };
@@ -901,6 +979,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let mut pool = measured_pool(kind, pool_lock::Op::Return);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        trace::event(trace::Event::Free,trace::heap_id(kind,heap),at,len,0,0);
+        h.note_empty(kind);
         if kind == Kind::Upload as usize && crate::perf_flags::heap_arena_diag() {
             UPLOAD_LIVE.fetch_sub(len, Ordering::Relaxed);
         }
@@ -908,7 +988,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let other_empty = || pool.heaps.iter().enumerate()
             .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).take(limit).count();
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() >= limit {
-            pool.heaps[heap].take()
+            let removed = pool.heaps[heap].take();
+            if let Some(h) = &removed { h.note_trim(kind); }
+            trace::event(trace::Event::HeapRemove,trace::heap_id(kind,heap),kind as u64,0,0,0);
+            removed
         } else {
             None
         }
@@ -929,15 +1012,33 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 fn trim_upload_spares() {
     if !crate::perf_flags::heap_v27() { return; }
     let available = crate::host::available_physical_ram();
-    let keep_extra = extra_upload_spare(available);
-    let (released, changed, kept_empty) = {
+    trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
+    let adaptive = crate::perf_flags::heap_v30_adaptive();
+    let now = if adaptive { reserve_now_ms() } else { 0 };
+    let (released, changed, kept_empty, keep_extra) = {
         let mut pool = pool_lock::lock(Kind::Upload as usize, pool_lock::Op::Trim);
+        let keep_extra = if adaptive {
+            reserve_v30::reserve_limit(reserve_v30::AdaptiveInput {
+                available_ram: available, previous_limit: if pool.keep_extra_empty {2} else {1},
+                recently_reused: reserve_v30::recently_reused(now), predicted_demand: predicted_demand(now),
+            }) == 2
+        } else { extra_upload_spare(available) };
         let changed = pool.keep_extra_empty != keep_extra;
         pool.keep_extra_empty = keep_extra;
         let limit = retained_empty_limit(empty_limit(Kind::Upload as usize, keep_extra, false), pool.precreate_reserved);
-        let released = trim_spares(&mut pool.heaps, limit, Heap::empty);
+        let mut released = Vec::new();
+        let mut retained = 0;
+        for (i, slot) in pool.heaps.iter_mut().enumerate() {
+            if !slot.as_ref().is_some_and(Heap::empty) { continue; }
+            if retained < limit { retained += 1; continue; }
+            if let Some(h) = slot.take() {
+                h.note_trim(Kind::Upload as usize);
+                trace::event(trace::Event::HeapRemove,trace::heap_id(Kind::Upload as usize,i),Kind::Upload as u64,0,0,0);
+                released.push(h);
+            }
+        }
         let kept_empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
-        (released, changed, kept_empty)
+        (released, changed, kept_empty, keep_extra)
     };
     if changed || kept_empty > 1 || !released.is_empty() {
         tracing::info!(
@@ -967,10 +1068,11 @@ pub(crate) fn trim_empty() {
     let released: Vec<Heap> = {
         let mut pool = pool_lock::lock(Kind::Card as usize, pool_lock::Op::Trim);
         let mut out = Vec::new();
-        for slot in &mut pool.heaps {
+        for (i, slot) in pool.heaps.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(Heap::empty)
                 && let Some(h) = slot.take()
             {
+                trace::event(trace::Event::HeapRemove,trace::heap_id(Kind::Card as usize,i),Kind::Card as u64,0,0,0);
                 out.push(h);
             }
         }
@@ -1104,7 +1206,9 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         return Err(Failed);
     }
     let len = piece_len(size).ok_or(Failed)?;
+    let mut trace_scope = trace::Scope::with_flags(trace::Source::Precreate,len,Kind::Upload as u64);
     let priority = crate::perf_flags::heap_priority_growth();
+    let defer = priority || crate::perf_flags::heap_v30_predict();
     let _ = crate::perf_flags::heap_fast_exists();
     // Keep an independent optional gate until the reservation is completed.
     let _optional = if priority {
@@ -1114,21 +1218,23 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         };
         Some(guard)
     } else { None };
-    if optional_deferred(priority) { return Err(NoFit); }
+    if optional_deferred(defer) { return Err(NoFit); }
     let Some(raw_gate) = try_precreate_gate(&UPLOAD_GROWTH) else {
         pre_count(PRE_BUSY);
         return Err(NoFit);
     };
     let mut gate = Some(GrowthGuard::new(raw_gate, crate::perf_flags::heap_lock_diag(), true, None));
-    if optional_deferred(priority) { return Err(NoFit); }
-    if !priority_ram_ok(crate::host::available_physical_ram(), true, priority) {
+    if optional_deferred(defer) { return Err(NoFit); }
+    let available = crate::host::available_physical_ram();
+    trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
+    if !priority_ram_ok(available, true, priority) {
         pre_count(PRE_PRESSURE);
         return Err(Failed);
     }
     {
         let mut pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Reserve);
         match pool.precreate_decision(len, pool.precreate_reserved) {
-            PrecreateDecision::Fit => { pre_count(PRE_FIT); return Ok(()); }
+            PrecreateDecision::Fit => { pre_count(PRE_FIT); trace_scope.success(); return Ok(()); }
             PrecreateDecision::Refused => { pre_count(PRE_REFUSED); return Err(Failed); }
             PrecreateDecision::Cap => { pre_count(PRE_CAP); return Err(NoFit); }
             PrecreateDecision::Make => pool.precreate_reserved = true,
@@ -1140,11 +1246,13 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
     // The table lock may have been contended; sample again just before
     // entering the driver, without holding POOLS.
     if priority { drop(gate.take()); }
-    if !priority_ram_ok(crate::host::available_physical_ram(), true, priority) {
+    let available = crate::host::available_physical_ram();
+    trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
+    if !priority_ram_ok(available, true, priority) {
         pre_count(PRE_PRESSURE);
         return Err(Failed);
     }
-    if optional_deferred(priority) { return Err(NoFit); }
+    if optional_deferred(defer) { return Err(NoFit); }
     // No quiet-period delay. A demand arriving after this point can enter
     // the mandatory gate, but still only one mandatory create is allowed.
     let _in_flight = PendingMandatory::new(&OPTIONAL_IN_FLIGHT, priority);
@@ -1154,6 +1262,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         return Err(Failed);
     };
     let available = crate::host::available_physical_ram();
+    trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
     let result = {
         let mut pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Install);
         if !priority_ram_ok(available, false, priority) {
@@ -1167,9 +1276,12 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
                 PrecreateDecision::Refused => { pre_count(PRE_REFUSED); Err(Failed) }
                 PrecreateDecision::Cap => { pre_count(PRE_CAP); Err(NoFit) }
                 PrecreateDecision::Make => {
-                    pool.install(Heap { heap, free: Free::first_taken(HEAP, 0) });
+                    let number = pool.install(Heap { heap, free: Free::first_taken(HEAP, 0),
+                        empty_since_ms: reserve_tracking().then(reserve_now_ms) });
+                    trace::event(trace::Event::HeapInstall,trace::heap_id(Kind::Upload as usize,number),HEAP,Kind::Upload as u64,1,0);
                     reservation.complete(&mut pool);
                     pre_count(PRE_INSTALLED);
+                    trace_scope.success();
                     return Ok(());
                 }
             }
@@ -1183,6 +1295,7 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
         drop(heap);
     }
     // Reservation drops before the remaining gate(s), after driver release.
+    if result.is_ok() { trace_scope.success(); }
     result
 }
 
@@ -1198,12 +1311,13 @@ pub(crate) fn upload_existing_v28(
         return Err(UploadAheadError::Failed);
     }
     let len = piece_len(size).ok_or(UploadAheadError::Failed)?;
+    let mut trace_scope = trace::Scope::with_flags(trace::Source::Physical,len,Kind::Upload as u64);
     let piece = match probe_piece(Kind::Upload, len) {
         Probe::Fit(piece) => piece,
         Probe::Miss => return Err(UploadAheadError::NoFit),
         Probe::Refused => return Err(UploadAheadError::Failed),
     };
-    place_piece(
+    let result = place_piece(
         device,
         Kind::Upload,
         pool,
@@ -1213,7 +1327,9 @@ pub(crate) fn upload_existing_v28(
         false,
         len,
         piece,
-    ).ok_or(UploadAheadError::Failed)
+    ).ok_or(UploadAheadError::Failed);
+    if result.is_ok() { trace_scope.success(); }
+    result
 }
 
 #[track_caller]
@@ -1227,8 +1343,11 @@ fn buffer_with_growth(
     grow: bool,
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
+    let mut trace_scope = trace::Scope::with_flags(trace::Source::Physical,len,kind as u64 | (u64::from(grow)<<8));
     let piece = take_with_growth(device, kind, len, grow)?;
-    place_piece(device, kind, pool, size, state, flags, grow, len, piece)
+    let result = place_piece(device, kind, pool, size, state, flags, grow, len, piece);
+    if result.is_some() { trace_scope.success(); }
+    result
 }
 
 #[track_caller]
@@ -1350,8 +1469,10 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
+    let mut trace_scope = trace::Scope::with_flags(trace::Source::Tiles,len,kind as u64 | (1<<8));
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
+    trace_scope.success();
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
