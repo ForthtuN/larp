@@ -65,6 +65,10 @@ jobs:
       LARP_HEAP_V30_DIAG: '1'
       # Unit tests never open a game trace; recorder primitives are tested directly.
       LARP_HEAP_V30_TRACE: '0'
+      LARP_HEAP_V31_TRACE: '0'
+      LARP_HEAP_V31_DIAG: '0'
+      LARP_HEAP_V31_GROWTH_DIAG: '0'
+      LARP_HEAP_V31_PLACEMENT_DIAG: '0'
       LARP_FRAME_TIMES: '1'
       LARP_TEXHEAP_COMPACT: '1'
       LARP_TEXHEAP_CACHE_TRIM: '1'
@@ -172,6 +176,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib perf_flags::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Priority growth alone, with V3.1 diagnostics
+        env:
+          LARP_HEAP_SPLIT_POOLS: '0'
+          LARP_HEAP_PRIORITY_GROWTH: '1'
+          LARP_HEAP_V31_GROWTH_DIAG: '1'
+          LARP_HEAP_V31_PLACEMENT_DIAG: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib texheap::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib perf_flags::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: V3.1 diagnostic cost (release, fresh processes, trace disabled)
+        if: github.ref_name == 'work/heap-v31'
+        shell: pwsh
+        run: |
+          $env:LARP_HEAP_V30_TRACE = '0'
+          $env:LARP_HEAP_V31_TRACE = '0'
+          foreach ($mode in @('off','legacy','v31','v31','legacy','off')) {
+            $env:LARP_HEAP_V30_DIAG = if ($mode -eq 'off') { '0' } else { '1' }
+            $env:LARP_HEAP_V31_DIAG = if ($mode -eq 'v31') { '1' } else { '0' }
+            Write-Host "diagnostic mode: $mode"
+            cargo test --locked --release -p larp-gpu --lib heap_v31_scope_overhead -- --ignored --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: V3.1 diagnostic and recorder flag selection
+        if: github.ref_name == 'work/heap-v31'
+        env:
+          LARP_HEAP_V31_TRACE: '1'
+          LARP_HEAP_V31_DIAG: '1'
+          LARP_HEAP_V31_GROWTH_DIAG: '1'
+          LARP_HEAP_V31_PLACEMENT_DIAG: '1'
+        run: cargo test --locked -p larp-gpu --lib corrected_heap_runtime_selection_matches_environment
       - name: V3 feature isolation (each disabled separately)
         shell: pwsh
         run: |

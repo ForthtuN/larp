@@ -231,6 +231,13 @@ heap_v30_flag!(heap_v30_standby, "LARP_HEAP_V30_STANDBY", "Heap V3 adaptive stan
 heap_v30_flag!(heap_v30_diag, "LARP_HEAP_V30_DIAG", "Heap V3 source latency diagnostics", false);
 heap_v30_flag!(heap_v30_trace, "LARP_HEAP_V30_TRACE", "Heap V3 bounded workload recording", false);
 
+// V3.1 diagnostics and recording are independent opt-ins. The existing
+// priority-growth switch remains independent of the recorder and diagnostics.
+heap_v30_flag!(heap_v31_trace, "LARP_HEAP_V31_TRACE", "Heap V3.1 continuous bounded recording", false);
+heap_v30_flag!(heap_v31_diag, "LARP_HEAP_V31_DIAG", "Heap V3.1 low-overhead diagnostics", false);
+heap_v30_flag!(heap_v31_growth_diag, "LARP_HEAP_V31_GROWTH_DIAG", "Heap V3.1 growth concurrency diagnostics", false);
+heap_v30_flag!(heap_v31_placement_diag, "LARP_HEAP_V31_PLACEMENT_DIAG", "Heap V3.1 native placement diagnostics", false);
+
 /// Optional V2.8 preparation of an upload backing heap on the ahead worker.
 #[inline]
 pub(crate) fn heap_v28_precreate() -> bool {
@@ -307,6 +314,42 @@ mod tests {
         assert_eq!(super::heap_v30_standby(), v29 && enabled("LARP_HEAP_V30_STANDBY"));
         assert_eq!(super::heap_v30_diag(), enabled("LARP_HEAP_V30_DIAG"));
         assert_eq!(super::heap_v30_trace(), enabled("LARP_HEAP_V30_TRACE"));
+        assert_eq!(super::heap_v31_trace(), enabled("LARP_HEAP_V31_TRACE"));
+        assert_eq!(super::heap_v31_diag(), enabled("LARP_HEAP_V31_DIAG"));
+        assert_eq!(super::heap_v31_growth_diag(), enabled("LARP_HEAP_V31_GROWTH_DIAG"));
+        assert_eq!(super::heap_v31_placement_diag(), enabled("LARP_HEAP_V31_PLACEMENT_DIAG"));
+    }
+
+    // Run in a fresh process per configuration: flags are OnceLock-cached.
+    // Release-mode timing is informational, not a threshold on shared CI CPUs.
+    #[test]
+    #[ignore = "CI-only diagnostic overhead measurement"]
+    fn heap_v31_scope_overhead() {
+        use crate::heaps::trace::{Scope, Source};
+        use std::{hint::black_box, time::Instant};
+        assert!(!super::heap_v30_trace() && !super::heap_v31_trace());
+        let run = |n: u64| {
+            for i in 0..n {
+                let mut scope = Scope::new(Source::HeapfeedLogical, black_box(64 + (i & 255)));
+                black_box(&mut scope).success();
+            }
+        };
+        let count = 500_000u64;
+        for workers in [1u64, 4] {
+            std::thread::scope(|s| {
+                for _ in 0..workers { s.spawn(|| run(10_000)); }
+            });
+            for repeat in 0..3 {
+                let start = Instant::now();
+                std::thread::scope(|s| {
+                    for _ in 0..workers { s.spawn(|| run(count)); }
+                });
+                let elapsed = start.elapsed().as_nanos();
+                println!("heap_scope_overhead v30_diag={} v31_diag={} workers={workers} repeat={repeat} requests={} elapsed_ns={elapsed} ns_per_request={:.2}",
+                    super::heap_v30_diag(), super::heap_v31_diag(), count * workers,
+                    elapsed as f64 / (count * workers) as f64);
+            }
+        }
     }
 
     #[test]
