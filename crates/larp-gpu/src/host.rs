@@ -9587,16 +9587,21 @@ impl Host {
             let c = get(i);
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
+        let mut plan = crate::cpuflow::Scope::new(crate::cpuflow::Phase::CopyPlan);
+        plan.items(n);
         let mut runs = copy_stream::prepare(n, info, || {
             copy_runs(n, |i| {
                 let c = get(i);
                 (c.to.as_raw() as usize, c.at, c.len)
             }, crate::cpuflow::buffer_copy_fast())
         });
+        drop(plan);
         let count = runs.len();
         if count == 0 {
             return;
         }
+        let mut recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::CopyRecord);
+        recording.items(count);
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = get(i);
