@@ -6475,10 +6475,11 @@ impl ReadSettle {
             let line = line();
             (line.written.clone(), line.by_copy.clone())
         };
+        let mut other = OtherOverlap::new(&written, &by_copy, crate::cpuflow::overlap());
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&mut other, std::iter::once(step)).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -6762,6 +6763,174 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
+/// An immutable index of strict overlap predicates. The prefix maximum of
+/// ends lets us skip a prefix even when intervals are nested. The ordinal
+/// is the original position, not the position in this address-sorted index.
+struct PlanRangeIndex {
+    ranges: Vec<(usize, usize, usize, usize)>,
+}
+
+impl PlanRangeIndex {
+    const MIN_RANGES: usize = 64;
+
+    fn new(ranges: impl IntoIterator<Item = (usize, usize, usize)>) -> Self {
+        let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PlanIndexBuild);
+        let ranges: Vec<_> = ranges.into_iter().map(|(from, to, ordinal)| (from, to, ordinal, 0)).collect();
+        scope.items(ranges.len());
+        Self::finish(ranges)
+    }
+
+    fn finish(mut ranges: Vec<(usize, usize, usize, usize)>) -> Self {
+        ranges.sort_unstable_by_key(|r| r.0);
+        let mut end = 0;
+        for r in &mut ranges {
+            end = end.max(r.1);
+            r.3 = end;
+        }
+        Self { ranges }
+    }
+
+    fn for_steps(steps: impl IntoIterator<Item = (usize, usize, Option<usize>)>) -> Option<Self> {
+        let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PlanIndexBuild);
+        let steps = steps.into_iter();
+        let mut ranges = Vec::with_capacity(steps.size_hint().0);
+        for (i, (from, to, source)) in steps.enumerate() {
+            ranges.push((from, to, i, 0));
+            if let Some(src) = source {
+                // Preserve the original scan on arithmetic edge cases.
+                ranges.push((src, src.checked_add(to.checked_sub(from)?)?, i, 0));
+            }
+        }
+        scope.items(ranges.len());
+        Some(Self::finish(ranges))
+    }
+
+    fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = usize> + '_ {
+        let end = self.ranges.partition_point(|r| r.0 < to);
+        let start = self.ranges[..end].partition_point(|r| r.3 <= from);
+        self.ranges[start..end].iter().filter(move |r| from < r.1).map(|r| r.2)
+    }
+
+    fn ordered(&self, from: usize, to: usize, ordinals: &mut Vec<usize>) {
+        ordinals.clear();
+        ordinals.extend(self.overlaps(from, to));
+        ordinals.sort_unstable();
+        // A copy has both a source and a destination in the step index.
+        ordinals.dedup();
+    }
+}
+
+/// Read/write membership is all that the card-copy planner observes. Keep
+/// the old vectors for small batches and when the experiment is disabled.
+struct PlanKeys {
+    linear: Vec<usize>,
+    index: Option<FastSet<usize>>,
+    enabled: bool,
+}
+
+impl PlanKeys {
+    fn new(enabled: bool) -> Self {
+        Self { linear: Vec::new(), index: None, enabled }
+    }
+
+    fn contains(&self, key: &usize) -> bool {
+        match &self.index {
+            Some(index) => index.contains(key),
+            None => self.linear.contains(key),
+        }
+    }
+
+    fn extend(&mut self, keys: &[usize]) {
+        if let Some(index) = &mut self.index {
+            index.extend(keys.iter().copied());
+        } else {
+            self.linear.extend_from_slice(keys);
+            if self.enabled && self.linear.len() > 16 {
+                self.index = Some(std::mem::take(&mut self.linear).into_iter().collect());
+            }
+        }
+    }
+}
+
+fn take_plan_keys(reads: &mut PlanKeys, writes: &mut PlanKeys, from: &[usize], to: usize) -> bool {
+    if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
+        return false;
+    }
+    reads.extend(from);
+    writes.extend(&[to]);
+    true
+}
+
+#[cfg(test)]
+mod cpuflow_plan_tests {
+    use super::{PlanKeys, PlanRangeIndex, take_plan_keys};
+
+    #[test]
+    fn cpuflow_plan_ranges_match_strict_overlap_in_original_order() {
+        let ranges = [(20, 40), (0, 100), (5, 5), (10, 3), (2, 8), (20, 40), (usize::MAX - 1, usize::MAX)];
+        let index = PlanRangeIndex::new(ranges.iter().enumerate().map(|(i, &(a, b))| (a, b, i)));
+        let mut actual = Vec::new();
+        let bounds = [0, 1, 3, 5, 8, 10, 20, 40, 100, usize::MAX - 1, usize::MAX];
+        for from in bounds {
+            for to in bounds {
+                let expected: Vec<_> = ranges.iter().enumerate()
+                    .filter(|&(_, &(a, b))| a < to && from < b)
+                    .map(|(i, _)| i).collect();
+                index.ordered(from, to, &mut actual);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cpuflow_plan_step_index_preserves_source_only_candidates_and_order() {
+        let steps = [(20, 30, None), (0, 10, Some(20)), (25, 30, Some(24)), (8, 8, None), (2, 5, Some(2))];
+        let index = PlanRangeIndex::for_steps(steps).unwrap();
+        let mut candidates = Vec::new();
+        index.ordered(22, 27, &mut candidates);
+        assert_eq!(candidates, [0, 1, 2]);
+        for n in 0..steps.len() {
+            for from in 0..=32 {
+                for to in [from, from + 1, from + 8] {
+                    let relevant = |m: usize| {
+                        let (a, b, src) = steps[m];
+                        m != n && (a < to && from < b
+                            || m > n && src.is_some_and(|s| s < to && from < s + (b - a)))
+                    };
+                    let expected: Vec<_> = (0..steps.len()).filter(|&m| relevant(m)).collect();
+                    index.ordered(from, to, &mut candidates);
+                    assert_eq!(candidates.iter().copied().filter(|&m| relevant(m)).collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+        assert!(PlanRangeIndex::for_steps([(3, 2, Some(0))]).is_none());
+        assert!(PlanRangeIndex::for_steps([(0, 2, Some(usize::MAX))]).is_none());
+    }
+
+    #[test]
+    fn cpuflow_plan_membership_matches_original_acceptance() {
+        let mut reads = PlanKeys::new(true);
+        let mut writes = PlanKeys::new(true);
+        let mut old_reads = Vec::new();
+        let mut old_writes = Vec::new();
+        let mut operations: Vec<_> = (0..32).map(|i| (vec![i, i], 64 + i)).collect();
+        operations.extend([(vec![64], 120), (vec![1], 2), (vec![120], 120), (vec![3, 4], 90), (vec![], 130)]);
+        for (from, to) in operations {
+            let expected = !(from.iter().any(|f| old_writes.contains(f) || *f == to) || old_reads.contains(&to));
+            if expected {
+                old_reads.extend_from_slice(&from);
+                old_writes.push(to);
+            }
+            assert_eq!(take_plan_keys(&mut reads, &mut writes, &from, to), expected);
+            for key in 0..=130 {
+                assert_eq!(reads.contains(&key), old_reads.contains(&key));
+                assert_eq!(writes.contains(&key), old_writes.contains(&key));
+            }
+        }
+        assert!(reads.index.is_some() && writes.index.is_some());
+    }
+}
+
 /// Before a submission sent ahead is checked against the flights: which of
 /// its steps the card can do in queue order instead ([`copy_late`],
 /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
@@ -6776,26 +6945,36 @@ fn plan_card_order(runs: &[&HostList]) {
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
+    let optimized = crate::cpuflow::plan();
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (written, by_copy, owners, owner_index) = {
         let line = line();
         if line.written.is_empty() {
             return;
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        let mut owner_index: Option<FastMap<usize, usize>> = None;
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
+                    if let Some(index) = &mut owner_index {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = index.entry(key) {
+                            entry.insert(owners.len());
+                            owners.push((key, shadow.clone()));
+                        }
+                    } else if !owners.iter().any(|o| o.0 == key) {
                         owners.push((key, shadow.clone()));
+                        if optimized && owners.len() > 16 {
+                            owner_index = Some(owners.iter().enumerate().map(|(i, o)| (o.0, i)).collect());
+                        }
                     }
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (line.written.clone(), line.by_copy.clone(), owners, owner_index)
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
@@ -6847,18 +7026,51 @@ fn plan_card_order(runs: &[&HostList]) {
         gpu_writes.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
     }
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
-        gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
+        gpu_writes.get(&copy).is_some_and(|w| {
+            // Entries were appended in list order.
+            let end = if optimized && w.len() > 16 && before_list != usize::MAX {
+                w.partition_point(|r| r.0 < before_list)
+            } else {
+                w.len()
+            };
+            w[..end].iter().any(|&(l, a, b)| l < before_list && a < to && from < b)
+        })
     };
     // A step that may write title memory anywhere settles the submission
     // whatever is planned.
     if items.iter().any(|t| t.kind == 5) {
         return;
     }
+    let by_copy_index = std::cell::OnceCell::new();
+    let index_by_copy = || {
+        if optimized && by_copy.len() >= PlanRangeIndex::MIN_RANGES {
+            Some(by_copy_index.get_or_init(|| {
+                PlanRangeIndex::new(by_copy.iter().enumerate().map(|(i, &(_, a, b))| (a, b, i)))
+            }))
+        } else {
+            None
+        }
+    };
+    // Build the step index only when a candidate copy actually needs it.
+    // Include source ranges of copies, as well as every step's primary range.
+    let item_index = std::cell::OnceCell::new();
+    let index_items = || PlanRangeIndex::for_steps(items.iter().map(|t| (t.from, t.to, (t.kind == 0).then_some(t.src))));
+    let other_writes = |owner: usize, from: usize, to: usize| {
+        match index_by_copy() {
+            Some(index) => index.overlaps(from, to).any(|i| by_copy[i].0 != owner),
+            None => by_copy.iter().any(|&(o, a, b)| o != owner && a < to && from < b),
+        }
+    };
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
     let one_owner = |from: usize, to: usize| -> Option<usize> {
+        if let Some(index) = index_by_copy() {
+            let mut owners = index.overlaps(from, to).map(|i| by_copy[i].0);
+            let first = owners.next()?;
+            return owners.all(|o| o == first).then_some(first);
+        }
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
         let first = owners.next()?;
         owners.all(|o| o == first).then_some(first)
@@ -6872,16 +7084,12 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
-        if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
-            return false;
-        }
-        reads.extend(from.iter().copied());
-        writes.push(to);
-        true
-    }
+    let mut reads = PlanKeys::new(optimized);
+    let mut writes = PlanKeys::new(optimized);
+    let mut candidate_scratch = Vec::new();
+    // The full planner already owns its range index; don't sort the same
+    // snapshot twice when both advanced switches are enabled.
+    let mut other = OtherOverlap::new(&written, &by_copy, crate::cpuflow::overlap() && !optimized);
     for (n, t) in items.iter().enumerate() {
         match t.kind {
             1 if fill_late() => {
@@ -6919,7 +7127,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if other_writes(key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6932,7 +7140,18 @@ fn plan_card_order(runs: &[&HostList]) {
                     // after it that reads them, and anything that writes
                     // them, keeps the settle.
                     let mut extra: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-                    for (m, u) in items.iter().enumerate() {
+                    let mut extra_index: Option<FastSet<usize>> = None;
+                    let candidates = if optimized && items.len() >= PlanRangeIndex::MIN_RANGES
+                        && let Some(index) = item_index.get_or_init(&index_items)
+                    {
+                        index.ordered(dst, dst + len, &mut candidate_scratch);
+                        Some(candidate_scratch.as_slice())
+                    } else {
+                        None
+                    };
+                    for i in 0..candidates.map_or(items.len(), |c| c.len()) {
+                        let m = candidates.map_or(i, |c| c[i]);
+                        let u = &items[m];
                         if m == n {
                             continue;
                         }
@@ -6952,7 +7171,11 @@ fn plan_card_order(runs: &[&HostList]) {
                                 if c_ptr == key(&source) {
                                     return Err("its source's copy holds its destination's bytes");
                                 }
-                                if extra.iter().any(|e| key(&e.0) == c_ptr) {
+                                let already_extra = match &extra_index {
+                                    Some(index) => index.contains(&c_ptr),
+                                    None => extra.iter().any(|e| key(&e.0) == c_ptr),
+                                };
+                                if already_extra {
                                     continue;
                                 }
                                 let Some(c) = clone_step_shadow(runs, u.list, u.step_idx) else {
@@ -6964,7 +7187,13 @@ fn plan_card_order(runs: &[&HostList]) {
                                 if a >= b || !usable(&c, a, b - a) {
                                     return Err("another copy over its destination is the fed heap's, or too short");
                                 }
+                                let extra_key = key(&c);
                                 extra.push((c, a, b));
+                                if let Some(index) = &mut extra_index {
+                                    index.insert(extra_key);
+                                } else if optimized && extra.len() > 16 {
+                                    extra_index = Some(extra.iter().map(|e| key(&e.0)).collect());
+                                }
                             }
                             (4, _) => return Err("another copy's shaders write its destination in this submission"),
                             (0, _) => return Err("another title buffer copy writes its destination"),
@@ -6980,7 +7209,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         return Err("its copies meet another card copy of the list");
                     }
                     for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
+                        take_plan_keys(&mut reads, &mut writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -7001,7 +7230,12 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                let touched = if optimized {
+                    any_written(from, to) && other_writes(mine, from, to)
+                } else {
+                    other.touches_other(mine, from, to)
+                };
+                if !touched {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -7016,15 +7250,28 @@ fn plan_card_order(runs: &[&HostList]) {
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    let candidates = if let Some(index) = index_by_copy() {
+                        index.ordered(from, to, &mut candidate_scratch);
+                        Some(candidate_scratch.as_slice())
+                    } else {
+                        None
+                    };
+                    for i in 0..candidates.map_or(by_copy.len(), |c| c.len()) {
+                        let (o, a, b) = by_copy[candidates.map_or(i, |c| c[i])];
+                        if !(o != mine && a < to && from < b) {
+                            continue;
+                        }
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if other_writes(o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
+                        let source = match &owner_index {
+                            Some(index) => index.get(&o).map(|&i| owners[i].1.clone()),
+                            None => owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()),
+                        }.ok_or("the writing flight is being landed")?;
                         if !usable(&source, a, b - a) || !usable(&copy, a, b - a) {
                             return Err("the fed heap's copy, or too short");
                         }
@@ -7034,7 +7281,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         sources.push(o);
                         pieces.push((source, a, b));
                     }
-                    if !take(&mut reads, &mut writes, &sources, mine) {
+                    if !take_plan_keys(&mut reads, &mut writes, &sources, mine) {
                         return Err("its copies meet another card copy of the list");
                     }
                     Ok(Planned::Refresh(pieces))
@@ -7192,6 +7439,184 @@ fn touches_other(
             .any(|&(owner, a, b)| owner != copy && a < to && b > from)
 }
 
+/// At each sorted start, the largest end in that prefix and the largest
+/// end belonging to any other owner. Excluding one owner then needs only
+/// the two maxima, even for nested or arbitrarily overlapping ranges.
+struct OverlapPrefix {
+    start: usize,
+    owner: usize,
+    end: usize,
+    other_end: usize,
+}
+
+fn overlap_prefix(by_copy: &[(usize, usize, usize)]) -> Vec<OverlapPrefix> {
+    let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::OverlapIndexBuild);
+    scope.items(by_copy.len());
+    let mut prefix: Vec<_> = by_copy.iter().map(|&(owner, start, end)| OverlapPrefix {
+        start, owner, end, other_end: 0,
+    }).collect();
+    prefix.sort_unstable_by_key(|r| r.start);
+    let (mut owner, mut end, mut other_end) = (0, 0, 0);
+    for r in &mut prefix {
+        if r.owner == owner {
+            end = end.max(r.end);
+        } else if r.end > end {
+            // The former maximum is now the largest end of another owner.
+            (owner, end, other_end) = (r.owner, r.end, end);
+        } else {
+            other_end = other_end.max(r.end);
+        }
+        (r.owner, r.end, r.other_end) = (owner, end, other_end);
+    }
+    prefix
+}
+
+fn prefix_touches_other(prefix: &[OverlapPrefix], copy: usize, from: usize, to: usize) -> bool {
+    let at = prefix.partition_point(|r| r.start < to);
+    at.checked_sub(1).is_some_and(|i| {
+        let r = &prefix[i];
+        let end = if r.owner == copy { r.other_end } else { r.end };
+        end > from
+    })
+}
+
+/// One query session over a borrowed immutable snapshot. Keep the original
+/// linear path for small or cheap workloads; only build after enough actual
+/// linear comparisons to amortize sorting. No index survives the snapshot.
+struct OtherOverlap<'a> {
+    written: &'a [(usize, usize)],
+    by_copy: &'a [(usize, usize, usize)],
+    remaining: Option<usize>,
+    prefix: Option<Vec<OverlapPrefix>>,
+}
+
+impl<'a> OtherOverlap<'a> {
+    fn new(written: &'a [(usize, usize)], by_copy: &'a [(usize, usize, usize)], enabled: bool) -> Self {
+        Self {
+            written,
+            by_copy,
+            remaining: (enabled && by_copy.len() >= 64).then(|| by_copy.len().saturating_mul(8)),
+            prefix: None,
+        }
+    }
+
+    fn touches_other(&mut self, copy: usize, from: usize, to: usize) -> bool {
+        let Some(remaining) = self.remaining else {
+            return touches_other(self.written, self.by_copy, copy, from, to);
+        };
+        // The joined union remains the original early rejection, including
+        // empty queries. Only look at owner-specific ranges if it overlaps.
+        if !touches(self.written, from, to) {
+            return false;
+        }
+        if remaining == 0 {
+            let prefix = self.prefix.get_or_insert_with(|| overlap_prefix(self.by_copy));
+            return prefix_touches_other(prefix, copy, from, to);
+        }
+        let hit = self.by_copy.iter().position(|&(owner, a, b)| owner != copy && a < to && b > from);
+        let examined = hit.map_or(self.by_copy.len(), |i| i + 1);
+        self.remaining = Some(remaining.saturating_sub(examined));
+        hit.is_some()
+    }
+}
+
+#[cfg(test)]
+mod cpuflow_overlap_tests {
+    use super::{OtherOverlap, overlap_prefix, prefix_touches_other, touches, touches_other};
+
+    #[test]
+    fn cpuflow_overlap_boundaries_and_distinct_owners() {
+        let written = [(0, usize::MAX)];
+        let ranges = [
+            (7, 0, 100), (7, 2, 99), (7, 4, 98),
+            (0, 3, 80), (2, 3, 80), (2, 80, 90),
+            (3, 100, 110), (7, 105, usize::MAX),
+            (4, 10, 10), (5, 15, 12), (0, 0, 0),
+        ];
+        let prefix = overlap_prefix(&ranges);
+        let boundaries = [0, 1, 3, 4, 10, 12, 15, 79, 80, 90, 98, 99, 100, 105, 110, usize::MAX - 1, usize::MAX];
+        for owner in [0, 2, 3, 4, 5, 7, 8, usize::MAX] {
+            for from in boundaries {
+                for to in boundaries {
+                    let actual = touches(&written, from, to) && prefix_touches_other(&prefix, owner, from, to);
+                    assert_eq!(actual, touches_other(&written, &ranges, owner, from, to), "{owner} {from} {to}");
+                }
+            }
+        }
+        assert!(prefix_touches_other(&prefix, 7, 79, 80));
+        assert!(!prefix_touches_other(&prefix, 7, 90, 100));
+        assert!(prefix_touches_other(&prefix, 7, 100, 101));
+    }
+
+    #[test]
+    fn cpuflow_overlap_adaptive_threshold_and_reuse() {
+        let written = [(0, 100)];
+        let ranges = vec![(7, 0, 100); 64];
+        let mut other = OtherOverlap::new(&written, &ranges, true);
+        for _ in 0..32 {
+            assert!(!other.touches_other(7, 100, 101)); // union rejects
+            assert!(other.touches_other(8, 0, 100)); // first entry hits
+        }
+        assert!(other.prefix.is_none());
+        for _ in 0..8 {
+            assert!(!other.touches_other(7, 0, 100));
+        }
+        assert!(other.prefix.is_none());
+        assert!(!other.touches_other(7, 0, 100));
+        let storage = other.prefix.as_ref().unwrap().as_ptr();
+        assert!(other.touches_other(0, 1, 2));
+        assert!(!other.touches_other(7, 1, 2));
+        assert!(!other.touches_other(0, 2, 2));
+        assert_eq!(storage, other.prefix.as_ref().unwrap().as_ptr());
+        for mut fallback in [
+            OtherOverlap::new(&written, &ranges, false),
+            OtherOverlap::new(&written, &ranges[..63], true),
+            OtherOverlap::new(&written, &[], true),
+            OtherOverlap::new(&[], &ranges, true),
+        ] {
+            for _ in 0..20 {
+                assert!(!fallback.touches_other(7, 0, 100));
+            }
+            assert!(fallback.prefix.is_none());
+        }
+    }
+
+    #[test]
+    fn cpuflow_overlap_randomized_reference_equivalence() {
+        let mut state = 0xC0FFEE_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for len in [0, 1, 17, 63, 64, 129, 256] {
+            for _ in 0..8 {
+                let mut ranges = Vec::new();
+                for i in 0..len {
+                    let owner = next() % 9;
+                    let a = next() % 128;
+                    let b = next() % 128;
+                    // Mix valid, empty, reversed, duplicate and nested spans.
+                    ranges.push(if i % 3 == 0 { (owner, a, b) } else { (owner, a.min(b), a.max(b)) });
+                }
+                // Production input is sorted by owner, not by start.
+                ranges.sort_unstable();
+                let prefix = overlap_prefix(&ranges);
+                for written in [&[(0, 24), (40, 97)][..], &[(0, 128)][..], &[][..]] {
+                    let mut adaptive = OtherOverlap::new(written, &ranges, true);
+                    for _ in 0..256 {
+                        let owner = next() % 11;
+                        let from = next() % 140;
+                        let to = next() % 140;
+                        let expected = touches_other(written, &ranges, owner, from, to);
+                        assert_eq!(touches(written, from, to) && prefix_touches_other(&prefix, owner, from, to), expected);
+                        assert_eq!(adaptive.touches_other(owner, from, to), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     let mut scope = crate::cpuflow::Scope::new(crate::cpuflow::Phase::JoinRanges);
@@ -7344,10 +7769,10 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// Merges #191 (aliased refreshes, read-backs, late writes) and #207
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    other: &mut OtherOverlap<'_>,
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
+    let written = other.written;
     if written.is_empty() {
         return None;
     }
@@ -7379,7 +7804,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if other.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -7389,7 +7814,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if other.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -7413,10 +7838,13 @@ fn blocked_by(
     if written.is_empty() {
         return None;
     }
+    // The relay's wait predicate (count=false) runs under the line lock.
+    // Leave it on the reference path rather than sorting inside that lock.
+    let mut other = OtherOverlap::new(written, by_copy, count && crate::cpuflow::overlap());
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(&mut other, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }

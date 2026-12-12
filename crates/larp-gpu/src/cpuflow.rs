@@ -10,6 +10,8 @@ struct Flags {
     enabled: bool,
     mips: bool,
     submit: bool,
+    plan: bool,
+    overlap: bool,
     diag: bool,
 }
 
@@ -22,12 +24,16 @@ fn flag(value: Option<&str>, default: bool) -> bool {
 }
 
 impl Flags {
-    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>) -> Self {
+    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>) -> Self {
         let enabled = flag(master, false);
+        let advanced = flag(advanced, false);
+        let submit = enabled && flag(submit, true);
         Self {
             enabled,
             mips: enabled && flag(mips, true),
-            submit: enabled && flag(submit, true),
+            submit,
+            plan: submit && flag(plan, advanced),
+            overlap: submit && flag(overlap, advanced),
             // Diagnostics also work with the master disabled for baseline measurements.
             diag: flag(diag, false),
         }
@@ -42,8 +48,11 @@ fn flags() -> &'static Flags {
             std::env::var("LARP_CPUFLOW_MIPS").ok().as_deref(),
             std::env::var("LARP_CPUFLOW_SUBMIT").ok().as_deref(),
             std::env::var("LARP_CPUFLOW_DIAG").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_ADVANCED").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_PLAN").ok().as_deref(),
+            std::env::var("LARP_CPUFLOW_OVERLAP").ok().as_deref(),
         );
-        tracing::info!(version = "v1-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, diag = f.diag, "CPUFlow flags");
+        tracing::info!(version = "v1-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, "CPUFlow flags");
         f
     })
 }
@@ -54,13 +63,19 @@ pub(crate) fn mips() -> bool { flags().mips }
 #[inline]
 pub(crate) fn submit() -> bool { flags().submit }
 
+#[inline]
+pub(crate) fn plan() -> bool { flags().plan }
+
+#[inline]
+pub(crate) fn overlap() -> bool { flags().overlap }
+
 /// Optional aggregate wall-time diagnostics (not exclusive CPU time).
 /// The hot path does not query the clock when diagnostics are disabled.
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked, TextureSend }
+pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked, TextureSend, PlanIndexBuild, OverlapIndexBuild }
 
 impl Phase {
-    const ALL: [Self; 7] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges, Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend];
+    const ALL: [Self; 9] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges, Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend, Self::PlanIndexBuild, Self::OverlapIndexBuild];
     fn name(self) -> &'static str {
         match self {
             Self::MipRecord => "mip_record",
@@ -70,6 +85,8 @@ impl Phase {
             Self::PlanCardOrder => "plan_card_order",
             Self::LateBlocked => "late_blocked",
             Self::TextureSend => "texture_send",
+            Self::PlanIndexBuild => "plan_index_build",
+            Self::OverlapIndexBuild => "overlap_index_build",
         }
     }
 }
@@ -139,11 +156,21 @@ mod tests {
 
     #[test]
     fn cpuflow_defaults_and_master_gate() {
-        assert_eq!(Flags::resolve(None, None, None, None), Flags { enabled: false, mips: false, submit: false, diag: false });
-        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1")), Flags { enabled: false, mips: false, submit: false, diag: true });
-        assert_eq!(Flags::resolve(Some(" On "), None, None, None), Flags { enabled: true, mips: true, submit: true, diag: false });
-        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0")), Flags { enabled: true, mips: false, submit: true, diag: false });
-        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None), Flags { enabled: true, mips: true, submit: false, diag: false });
-        assert!(!Flags::resolve(Some("unknown"), None, None, None).enabled);
+        assert_eq!(Flags::resolve(None, None, None, None, None, None, None), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false });
+        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1")), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true });
+        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false });
+        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false });
+        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1")), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false });
+        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None).enabled);
+    }
+
+    #[test]
+    fn cpuflow_advanced_gate_and_individual_overrides() {
+        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None);
+        assert!(both.plan && both.overlap);
+        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"));
+        assert!(plan_only.plan && !plan_only.overlap);
+        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"));
+        assert!(!overlap_only.plan && overlap_only.overlap);
     }
 }

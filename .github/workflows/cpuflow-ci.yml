@@ -2,7 +2,7 @@ name: CPUFlow CI
 
 on:
   push:
-    branches: [work/cpuflow, work/cpuflow-heap-compat]
+    branches: [work/cpuflow-heap-compat]
 
 concurrency:
   group: cpuflow-ci-${{ github.ref }}
