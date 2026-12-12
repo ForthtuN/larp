@@ -57,7 +57,8 @@ pub(super) fn ns(d: Duration) -> u64 {
 }
 
 fn cycles() -> Option<u64> {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, QueryThreadCycleTime};
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut count = 0u64;
     // SAFETY: current-thread pseudo-handle and writable output.
     let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut count) };
