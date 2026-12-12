@@ -88,6 +88,7 @@ jobs:
           LARP_HEAP_V29: '1'
           LARP_HEAP_V29_TRIM: '1'
           LARP_HEAP_V29_PRECREATE: '0'
+          LARP_HEAP_V29_FAST_FIT: '1'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib texevents
@@ -96,16 +97,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib perf_flags::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: V2.9 guarded precreation, cold trim off
+      - name: V2.9 guarded precreation, cold trim and pruned fit off
         env:
           LARP_HEAP_V29: '1'
           LARP_HEAP_V29_TRIM: '0'
           LARP_HEAP_V29_PRECREATE: '1'
+          LARP_HEAP_V29_FAST_FIT: '0'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib texevents
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib perf_flags::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: V2.8 without optional backing heap preparation
         env:
