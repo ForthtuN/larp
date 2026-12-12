@@ -14,13 +14,21 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
+use crate::cpuflow::locks::{Guard, Kind, Owner};
 use crate::host::host;
 
 mod stripes;
 use stripes::Stripes;
 
 #[repr(align(64))]
-struct MadeStripe(Mutex<()>);
+struct MadeStripe(Mutex<()>, Owner);
+
+impl MadeStripe {
+    #[inline]
+    fn lock(&self) -> Guard<'_, std::sync::MutexGuard<'_, ()>> {
+        self.1.wait(Kind::MirrorStripe).acquired(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
@@ -537,7 +545,7 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()), Owner::new())).collect(),
             stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -1207,10 +1215,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = self.made_locks[self.stripes.at(index)].lock();
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1240,8 +1245,10 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[self.stripes.at(index)].0;
-        let _made = match lock.try_lock() {
+        let stripe = &self.made_locks[self.stripes.at(index)];
+        let lock = &stripe.0;
+        let wait = stripe.1.wait(Kind::MirrorStripe);
+        let made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1250,6 +1257,7 @@ impl HostHeap {
                 lock.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
+        let _made = wait.acquired(made);
         f()
     }
 
@@ -1704,17 +1712,19 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[self.stripes.at(index)].0;
+        let made_stripe = &self.made_locks[self.stripes.at(index)];
+        let stripe = &made_stripe.0;
         // Extra diagnostics only for submission drains, not every draw/view lookup.
         let diag_drain = by == By::Drain && crate::cpuflow::sample::enabled();
         let stripe_wait = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_stripe_wait"));
         let wait_sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorWait, 1));
+        let owner_wait = made_stripe.1.wait(Kind::MirrorStripe);
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
-        let _made_guard = {
+        let made_guard = {
             let free = if for_draw {
                 drawstat::add(drawstat::LOOKED, 1);
                 stripe.try_lock().ok()
@@ -1726,6 +1736,7 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        let _made_guard = owner_wait.acquired(made_guard);
         drop(wait_sample);
         drop(stripe_wait);
         let _stripe_work = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_stripe_work"));
@@ -1827,7 +1838,10 @@ impl HostHeap {
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                self.make_null(index);
+                {
+                    let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_null_and_retire"));
+                    self.make_null(index);
+                }
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
@@ -2009,6 +2023,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
+                let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_keep_retire"));
                 self.keep(index, kept.flatten());
             }
         }
@@ -2030,10 +2045,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = self.made_locks[self.stripes.at(index)].lock();
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return Some("null".into());
@@ -2071,10 +2083,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[self.stripes.at(index)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_locks[self.stripes.at(index)].lock();
             self.made
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
@@ -2122,10 +2131,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[self.stripes.at(index)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_locks[self.stripes.at(index)].lock();
             self.made
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
@@ -3824,7 +3830,11 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(&texture, Some(&mut desc.Format), false, &[]) || !in_texture(&texture, &view_words(&desc), 4, false) {
+    let fits = {
+        let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_validate_srv"));
+        fits(&texture, Some(&mut desc.Format), false, &[]) && in_texture(&texture, &view_words(&desc), 4, false)
+    };
+    if !fits {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -3836,6 +3846,7 @@ fn make_event_found(
         let _diag = diag_drain.then(|| crate::stream_diag::Scope::new("descriptor.mirror_srv"));
         let _sample = diag_drain.then(|| crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MirrorSrv, 1));
         unsafe { host.device.CreateShaderResourceView(&texture, Some(&desc), at) };
+        crate::cpuflow::locks::count(crate::cpuflow::locks::Counter::SrvCreated, 1);
     }
     crate::shows::wrote(at, Some(&texture), "as a view of a placed texture");
     Some((Some(texture), hosted))

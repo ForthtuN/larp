@@ -442,6 +442,9 @@ pub(crate) struct Hosted {
     /// asked yet; `Some(None)`: host had no memory for it). Replaced in-place
     /// when `texheap` compaction finishes a copy.
     made: RwLock<Option<Option<MadeTexture>>>,
+    // Only the exclusive writer is published as the owner. Readers can
+    // coexist and cannot be represented by a single owner token.
+    made_owner: crate::cpuflow::locks::Owner,
     /// Bumped whenever a drain queues an upload or copy into this texture so an
     /// in-flight compaction aborts cleanly if content changed mid-copy.
     write_gen: AtomicU64,
@@ -581,6 +584,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: RwLock::new(None),
+            made_owner: crate::cpuflow::locks::Owner::new(),
             write_gen: AtomicU64::new(0),
             relocating: AtomicBool::new(false),
             kind,
@@ -652,7 +656,10 @@ impl Hosted {
         {
             let _diag = matches!(by, Maker::Drain)
                 .then(|| crate::stream_diag::Scope::new("texevents.hosted_read_drain"));
+            let slot_wait = (matches!(by, Maker::Slot) && crate::cpuflow::locks::enabled())
+                .then(|| crate::stream_diag::Scope::new("texevents.hosted_read_slot_wait"));
             let guard = self.made.read().unwrap_or_else(|e| e.into_inner());
+            drop(slot_wait);
             if let Some(opt) = guard.as_ref() {
                 return opt.as_ref().map(|m| m.resource.clone());
             }
@@ -660,7 +667,8 @@ impl Hosted {
         let _diag = crate::stream_diag::Scope::new("texevents.hosted_write_or_create");
         // Declare before the lock so the recording follows its release.
         let _creation;
-        let mut guard = self.made.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.made_owner.wait(crate::cpuflow::locks::Kind::HostedSlot)
+            .acquired(self.made.write().unwrap_or_else(|e| e.into_inner()));
         if let Some(opt) = guard.as_ref() {
             return opt.as_ref().map(|m| m.resource.clone());
         }
@@ -908,9 +916,11 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+static REGISTRY_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = REGISTRY_OWNER.wait(crate::cpuflow::locks::Kind::Registry)
+        .acquired(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()));
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -2441,6 +2451,7 @@ impl Held {
 }
 
 static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+static HELD_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -2448,8 +2459,9 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+fn held() -> crate::cpuflow::locks::Guard<'static, std::sync::MutexGuard<'static, BTreeMap<u64, Held>>> {
+    HELD_OWNER.wait(crate::cpuflow::locks::Kind::Held)
+        .acquired(HELD.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2640,16 +2652,31 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
-    let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
-    {
-        if for_draw {
-            add(HELD_BINDS, 1);
+    use crate::cpuflow::locks::{Counter, count};
+    let View::Placed(false, resource, desc) = view else {
+        count(Counter::HoldNotPlaced, 1);
+        count(Counter::HoldMake, 1);
+        return Hold::Make(None, Found::none(Miss::Other, None));
+    };
+    // Account for the existing fast check, without a second HELD lookup.
+    // Wrong key takes precedence over due, as in the original condition.
+    if HOLDING.load(Relaxed) > 0 {
+        if let Some(h) = held().get(&handle) {
+            match fast_hold_reason(key, h.key, h.due) {
+                Counter::HoldKeepFast => {
+                    count(Counter::HoldKeepFast, 1);
+                    if for_draw {
+                        add(HELD_BINDS, 1);
+                    }
+                    return Hold::Keep;
+                }
+                reason => count(reason, 1),
+            }
+        } else {
+            count(Counter::HoldMissing, 1);
         }
-        return Hold::Keep;
+    } else {
+        count(Counter::HoldNoHeld, 1);
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
@@ -2750,8 +2777,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             if released {
                 add(LINGER_KEPT, 1);
+                count(Counter::HoldKeepReleased, 1);
                 return Hold::Keep;
             }
+            count(Counter::HoldMake, 1);
             return Hold::Make(None, texture);
         }
     };
@@ -2789,6 +2818,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         if for_draw {
             add(HELD_BINDS, 1);
         }
+        count(Counter::HoldKeepNew, 1);
         return Hold::Keep;
     }
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
@@ -2802,7 +2832,37 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
+    count(Counter::HoldMake, 1);
     Hold::Make(Some(Making { class, early, diag }), texture)
+}
+
+// A due hold or a different record must be judged by the registry again.
+// The order matches the original short-circuit key/due predicate.
+#[inline]
+fn fast_hold_reason(key: u64, held_key: u64, due: bool) -> crate::cpuflow::locks::Counter {
+    use crate::cpuflow::locks::Counter;
+    if key != held_key {
+        Counter::HoldWrongKey
+    } else if due {
+        Counter::HoldDue
+    } else {
+        Counter::HoldKeepFast
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fast_hold_reason_never_keeps_due_or_changed_record() {
+    use crate::cpuflow::locks::Counter;
+    for (held_key, due) in [(7, false), (7, true), (8, false), (8, true)] {
+        let reason = fast_hold_reason(7, held_key, due);
+        assert_eq!(matches!(&reason, Counter::HoldKeepFast), held_key == 7 && !due);
+        if held_key != 7 {
+            assert!(matches!(reason, Counter::HoldWrongKey));
+        } else if due {
+            assert!(matches!(reason, Counter::HoldDue));
+        }
+    }
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -3123,6 +3183,7 @@ struct Freed {
 /// By title slot. Lock order: the registry's lock, and [`HELD`]'s and
 /// [`LINGER`]'s, before this one; none of the layer's is taken under it.
 static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+static FREED_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -3130,8 +3191,9 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
-    FREED.lock().unwrap_or_else(|e| e.into_inner())
+fn freed() -> crate::cpuflow::locks::Guard<'static, std::sync::MutexGuard<'static, BTreeMap<u64, Freed>>> {
+    FREED_OWNER.wait(crate::cpuflow::locks::Kind::Freed)
+        .acquired(FREED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Whether the host slot of the title slot at `handle` keeps showing what
@@ -6134,11 +6196,13 @@ struct CompactBindings {
 // Called with REGISTRY held. All refusal paths precede mutation; no rollback
 // can publish a replacement which has already been rejected.
 fn try_finish_relocation(item: &PendingRelocation) -> Option<u64> {
-    let mut guard = match item.hosted.made.try_write() {
+    let wait = item.hosted.made_owner.wait(crate::cpuflow::locks::Kind::HostedSlot);
+    let guard = match item.hosted.made.try_write() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
+    let mut guard = wait.acquired(guard);
     let cur = guard.as_mut()?.as_mut()?;
     if item.hosted.write_gen.load(Relaxed) != item.write_gen
         || item.hosted.queued.load(Relaxed) != 0
@@ -6205,7 +6269,8 @@ pub(crate) fn finish_compaction() {
     // The copy is complete and all older GPU readers are done, but the
     // registry may be busy with streaming. Never wait for its mutex on this
     // optional path. Requeue unchanged copies or discard after the deadline.
-    let mut registry = match REGISTRY.try_lock() {
+    let wait = REGISTRY_OWNER.wait(crate::cpuflow::locks::Kind::Registry);
+    let registry = match REGISTRY.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -6237,6 +6302,7 @@ pub(crate) fn finish_compaction() {
             return;
         }
     };
+    let mut registry = wait.acquired(registry);
     let registry_began = Instant::now();
     let mut moved = 0u64;
     let mut moved_bytes = 0u64;
@@ -6395,11 +6461,13 @@ fn plan_compaction_under_pressure(number: u64) -> Vec<RelocationCopy> {
     // Keep the existing lingering-slot restriction. Only check this registry
     // when discovery has proved a victim eligible, not for each weak sample.
     let lingering_ptrs: HashSet<usize> = {
+        let wait = REGISTRY_OWNER.wait(crate::cpuflow::locks::Kind::Registry);
         let registry = match REGISTRY.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
         };
+        let registry = wait.acquired(registry);
         registry.as_ref().map(|r| {
             r.lingering.values().map(|(_, h)| Arc::as_ptr(h) as usize).collect()
         }).unwrap_or_default()
