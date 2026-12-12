@@ -506,11 +506,13 @@ struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS_OWNER: crate::cpuflow::locks::Owner = crate::cpuflow::locks::Owner::new();
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let wait = crate::stream_diag::Scope::new("mips.lock_wait");
     let sample_wait = crate::cpuflow::sample::Scope::new(crate::cpuflow::sample::Stage::MipsWait, 1);
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIPS_OWNER.wait(crate::cpuflow::locks::Kind::Mips)
+        .acquired(MIPS.lock().unwrap_or_else(|e| e.into_inner()));
     drop(sample_wait);
     drop(wait);
     // Inclusive: work under MIPS, including trim, resource drops and nested locks.
@@ -688,16 +690,33 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 /// names no record. Its registry entry leaves with it
 /// (`crate::texevents::handle_released`, under the handles' lock: a change
 /// that completes on a worker finds the record gone, and shows nothing at
-/// the handle again).
-fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    // Inclusive: the record's resource drops and registry removal.
+/// the handle again). With V5, return the detached record to the caller
+/// for destruction after releasing MIPS. Store users were already released
+/// by the caller; the registry, generation and free list stay synchronized.
+fn free(m: &mut Mips, handle: u64) -> Option<Record> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
+    // Inclusive: registry removal and, without V5, record destruction.
     let _scope = crate::stream_diag::Scope::new("mips.free_record");
-    slot.record = None;
+    let released = if crate::cpuflow::v5_mips() {
+        slot.record.take()
+    } else {
+        slot.record = None;
+        None
+    };
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
     crate::texevents::handle_released(handle);
+    released
+}
+
+/// Keep the same ownership and host::retire path. A last reference dropped
+/// later can only extend its lifetime across additional submissions.
+fn drop_released(released: Option<Record>) {
+    if let Some(record) = released {
+        let _scope = crate::stream_diag::Scope::new("mips.drop_record_outside");
+        drop(record);
+    }
 }
 
 /// The in-place handle's level set becomes the levels from `first` on
@@ -843,10 +862,13 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    let released = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -855,8 +877,9 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        free(m, handle)
     });
+    drop_released(released);
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -976,6 +999,13 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
+    if crate::cpuflow::v5_mips() {
+        return cover_no_scratch(landed, from, to);
+    }
+    cover_legacy(landed, from, to)
+}
+
+fn cover_legacy(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
     let joined: Vec<(usize, usize)> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
@@ -988,6 +1018,105 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+/// No temporary Vec: walk the same descending candidates, using the
+/// original endpoints for both candidate selection and overlap detection.
+/// The existing ranges are disjoint and non-touching, so once a predecessor
+/// ends before from, all earlier ones do too. The map can still allocate.
+fn cover_no_scratch(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
+    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
+    while let Some((&s, &e)) = landed.range(..=to).next_back() {
+        if e < from {
+            break;
+        }
+        // A contained read adds no bytes. With canonical disjoint ranges
+        // there are no other candidates; avoid even a map remove/insert.
+        if s <= from && e >= to {
+            return (0, s < to && e > from);
+        }
+        landed.remove(&s);
+        twice |= s < to && e > from;
+        before += e - s;
+        start = start.min(s);
+        end = end.max(e);
+    }
+    landed.insert(start, end);
+    (end - start - before, twice)
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    #[test]
+    fn no_scratch_matches_legacy_and_each_byte() {
+        const SIZE: usize = 128;
+        let mut rng = 0x94d049bb133111ebu64;
+        for _ in 0..64 {
+            let mut reference = BTreeMap::new();
+            let mut actual = BTreeMap::new();
+            let mut covered = [false; SIZE];
+            for _ in 0..256 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let from = (rng as usize) % SIZE;
+                let max_len = (SIZE - from).min(1 + ((rng >> 32) as usize & 31));
+                let to = from + 1 + ((rng >> 16) as usize % max_len);
+                let expected = (covered[from..to].iter().filter(|&&b| !b).count(),
+                    covered[from..to].iter().any(|&b| b));
+                covered[from..to].fill(true);
+                assert_eq!(cover_legacy(&mut reference, from, to), expected);
+                assert_eq!(cover_no_scratch(&mut actual, from, to), expected);
+                assert_eq!(actual, reference);
+                let mut previous_end = None;
+                let mut actual_bytes = [false; SIZE];
+                for (&s, &e) in &actual {
+                    assert!(s < e && previous_end.is_none_or(|last| last < s));
+                    actual_bytes[s..e].fill(true);
+                    previous_end = Some(e);
+                }
+                assert_eq!(actual_bytes, covered);
+            }
+        }
+    }
+
+    #[test]
+    fn no_scratch_preserves_touching_overlap_and_large_endpoints() {
+        let mut reference = BTreeMap::new();
+        let mut actual = BTreeMap::new();
+        let base = usize::MAX - 32;
+        for (from, to, expected) in [
+            (base + 4, base + 8, (4, false)),
+            (base + 12, base + 16, (4, false)),
+            (base + 8, base + 12, (4, false)),
+            (base + 5, base + 7, (0, true)),
+            (base, base + 5, (4, true)),
+            (base + 16, usize::MAX, (16, false)),
+            (base, usize::MAX, (0, true)),
+        ] {
+            assert_eq!(cover_legacy(&mut reference, from, to), expected);
+            assert_eq!(cover_no_scratch(&mut actual, from, to), expected);
+            assert_eq!(actual, reference);
+        }
+        assert_eq!(actual, BTreeMap::from([(base, usize::MAX)]));
+    }
+
+    #[test]
+    fn no_scratch_merges_many_fragmented_ranges() {
+        let mut reference = BTreeMap::new();
+        let mut actual = BTreeMap::new();
+        for from in (0..256).step_by(4).rev() {
+            assert_eq!(cover_legacy(&mut reference, from, from + 2), (2, false));
+            assert_eq!(cover_no_scratch(&mut actual, from, from + 2), (2, false));
+        }
+        assert_eq!(actual.len(), 64);
+        assert_eq!(cover_legacy(&mut reference, 1, 255), (127, true));
+        assert_eq!(cover_no_scratch(&mut actual, 1, 255), (127, true));
+        assert_eq!(actual, reference);
+        assert_eq!(actual, BTreeMap::from([(0, 255)]));
+    }
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
@@ -1881,6 +2010,7 @@ impl Store {
         }
         // Inclusive: limit enforcement, memory queries, reclaim and drops.
         let _scope = crate::stream_diag::Scope::new("mips.trim");
+        let _owner_span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::MipsTrim);
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
@@ -1891,6 +2021,7 @@ impl Store {
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let figures = {
             let _scope = crate::stream_diag::Scope::new("mips.cardmem_figures");
+            let _owner_span = crate::cpuflow::locks::Span::new(crate::cpuflow::locks::Kind::MipsFigures);
             crate::cardmem::figures()
         };
         let Some(f) = figures else {
@@ -2436,21 +2567,22 @@ pub fn is_loaded(handle: u64) -> bool {
 /// when the front end first says is counted. Idempotent; a handle of the
 /// other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
-    with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(l) = r.loaded.as_mut() else { return };
+    let released = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return None };
+        let Some(l) = r.loaded.as_mut() else { return None };
         let first = !l.told;
         l.told = true;
         l.field = names;
         if l.field || l.objects > 0 {
-            return;
+            return None;
         }
         if first {
             add(UNNAMED, 1);
         }
         add(LOADED_RELEASED, 1);
-        free(m, handle);
+        free(m, handle)
     });
+    drop_released(released);
 }
 
 /// The answer to an object asked for at a handle (`crate::resource`
@@ -2559,16 +2691,17 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
 /// Release landed, or the object was refused): it names the handle no
 /// more.
 pub(crate) fn object_gone(handle: u64) {
-    with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(l) = r.loaded.as_mut() else { return };
+    let released = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return None };
+        let Some(l) = r.loaded.as_mut() else { return None };
         l.objects = l.objects.saturating_sub(1);
         if !l.told || l.field || l.objects > 0 {
-            return;
+            return None;
         }
         add(LOADED_RELEASED, 1);
-        free(m, handle);
+        free(m, handle)
     });
+    drop_released(released);
 }
 
 /// The title mapped the layer's object at loaded handle `handle`: it is
