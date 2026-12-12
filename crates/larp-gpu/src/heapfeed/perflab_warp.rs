@@ -359,16 +359,30 @@ impl Drop for MappedUpload {
     }
 }
 
-#[derive(Default)]
 struct Stage {
     pending: Vec<SmallWrite>,
     blocks: Vec<super::CoalescedBlock>,
-    scratch: Vec<u8>,
+    scratch: super::SnapshotScratch,
     block_buf: Vec<u8>,
     queued: Vec<Copy>,
     used: usize,
     cuts: usize,
     flushes: usize,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            blocks: Vec::new(),
+            scratch: super::SnapshotScratch::new(),
+            block_buf: Vec::new(),
+            queued: Vec::new(),
+            used: 0,
+            cuts: 0,
+            flushes: 0,
+        }
+    }
 }
 
 impl Stage {
@@ -406,11 +420,11 @@ impl Stage {
             let offset = self.cut(len);
             let group = &mut self.pending[b.first..b.first + b.count];
             if b.has_overlap {
-                assemble_block(b.start, b.end, group, &self.scratch, &mut self.block_buf, |_, _| {
+                assemble_block(b.start, b.end, group, self.scratch.as_slice(), &mut self.block_buf, |_, _| {
                     panic!("exact coalescer emitted an unannounced gap");
                 });
                 upload.write(offset, &self.block_buf);
-            } else if group.len() > 1 && let Some(bytes) = super::linear_snapshot(&b, group, &self.scratch) {
+            } else if group.len() > 1 && let Some(bytes) = super::linear_snapshot(&b, group, self.scratch.as_slice()) {
                 upload.write(offset, bytes);
             } else {
                 let mut cursor = b.start;
@@ -418,7 +432,7 @@ impl Stage {
                     assert_eq!(w.at, cursor);
                     let src = w.scratch_off as usize;
                     let len = w.len as usize;
-                    upload.write(offset + (w.at - b.start) as usize, &self.scratch[src..src + len]);
+                    upload.write(offset + (w.at - b.start) as usize, &self.scratch.as_slice()[src..src + len]);
                     cursor += len as u64;
                 }
                 assert_eq!(cursor, b.end);
@@ -435,7 +449,7 @@ impl Stage {
         if self.blocks.capacity() > MAX_PENDING_WRITES {
             self.blocks.shrink_to(MAX_PENDING_WRITES);
         }
-        assert!(self.scratch.capacity() <= super::SCRATCH_CAP);
+        assert!(self.scratch.bytes.capacity() <= super::SCRATCH_CAP);
         assert!(self.block_buf.capacity() <= super::MAX_SPAN_BYTES as usize);
     }
 
@@ -450,10 +464,10 @@ impl Stage {
                     self.flush(upload);
                 }
                 let off = self.scratch.len();
-                super::resize_bounded_bytes(&mut self.scratch, off + len, super::SCRATCH_CAP);
-                // SAFETY: resize initialized the entire destination range;
-                // the cached synthetic source is readable and disjoint.
-                super::take(bytes.as_ptr() as usize, unsafe { self.scratch.as_mut_ptr().add(off) }, len);
+                // Production retains the initialized backing allocation
+                // across flushes, exposing only the live snapshot prefix.
+                let snapshot = self.scratch.append(len);
+                super::take(bytes.as_ptr() as usize, snapshot.as_mut_ptr(), len);
                 self.pending.push(SmallWrite { at, scratch_off: off as u32, len: len as u32 });
             } else {
                 let offset = self.cut(len);
@@ -499,7 +513,7 @@ impl EndToEndSample {
         self.counters.flushes += stage.flushes;
         self.counters.staging_bytes = self.counters.staging_bytes.max(stage.used);
         self.counters.scratch_bytes = self.counters.scratch_bytes.max(
-            stage.scratch.capacity() + stage.block_buf.capacity(),
+            stage.scratch.bytes.capacity() + stage.block_buf.capacity(),
         );
     }
 
