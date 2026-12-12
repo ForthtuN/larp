@@ -1236,3 +1236,6 @@ mod tests {
         assert_eq!(free.fit_policy(3 * STEP, false), Some((0, 10 * STEP)));
     }
 }
+
+#[cfg(test)]
+mod perflab;
