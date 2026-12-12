@@ -60,15 +60,17 @@ impl V3Flags {
 struct V4Flags {
     enabled: bool,
     feed_coalesce: bool,
+    feed_adaptive: bool,
     safe_copy: bool,
     record_fast: bool,
 }
 
 impl V4Flags {
-    fn resolve(master: bool, values: [Option<&str>; 4]) -> Self {
-        let [v4, feed, copy, record] = values;
+    fn resolve(master: bool, values: [Option<&str>; 5]) -> Self {
+        let [v4, feed, copy, record, adaptive] = values;
         let enabled = master && flag(v4, false);
         Self { enabled, feed_coalesce: enabled && flag(feed, true),
+            feed_adaptive: enabled && flag(feed, true) && flag(adaptive, true),
             safe_copy: enabled && flag(copy, true), record_fast: enabled && flag(record, true) }
     }
 }
@@ -82,7 +84,7 @@ fn flag(value: Option<&str>, default: bool) -> bool {
 }
 
 impl Flags {
-    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>, v2: [Option<&str>; 4], v3: [Option<&str>; 2], v4: [Option<&str>; 4]) -> Self {
+    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>, v2: [Option<&str>; 4], v3: [Option<&str>; 2], v4: [Option<&str>; 5]) -> Self {
         let enabled = flag(master, false);
         let advanced = flag(advanced, false);
         let submit = enabled && flag(submit, true);
@@ -128,9 +130,10 @@ fn flags() -> &'static Flags {
                 std::env::var("LARP_CPUFLOW_FEED_COALESCE").ok().as_deref(),
                 std::env::var("LARP_CPUFLOW_SAFE_COPY").ok().as_deref(),
                 std::env::var("LARP_CPUFLOW_RECORD_FAST").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_FEED_ADAPTIVE").ok().as_deref(),
             ],
         );
-        tracing::info!(version = "v4-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, v2 = f.v2.enabled, mip_waves = f.v2.mip_waves, deferred_fast = f.v2.deferred_fast, draw_fast = f.v2.draw_fast, v3 = f.v3.enabled, buffer_copy = f.v3.buffer_copy, v4 = f.v4.enabled, feed_coalesce = f.v4.feed_coalesce, safe_copy = f.v4.safe_copy, record_fast = f.v4.record_fast, "CPUFlow flags");
+        tracing::info!(version = "v4-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, v2 = f.v2.enabled, mip_waves = f.v2.mip_waves, deferred_fast = f.v2.deferred_fast, draw_fast = f.v2.draw_fast, v3 = f.v3.enabled, buffer_copy = f.v3.buffer_copy, v4 = f.v4.enabled, feed_coalesce = f.v4.feed_coalesce, feed_adaptive = f.v4.feed_adaptive, safe_copy = f.v4.safe_copy, record_fast = f.v4.record_fast, "CPUFlow flags");
         f
     })
 }
@@ -161,6 +164,9 @@ pub(crate) fn buffer_copy_fast() -> bool { flags().v3.buffer_copy }
 
 #[inline]
 pub(crate) fn feed_coalesce() -> bool { flags().v4.feed_coalesce }
+
+#[inline]
+pub(crate) fn feed_adaptive() -> bool { flags().v4.feed_adaptive }
 
 #[inline]
 pub(crate) fn safe_copy_fast() -> bool { flags().v4.safe_copy }
@@ -404,12 +410,12 @@ mod tests {
 
     #[test]
     fn cpuflow_defaults_and_master_gate() {
-        assert_eq!(Flags::resolve(None, None, None, None, None, None, None, [None; 4], [None; 2], [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
-        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), [None; 4], [None; 2], [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
-        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None, [None; 4], [None; 2], [None; 4]), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
-        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None, [None; 4], [None; 2], [None; 4]), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
-        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1"), [None; 4], [None; 2], [None; 4]), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
-        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None, [None; 4], [None; 2], [None; 4]).enabled);
+        assert_eq!(Flags::resolve(None, None, None, None, None, None, None, [None; 4], [None; 2], [None; 5]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
+        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), [None; 4], [None; 2], [None; 5]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
+        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None, [None; 4], [None; 2], [None; 5]), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
+        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None, [None; 4], [None; 2], [None; 5]), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
+        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1"), [None; 4], [None; 2], [None; 5]), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default(), v3: V3Flags::default(), v4: V4Flags::default() });
+        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None, [None; 4], [None; 2], [None; 5]).enabled);
     }
 
     #[test]
@@ -429,7 +435,7 @@ mod tests {
     #[test]
     fn cpuflow_v3_independent_from_v2() {
         let v3 = [Some("1"), None];
-        let f = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], v3, [None; 4]);
+        let f = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], v3, [None; 5]);
         assert!(f.v3.enabled && f.v3.buffer_copy);
         assert_eq!(f.v2, V2Flags::default());
         assert_eq!(V3Flags::resolve(false, v3), V3Flags::default());
@@ -440,15 +446,17 @@ mod tests {
 
     #[test]
     fn cpuflow_v4_independent_and_overrides() {
-        let all = [Some("1"), None, None, None];
+        let all = [Some("1"), None, None, None, None];
         let f = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], [None; 2], all);
         assert_eq!(f.v2, V2Flags::default());
         assert_eq!(f.v3, V3Flags::default());
-        assert!(f.v4.enabled && f.v4.feed_coalesce && f.v4.safe_copy && f.v4.record_fast);
+        assert!(f.v4.enabled && f.v4.feed_coalesce && f.v4.feed_adaptive && f.v4.safe_copy && f.v4.record_fast);
         assert_eq!(V4Flags::resolve(false, all), V4Flags::default());
-        assert_eq!(V4Flags::resolve(true, [None, Some("1"), Some("1"), Some("1")]), V4Flags::default());
-        let f = V4Flags::resolve(true, [Some("1"), Some("0"), Some("0"), Some("0")]);
-        assert!(f.enabled && !f.feed_coalesce && !f.safe_copy && !f.record_fast);
+        assert_eq!(V4Flags::resolve(true, [None, Some("1"), Some("1"), Some("1"), Some("1")]), V4Flags::default());
+        let f = V4Flags::resolve(true, [Some("1"), Some("0"), Some("0"), Some("0"), Some("1")]);
+        assert!(f.enabled && !f.feed_coalesce && !f.feed_adaptive && !f.safe_copy && !f.record_fast);
+        let forced = V4Flags::resolve(true, [Some("1"), Some("1"), None, None, Some("0")]);
+        assert!(forced.feed_coalesce && !forced.feed_adaptive);
     }
 
     #[test]
@@ -474,11 +482,11 @@ mod tests {
 
     #[test]
     fn cpuflow_advanced_gate_and_individual_overrides() {
-        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], [None; 2], [None; 4]);
+        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4], [None; 2], [None; 5]);
         assert!(both.plan && both.overlap);
-        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"), [None; 4], [None; 2], [None; 4]);
+        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"), [None; 4], [None; 2], [None; 5]);
         assert!(plan_only.plan && !plan_only.overlap);
-        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"), [None; 4], [None; 2], [None; 4]);
+        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"), [None; 4], [None; 2], [None; 5]);
         assert!(!overlap_only.plan && overlap_only.overlap);
     }
 }
