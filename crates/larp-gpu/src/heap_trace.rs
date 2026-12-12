@@ -17,13 +17,14 @@ pub(crate) enum Source {
     TextureLogical = 1, TexArena = 2, TexOwn = 3, TexAhead = 4,
     HeapfeedLogical = 5, StagingArena = 6, StagingOwn = 7,
     Physical = 8, Precreate = 9, Tiles = 10,
+    HostListUpload = 11, ScratchSpill = 12, HostUpload = 13,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
     HeapInstall, HeapRemove, Alloc, Free, Probe, DriverBegin, DriverEnd,
     DemandStart, DemandEnd, Fence, ArenaInstall, ArenaCut, ArenaTaken,
-    ArenaReset, ArenaRemove, Ram, Refused, SourceWait,
+    ArenaReset, ArenaRemove, Ram, Refused, SourceWait, LogicalCut, LogicalCutEnd,
 }
 
 impl Event {
@@ -37,6 +38,7 @@ impl Event {
             Self::ArenaCut => "arena_cut", Self::ArenaTaken => "arena_taken",
             Self::ArenaReset => "arena_reset", Self::ArenaRemove => "arena_remove",
             Self::Ram => "ram", Self::Refused => "refused", Self::SourceWait => "source_wait",
+            Self::LogicalCut => "logical_cut", Self::LogicalCutEnd => "logical_cut_end",
         }
     }
 }
@@ -219,7 +221,7 @@ impl SourceStats {
         self.histogram[bucket].fetch_add(1, Ordering::Relaxed);
     }
 }
-static STATS: [SourceStats; 11] = [const { SourceStats::new() }; 11];
+static STATS: [SourceStats; 14] = [const { SourceStats::new() }; 14];
 
 fn cycles() -> Option<u64> {
     use windows_sys::Win32::System::Threading::GetCurrentThread;
@@ -286,13 +288,13 @@ impl Drop for Scope {
 }
 
 pub(super) fn miss() {
-    if crate::perf_flags::heap_v30_diag() { STATS[source().min(10) as usize].misses.fetch_add(1,Ordering::Relaxed); }
+    if crate::perf_flags::heap_v30_diag() { STATS[source().min(13) as usize].misses.fetch_add(1,Ordering::Relaxed); }
 }
 pub(super) fn growth() {
-    if crate::perf_flags::heap_v30_diag() { STATS[source().min(10) as usize].growth.fetch_add(1,Ordering::Relaxed); }
+    if crate::perf_flags::heap_v30_diag() { STATS[source().min(13) as usize].growth.fetch_add(1,Ordering::Relaxed); }
 }
 pub(super) fn wait(elapsed_ns:u64) {
-    if crate::perf_flags::heap_v30_diag() { STATS[source().min(10) as usize].wait_ns.fetch_add(elapsed_ns,Ordering::Relaxed); }
+    if crate::perf_flags::heap_v30_diag() { STATS[source().min(13) as usize].wait_ns.fetch_add(elapsed_ns,Ordering::Relaxed); }
     event(Event::SourceWait,current_id(),source(),elapsed_ns,0,0);
 }
 fn percentile(hist: &[u64;24], numerator:u64, denominator:u64) -> u64 {

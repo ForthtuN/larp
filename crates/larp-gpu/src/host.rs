@@ -4758,7 +4758,9 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
         }
         return Some((buffer, data, true));
     }
+    let mut heap_trace = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::ScratchSpill,size);
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| {
+        heap_trace.success();
         if experiment {
             scratch_budget_note(SCRATCH_NEW_PC, 1, size);
         }
@@ -14735,7 +14737,9 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let mut heap_trace = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HostListUpload,size);
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
+        heap_trace.success();
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -16323,6 +16327,11 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // Generic callers lack a higher-level allocation scope. Named
+        // texture, staging and list callers already measure through Map.
+        let mut heap_trace = (crate::heaps::trace::source()==0).then(|| {
+            crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HostUpload,size)
+        });
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -16341,6 +16350,7 @@ impl Host {
                 buffer.Map(0, None, Some(&mut data))
             }).is_ok() {
                 note_buffer("upload", &buffer, size);
+                if let Some(scope)=&mut heap_trace { scope.success(); }
                 return Some((buffer, data.cast()));
             }
         }
@@ -16380,7 +16390,7 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         });
-        match made {
+        let result = match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
@@ -16393,7 +16403,11 @@ impl Host {
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
             }
+        };
+        if result.is_some() {
+            if let Some(scope)=&mut heap_trace { scope.success(); }
         }
+        result
     }
 }
 

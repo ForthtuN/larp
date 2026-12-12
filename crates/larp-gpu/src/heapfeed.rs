@@ -442,10 +442,12 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(
         &mut self, start: usize, from: usize, to: usize,
-        made: &mut Option<Made>, growth: &mut Option<ArenaGrowth>,
+        made: &mut Option<Made>, growth: &mut Option<ArenaGrowth>, logical_cut: &mut LogicalCut,
     ) -> Result<(), Want> {
         let len = (to - from) as u64;
+        logical_cut.begin(start,from,to);
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        logical_cut.finish(true);
         // Staging capacity is published/reserved under FEED. The next grower
         // may take the gate now but cannot see a partial queued copy: FEED
         // remains held over both the source read and publication.
@@ -466,6 +468,40 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+}
+
+// Record the eligible range before any staging decision. Its identity
+// survives the unlocked retry; a changed cards_own split cancels it rather
+// than silently counting a new attempt as original demand.
+#[derive(Default)]
+struct LogicalCut {
+    pending: Option<(usize,usize,u64)>,
+}
+
+impl LogicalCut {
+    fn begin(&mut self, start: usize, from: usize, to: usize) {
+        use crate::heaps::trace;
+        if self.pending.is_some_and(|(a,b,_)| a==from && b==to) { return; }
+        self.finish(false);
+        let parent=trace::current_id();
+        if parent==0 { return; }
+        let id=trace::id();
+        let len=(to-from) as u64;
+        let kind=if len<=crate::staging::ARENA_PIECE_MOST {6} else {7};
+        trace::event(trace::Event::LogicalCut,parent,id,(from-start) as u64,len,kind);
+        self.pending=Some((from,to,id));
+    }
+
+    fn finish(&mut self, success: bool) {
+        use crate::heaps::trace;
+        if let Some((_,_,id))=self.pending.take() {
+            trace::event(trace::Event::LogicalCutEnd,id,u64::from(success),0,0,0);
+        }
+    }
+}
+
+impl Drop for LogicalCut {
+    fn drop(&mut self) { self.finish(false); }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -497,6 +533,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let _ = crate::perf_flags::heap_arena_diag();
     let (start, len) = shadow.span();
     let mut logical = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HeapfeedLogical, len);
+    let mut logical_cut = LogicalCut::default();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
     loop {
@@ -512,7 +549,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         }
         // shadow::fed_for already serializes the first fill under MAKING;
         // written cannot allocate until this fill publishes feed.heap.
-        if let Err(want) = feed.queue(start, start, end, &mut made, &mut None) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, &mut None, &mut logical_cut) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -543,12 +580,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
+        logical.success();
         drop_unconsumed(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
         );
-        logical.success();
         return true;
     }
 }
@@ -721,6 +758,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // One logical announcement, before the first staging decision. Length
     // is the announced (unclipped) range, not a count of physical uploads.
     let mut logical = crate::heaps::trace::Scope::new(crate::heaps::trace::Source::HeapfeedLogical, len as u64);
+    let mut logical_cut = LogicalCut::default();
     let coordinate = crate::perf_flags::heap_v30_heapfeed();
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -749,7 +787,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let mut kept = 0;
             for (a, b) in pieces {
                 let recheck = growth.is_some() && made.is_none();
-                match feed.queue(start, a, b, &mut made, &mut growth) {
+                match feed.queue(start, a, b, &mut made, &mut growth, &mut logical_cut) {
                     Ok(()) => {
                         if recheck && crate::perf_flags::heap_arena_diag() {
                             ARENA_GATE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
@@ -790,6 +828,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         let Some((want, a)) = wanted else {
             drop(growth.take());
+            logical_cut.finish(false);
             logical.success();
             return;
         };
