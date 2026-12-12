@@ -1121,6 +1121,7 @@ struct Arena {
     used: u64,
     trace_id: u64,
     trace_source: u64,
+    origin_demand: u64,
     // Only the never-written standby interval is timed here. Actual GPU
     // ownership remains tied to the live resource and its existing users.
     ready_ms: Option<u64>,
@@ -1128,12 +1129,13 @@ struct Arena {
 
 impl Arena {
     fn new(buffer: ID3D12Resource, data: *mut u8, source: trace::Source) -> Self {
-        Self { buffer, data, used: 0, trace_id: trace::id(), trace_source: source as u64, ready_ms: None }
+        Self { buffer, data, used: 0, trace_id: trace::id(), trace_source: source as u64,
+            origin_demand: trace::current_id(), ready_ms: None }
     }
 
     fn trace_install(&self, standby: bool) {
         if self.trace_id != 0 {
-            trace::event(trace::Event::ArenaInstall,self.trace_id,ARENA,self.trace_source,u64::from(standby),0);
+            trace::event(trace::Event::ArenaInstall,self.trace_id,ARENA,self.trace_source,u64::from(standby),self.origin_demand);
         }
     }
 
@@ -1373,9 +1375,9 @@ fn ahead_worker() {
                     arena_diag::ahead_pressure_drop();
                     None
                 } else { made };
-                if let Some(arena) = &mut made { arena_diag::ahead_ready(); standby_ready(arena); trace_scope.success(); }
                 AHEAD_COUNTS[if made.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
                 let mut slot = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(arena) = &mut made { arena_diag::ahead_ready(); standby_ready(arena); trace_scope.success(); }
                 slot.complete(made, Instant::now());
                 update_ahead_hint(&slot);
             }
@@ -1830,6 +1832,8 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let mut trace_scope = trace::Scope::new(trace::Source::TextureLogical,len);
+    let _ = crate::perf_flags::heap_v30_predict();
+    let _ = crate::perf_flags::heap_v30_standby();
     let then = |q: &mut Queue, cut: Cut| { trace_scope.success(); then(q,cut) };
     let _ = crate::perf_flags::heap_arena_diag();
     if len <= OWN_UPLOAD && crate::perf_flags::heap_v27() {
@@ -1906,6 +1910,7 @@ fn upload_then_ahead<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnc
         let cut = cut.or_else(|| {
             let mut slot = AHEAD.try_lock().ok()?;
             let mut arena = slot.take()?;
+            if arena.trace_id != 0 { trace::event(trace::Event::ArenaActivate,arena.trace_id,4,0,0,0); }
             standby_end(&mut arena,true);
             // Consuming a fresh standby guarantees the next refill request,
             // even if the worker's pressure check races with this cut.

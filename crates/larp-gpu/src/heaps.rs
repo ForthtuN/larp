@@ -495,7 +495,7 @@ pub(crate) fn report_upload_growth() {
             }
         }
     }
-    if crate::perf_flags::heap_priority_growth() {
+    if crate::perf_flags::heap_priority_growth() || crate::perf_flags::heap_v30_predict() {
         let [deferred, mandatory_overlap, redundant_makes, failure_reused, failure_not_latched] =
             PRIORITY_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
         tracing::info!(deferred, mandatory_overlap, redundant_makes, failure_reused, failure_not_latched,
@@ -674,6 +674,7 @@ impl PrecreateReservation {
     fn complete(&mut self, pool: &mut Pool) {
         debug_assert!(self.0 && pool.precreate_reserved);
         pool.precreate_reserved = false;
+        trace::event(trace::Event::ReserveEnd,1,1,0,0,0);
         self.0 = false;
     }
 }
@@ -681,7 +682,9 @@ impl PrecreateReservation {
 impl Drop for PrecreateReservation {
     fn drop(&mut self) {
         if self.0 {
-            pool_lock::lock(Kind::Upload as usize, pool_lock::Op::ReleaseReservation).precreate_reserved = false;
+            let mut pool=pool_lock::lock(Kind::Upload as usize, pool_lock::Op::ReleaseReservation);
+            pool.precreate_reserved = false;
+            trace::event(trace::Event::ReserveEnd,1,0,0,0,0);
         }
     }
 }
@@ -721,6 +724,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 
 #[track_caller]
 fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> Option<(ID3D12Heap, usize, u64)> {
+    // Resolve diagnostics/policy flags before the first pool acquisition.
+    if kind == Kind::Upload && reserve_tracking() { let _ = reserve_now_ms(); }
     match probe_piece(kind, len) {
         Probe::Fit(piece) => return Some(piece),
         Probe::Refused => return None,
@@ -938,7 +943,7 @@ fn make_heap_with_origin(device: &ID3D12Device, kind: Kind, optional: bool) -> O
         let began = (crate::perf_flags::heap_search_diag() || crate::perf_flags::heap_lock_diag() || forecast).then(std::time::Instant::now);
         let driver_id = trace::id();
         trace::growth();
-        trace::event(trace::Event::DriverBegin,driver_id,kind as u64,HEAP,u64::from(optional),0);
+        trace::event(trace::Event::DriverBegin,driver_id,kind as u64,HEAP,u64::from(optional),trace::current_id());
         let result = unsafe { device.CreateHeap(&desc, &mut heap) };
         let ok = result.is_ok() && heap.is_some();
         trace::event(trace::Event::DriverEnd,driver_id,kind as u64,HEAP,u64::from(optional),u64::from(ok));
@@ -1025,6 +1030,7 @@ fn trim_upload_spares() {
         } else { extra_upload_spare(available) };
         let changed = pool.keep_extra_empty != keep_extra;
         pool.keep_extra_empty = keep_extra;
+        trace::event(trace::Event::ReserveLimit,1,if keep_extra {2}else{1},u64::from(pool.precreate_reserved),available.unwrap_or(u64::MAX),0);
         let limit = retained_empty_limit(empty_limit(Kind::Upload as usize, keep_extra, false), pool.precreate_reserved);
         let mut released = Vec::new();
         let mut retained = 0;
@@ -1237,7 +1243,10 @@ pub(crate) fn prepare_upload_heap(device: &ID3D12Device, size: u64) -> Result<()
             PrecreateDecision::Fit => { pre_count(PRE_FIT); trace_scope.success(); return Ok(()); }
             PrecreateDecision::Refused => { pre_count(PRE_REFUSED); return Err(Failed); }
             PrecreateDecision::Cap => { pre_count(PRE_CAP); return Err(NoFit); }
-            PrecreateDecision::Make => pool.precreate_reserved = true,
+            PrecreateDecision::Make => {
+                pool.precreate_reserved = true;
+                trace::event(trace::Event::ReserveBegin,1,1,if pool.keep_extra_empty {2}else{1},0,0);
+            }
         }
     }
     // Keep the reservation until installation or the unlocked driver release.
@@ -1311,6 +1320,7 @@ pub(crate) fn upload_existing_v28(
         return Err(UploadAheadError::Failed);
     }
     let len = piece_len(size).ok_or(UploadAheadError::Failed)?;
+    if reserve_tracking() { let _ = reserve_now_ms(); }
     let mut trace_scope = trace::Scope::with_flags(trace::Source::Physical,len,Kind::Upload as u64);
     let piece = match probe_piece(Kind::Upload, len) {
         Probe::Fit(piece) => piece,

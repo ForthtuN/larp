@@ -1,11 +1,19 @@
 name: LarpCity 1.3.1 stable custom Windows
 on:
   push:
-    branches: [v1.3.1-stable-custom, work/heap-v28, work/heap-v29-corrected]
+    branches: [v1.3.1-stable-custom, work/heap-v28, work/heap-v29-corrected, work/heap-v30]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  heap-replay:
+    name: Heap V3 replay and trace schema regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tools/heap-replay -p "test_*.py" -v
   release:
     name: Windows release - 1.3.1 stable
     runs-on: windows-2022
@@ -50,6 +58,13 @@ jobs:
       LARP_HEAP_FAST_EXISTS: '1'
       LARP_HEAP_PRIORITY_GROWTH: '0'
       LARP_HEAP_SPLIT_POOLS: '0'
+      LARP_HEAP_V30_HEAPFEED: '1'
+      LARP_HEAP_V30_PREDICT: '1'
+      LARP_HEAP_V30_ADAPTIVE: '1'
+      LARP_HEAP_V30_STANDBY: '1'
+      LARP_HEAP_V30_DIAG: '1'
+      # Unit tests never open a game trace; recorder primitives are tested directly.
+      LARP_HEAP_V30_TRACE: '0'
       LARP_FRAME_TIMES: '1'
       LARP_TEXHEAP_COMPACT: '1'
       LARP_TEXHEAP_CACHE_TRIM: '1'
@@ -70,6 +85,10 @@ jobs:
       - run: cargo test --locked -p larp-gpu --lib heaps::tests
       - run: cargo test --locked -p larp-gpu --lib heaps::search_diag::tests
       - run: cargo test --locked -p larp-gpu --lib heaps::pool_lock::tests
+      - run: cargo test --locked -p larp-gpu --lib heaps::trace::tests
+      - run: cargo test --locked -p larp-gpu --lib heaps::reserve_v30::tests
+      - run: cargo test --locked -p larp-gpu --lib heapfeed::tests
+      - run: cargo test --locked -p larp-gpu --lib staging::tests
       - run: cargo test --locked -p larp-gpu --lib texheap::tests -- --test-threads=1
       - run: cargo test --locked -p larp-gpu --lib mips::heap_reclaim_tests
       - run: cargo test --locked -p larp-gpu --lib mips::kept_cap_tests
@@ -95,6 +114,10 @@ jobs:
       - name: Corrected V2.9 with fast-fit off (V2.8 control)
         env:
           LARP_HEAP_V29_FAST_FIT: '0'
+          LARP_HEAP_V30_HEAPFEED: '0'
+          LARP_HEAP_V30_PREDICT: '0'
+          LARP_HEAP_V30_ADAPTIVE: '0'
+          LARP_HEAP_V30_STANDBY: '0'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib heaps::tests
@@ -108,6 +131,11 @@ jobs:
           LARP_HEAP_SEARCH_DIAG: '0'
           LARP_HEAP_ARENA_DIAG: '0'
           LARP_HEAP_LOCK_DIAG: '0'
+          LARP_HEAP_V30_DIAG: '0'
+          LARP_HEAP_V30_HEAPFEED: '0'
+          LARP_HEAP_V30_PREDICT: '0'
+          LARP_HEAP_V30_ADAPTIVE: '0'
+          LARP_HEAP_V30_STANDBY: '0'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib heaps::tests
@@ -120,6 +148,10 @@ jobs:
         env:
           LARP_HEAP_ARENA_SINGLEFLIGHT: '0'
           LARP_HEAP_FAST_EXISTS: '0'
+          LARP_HEAP_V30_HEAPFEED: '0'
+          LARP_HEAP_V30_PREDICT: '0'
+          LARP_HEAP_V30_ADAPTIVE: '0'
+          LARP_HEAP_V30_STANDBY: '0'
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib texevents
@@ -140,6 +172,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib perf_flags::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: V3 feature isolation (each disabled separately)
+        shell: pwsh
+        run: |
+          $flags = @('HEAPFEED','PREDICT','ADAPTIVE','STANDBY')
+          foreach ($flag in $flags) {
+            [Environment]::SetEnvironmentVariable("LARP_HEAP_V30_$flag",'0')
+            cargo test --locked -p larp-gpu --lib perf_flags::tests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            [Environment]::SetEnvironmentVariable("LARP_HEAP_V30_$flag",'1')
+          }
       - name: V2.8 without optional backing heap preparation
         env:
           LARP_HEAP_V29: '0'

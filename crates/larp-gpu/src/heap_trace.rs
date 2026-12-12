@@ -25,6 +25,7 @@ pub(crate) enum Event {
     HeapInstall, HeapRemove, Alloc, Free, Probe, DriverBegin, DriverEnd,
     DemandStart, DemandEnd, Fence, ArenaInstall, ArenaCut, ArenaTaken,
     ArenaReset, ArenaRemove, Ram, Refused, SourceWait, LogicalCut, LogicalCutEnd,
+    ArenaActivate, ReserveBegin, ReserveEnd, ReserveLimit,
 }
 
 impl Event {
@@ -39,6 +40,8 @@ impl Event {
             Self::ArenaReset => "arena_reset", Self::ArenaRemove => "arena_remove",
             Self::Ram => "ram", Self::Refused => "refused", Self::SourceWait => "source_wait",
             Self::LogicalCut => "logical_cut", Self::LogicalCutEnd => "logical_cut_end",
+            Self::ArenaActivate => "arena_activate", Self::ReserveBegin => "reserve_begin",
+            Self::ReserveEnd => "reserve_end", Self::ReserveLimit => "reserve_limit",
         }
     }
 }
@@ -66,6 +69,10 @@ struct Recorder {
     tail: AtomicU64,
     lost: AtomicU64,
     overflow: AtomicU64,
+    producer_samples: AtomicU64,
+    producer_ns: AtomicU64,
+    producer_max_ns: AtomicU64,
+    writer_active_ns: AtomicU64,
     start: Instant,
 }
 static RECORDER: OnceLock<Option<&'static Recorder>> = OnceLock::new();
@@ -77,6 +84,8 @@ impl Recorder {
             slots: (0..CAPACITY).map(|_| Slot::new()).collect(),
             head: AtomicU64::new(0), tail: AtomicU64::new(0),
             lost: AtomicU64::new(0), overflow: AtomicU64::new(0),
+            producer_samples: AtomicU64::new(0), producer_ns: AtomicU64::new(0),
+            producer_max_ns: AtomicU64::new(0), writer_active_ns: AtomicU64::new(0),
             start: Instant::now(),
         }
     }
@@ -102,6 +111,14 @@ impl Recorder {
         // passed the corresponding previous generation of this slot.
         unsafe { (*slot.data.get()).write(r); }
         slot.ready.store(seq + 1, Ordering::Release);
+        // Partial producer overhead: timestamp, thread lookup, copy and
+        // publication, sampled sparsely. Does not include queue reservation.
+        if seq & 1023 == 0 {
+            let elapsed=ns(self.start.elapsed()).saturating_sub(r.t);
+            self.producer_samples.fetch_add(1,Ordering::Relaxed);
+            self.producer_ns.fetch_add(elapsed,Ordering::Relaxed);
+            self.producer_max_ns.fetch_max(elapsed,Ordering::Relaxed);
+        }
     }
     fn pop(&self) -> Option<(u64, Record)> {
         let seq = self.tail.load(Ordering::Relaxed);
@@ -157,6 +174,7 @@ fn write_loop(r: &'static Recorder, file: std::fs::File) -> std::io::Result<()> 
     let mut next = 1;
     let mut last_checkpoint = Instant::now();
     loop {
+        let began=Instant::now();
         let mut wrote = 0;
         for _ in 0..BATCH {
             let Some((seq, record)) = r.pop() else { break; };
@@ -175,6 +193,7 @@ fn write_loop(r: &'static Recorder, file: std::fs::File) -> std::io::Result<()> 
             w.flush()?;
             last_checkpoint = Instant::now();
         }
+        r.writer_active_ns.fetch_add(ns(began.elapsed()),Ordering::Relaxed);
         if done { return Ok(()); }
         if wrote == 0 { std::thread::sleep(Duration::from_millis(10)); }
     }
@@ -329,6 +348,10 @@ pub(super) fn report() {
     if let Some(Some(r)) = RECORDER.get() {
         tracing::info!(recorded=r.head.load(Ordering::Relaxed),written=r.tail.load(Ordering::Relaxed),
             lost=r.lost.load(Ordering::Relaxed),overflow=r.overflow.load(Ordering::Relaxed),limit=LIMIT,
+            producer_samples=r.producer_samples.load(Ordering::Relaxed),
+            producer_ns=r.producer_ns.load(Ordering::Relaxed),
+            producer_max_ns=r.producer_max_ns.load(Ordering::Relaxed),
+            writer_active_ns=r.writer_active_ns.load(Ordering::Relaxed),
             "heap V3 trace progress");
     }
 }
@@ -348,6 +371,28 @@ mod tests {
         let r=Recorder::new();
         for i in 0..64 { r.push(Event::Ram,[i,0,0,0,0]); }
         for i in 0..64 { let (s,v)=r.pop().unwrap(); assert_eq!(s,i); assert_eq!(v.args[0],i); }
+        assert!(r.pop().is_none());
+    }
+    #[test] fn ring_wrap_preserves_each_generation() {
+        let r=Recorder::new();
+        for i in 0..(CAPACITY as u64+64) {
+            r.push(Event::Ram,[i,0,0,0,0]);
+            let (s,v)=r.pop().unwrap();
+            assert_eq!(s,i);
+            assert_eq!(v.args[0],i);
+        }
+        assert_eq!(r.lost.load(Ordering::Relaxed),0);
+    }
+    #[test] fn overflow_never_overwrites_unread_record() {
+        let r=Recorder::new();
+        for i in 0..=CAPACITY as u64 { r.push(Event::Ram,[i,0,0,0,0]); }
+        assert_eq!(r.lost.load(Ordering::Relaxed),1);
+        assert_eq!(r.overflow.load(Ordering::Relaxed),1);
+        for i in 0..CAPACITY as u64 {
+            let (s,v)=r.pop().unwrap();
+            assert_eq!(s,i);
+            assert_eq!(v.args[0],i);
+        }
         assert!(r.pop().is_none());
     }
 }

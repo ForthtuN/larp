@@ -339,6 +339,7 @@ impl Staging {
             return Err(made);
         }
         let trace_id = if self.heapfeed { trace::id() } else { 0 };
+        let origin_demand = made.trace_origin;
         let arena = Some(Arena {
             buffer: made.buffer, data: made.data, used: 0, usage: Usage::default(),
             spare_since: None, trace_id,
@@ -364,7 +365,7 @@ impl Staging {
             }
         }
         if trace_id != 0 {
-            trace::event(trace::Event::ArenaInstall, trace_id, ARENA, 6, u64::from(spare), 0);
+            trace::event(trace::Event::ArenaInstall, trace_id, ARENA, 6, u64::from(spare), origin_demand);
         }
         Ok(self.cut_current(piece))
     }
@@ -513,8 +514,9 @@ impl Want {
         }
         (self.made)(!self.own, bytes);
         attempt.success = true;
+        let trace_origin = if self.heapfeed { trace::current_id() } else {0};
         if let Some(scope) = &mut scope { scope.success(); }
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made { buffer, data, own: self.own, len: bytes, trace_origin })
     }
 }
 
@@ -524,6 +526,7 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+    trace_origin: u64,
 }
 
 impl Made {

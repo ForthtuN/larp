@@ -11,7 +11,9 @@ const RAM_FLOOR: u64 = 2 << 30;
 const RAM_RECOVER: u64 = RAM_FLOOR + (512 << 20);
 const REUSE_RECENT_MS: u64 = 2_000;
 const WINDOW_MS: u64 = 32;
-const LATENCY_RECENT_MS: u64 = 10_000;
+// Driver creation latency remains useful much longer than consumption
+// rate. Only the rate from the immediately preceding 32 ms window is used.
+const LATENCY_RECENT_MS: u64 = 120_000;
 const MAX_LEAD_MS: u64 = 100;
 const LEAD_MARGIN_MS: u64 = 4;
 
@@ -347,9 +349,9 @@ mod tests {
         assert_eq!(obs.forecast(64, 0), None);
         obs.observe_cut(96, 1 << 20);
         assert_eq!(obs.forecast(96, 0), None); // skipped a window
-        obs.observe_cut(10_016, 1 << 20);
-        obs.observe_cut(10_048, 1 << 20);
-        assert_eq!(obs.forecast(10_048, 0), None); // latency stale
+        obs.observe_cut(120_000, 1 << 20);
+        obs.observe_cut(120_032, 1 << 20);
+        assert_eq!(obs.forecast(120_032, 0), None); // latency stale
     }
 
     #[test]
