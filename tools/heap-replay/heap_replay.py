@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import statistics
+import struct
 import sys
 
 MIB = 1 << 20
@@ -21,6 +22,21 @@ SOURCE_NAMES = ("unattributed", "texture_logical", "texture_arena", "texture_own
                 "texture_ahead", "heapfeed_logical", "staging_arena", "staging_own",
                 "physical", "precreate", "tiles", "host_list_upload",
                 "scratch_spill", "host_upload")
+
+# V3.1 wire codes are append-only and match heap_trace.rs's repr(u8).
+BINARY_MAGIC = b"LARPH31\0"
+BINARY_HEADER = struct.Struct("<8s8Q")
+BINARY_RECORD = struct.Struct("<QIB3x5Q")
+BINARY_EVENTS = (
+    "heap_install", "heap_remove", "alloc", "free", "probe", "driver_begin",
+    "driver_end", "demand_start", "demand_end", "fence", "arena_install",
+    "arena_cut", "arena_taken", "arena_reset", "arena_remove", "ram", "refused",
+    "source_wait", "logical_cut", "logical_cut_end", "arena_activate",
+    "reserve_begin", "reserve_end", "reserve_limit",
+)
+BINARY_PHYSICAL = {"heap_install", "heap_remove", "alloc", "free", "probe", "refused"}
+BINARY_SNAPSHOT_LIMIT = 131_072
+BINARY_SEGMENT_LIMIT = 262_144
 
 
 class InvalidTrace(ValueError):
@@ -634,6 +650,172 @@ def read_sealed_prefix(file):
     return trace
 
 
+def binary_row(file):
+    raw = file.read(BINARY_RECORD.size)
+    if not raw:
+        return None
+    require(len(raw) == BINARY_RECORD.size, "partial binary record")
+    require(raw[13:16] == b"\0\0\0", "nonzero binary record padding")
+    time, thread, code, *args = BINARY_RECORD.unpack(raw)
+    require(code < len(BINARY_EVENTS) or code == 255, "unknown binary event code")
+    event = "trace_end" if code == 255 else BINARY_EVENTS[code]
+    return (time, thread, event, *args)
+
+
+def read_binary_segment(file, physical_only=False):
+    """Validate a sealed V3.1 segment. Late snapshots seed physical state only.
+
+    The producer sequence is absolute; a segment may be separated from any
+    other retained segment by intentionally discarded history. Initial
+    snapshots are reconstructed by the live writer, not independently proven
+    by the reader. Never simulate from an empty state at a later boundary.
+    """
+    raw = file.read(BINARY_HEADER.size)
+    require(len(raw) == BINARY_HEADER.size, "partial binary header")
+    magic, first, snapshot_count, best, config, trigger_next, trigger_ns, trigger_code, trigger_source = BINARY_HEADER.unpack(raw)
+    require(magic == BINARY_MAGIC and best in (0, 1)
+            and snapshot_count <= BINARY_SNAPSHOT_LIMIT,
+            "invalid binary header")
+    require(first != 0 or snapshot_count == 0, "initial segment has nonempty snapshot")
+    if trigger_next:
+        require(first < trigger_next <= first + BINARY_SEGMENT_LIMIT
+                and trigger_ns >= 25_000_000 and trigger_code in (6, 8, 17),
+                "invalid binary spike metadata")
+    else:
+        require((trigger_ns, trigger_code, trigger_source) == (0, 0, 0),
+                "unexpected binary spike metadata")
+    trace = Trace()
+    trace.process((0, 0, 0, "trace_start", 1, 0, 0, best, config))
+    for i in range(snapshot_count):
+        row = binary_row(file)
+        require(row is not None, "truncated physical snapshot")
+        time, thread, event, a, b, c, d, e = row
+        require(time == 0 and event in {"heap_install", "alloc", "probe", "refused"},
+                "invalid physical snapshot record")
+        if event == "probe":
+            require(thread != 0 and c == 1, "snapshot probe is not a pending fit")
+        else:
+            require(thread == 0 and d == e == 0, "invalid snapshot state fields")
+        trace.process((i + 1, *row))
+
+    baseline = {
+        "heaps": len(trace.heaps), "live_cuts": len(trace.cuts),
+        "installed_upload_bytes": trace.upload_bytes,
+        "pending_fit_pairs": len(trace.pending_probe),
+        "refused_kinds": sorted(trace.refused),
+    }
+    initial_installs = trace.upload_installs
+    count = 0
+    physical_count = 0
+    allocations = frees = 0
+    first_time = last_time = None
+    spike_hits = []
+    starts = {}
+    trigger_seen = False
+    while True:
+        row = binary_row(file)
+        require(row is not None, "missing binary segment seal")
+        time, thread, event, a, b, c, d, e = row
+        if event == "trace_end":
+            require((a, b, c, d, e) == (0, 0, 1, first + count, 0) and thread == 0,
+                    "binary segment lost, overflowed or sequence mismatch")
+            require(file.read(1) == b"", "data follows binary segment seal")
+            require(not trigger_next or trigger_seen, "missing spike trigger event")
+            trace.process((snapshot_count + count + 1, time, 0, event, 0, 0, 1, 0, 0))
+            break
+        require(count < BINARY_SEGMENT_LIMIT, "binary segment exceeds record cap")
+        seq = first + count
+        count += 1
+        if seq + 1 == trigger_next:
+            require(event == BINARY_EVENTS[trigger_code]
+                    and trigger_source == (c if event == "demand_end" else b),
+                    "spike metadata differs from trigger event")
+            if event == "source_wait":
+                require(trigger_ns == c, "spike wait duration mismatch")
+            elif a in starts:
+                require(trigger_ns == max(0, time - starts[a][0]),
+                        "spike scope duration mismatch")
+            trigger_seen = True
+        first_time = time if first_time is None else min(first_time, time)
+        last_time = time if last_time is None else max(last_time, time)
+        if event in ("demand_start", "driver_begin"):
+            starts[a] = (time, event, c if event == "demand_start" else b)
+        elif event in ("demand_end", "driver_end") and a in starts:
+            began, kind, source = starts.pop(a)
+            if time - began >= 25_000_000:
+                spike_hits.append({"sequence": seq, "kind": kind, "source_or_heap_kind": source,
+                                   "elapsed_ns": time - began})
+        elif event == "source_wait" and c >= 25_000_000:
+            spike_hits.append({"sequence": seq, "kind": event, "source_or_heap_kind": b,
+                               "elapsed_ns": c})
+        if event in BINARY_PHYSICAL:
+            physical_count += 1
+            allocations += event == "alloc"
+            frees += event == "free"
+        if first == 0:
+            trace.process((count, *row))
+        elif event in BINARY_PHYSICAL:
+            # Logical scopes, arena origins and reservations may span segments.
+            # Do not validate or report them as if their earlier history existed.
+            if event == "alloc":
+                row = (time, thread, event, a, b, c, 0, e)
+            elif event == "heap_install":
+                row = (time, thread, event, a, b, c, 0, e)
+            trace.process((snapshot_count + count, *row))
+
+    segment = {
+        "format": "V3.1 binary segment",
+        "first_producer_sequence": first,
+        "next_producer_sequence": first + count,
+        "raw_events": count,
+        "first_event_ns": first_time,
+        "last_event_ns": last_time,
+        "full_session_claim": False,
+        "baseline": baseline,
+        "baseline_origin": "empty start" if first == 0 else "writer-maintained physical snapshot",
+        "spikes_visible_within_segment": sorted(spike_hits, key=lambda x: -x["elapsed_ns"])[:32],
+        "spike_count_visible_within_segment": len(spike_hits),
+        "spike_caveat": "Cross-boundary demand/driver starts may be absent from this segment.",
+        "writer_trigger": ({
+            "sequence": trigger_next - 1,
+            "event": BINARY_EVENTS[trigger_code],
+            "elapsed_ns": trigger_ns,
+            "source_or_heap_kind": trigger_source,
+            "pre_trigger_records": trigger_next - 1 - first,
+            "post_trigger_records": first + count - trigger_next,
+        } if trigger_next else None),
+    }
+    if first == 0:
+        output = {"physical": trace.physical_report()} if physical_only else report(trace)
+    else:
+        output = {
+            "physical": {
+                "status": "physical heap transitions valid relative to writer snapshot",
+                "validated_physical_events": physical_count,
+                "allocation_events": allocations,
+                "free_events": frees,
+                "live_heap_cuts_at_seal": len(trace.cuts),
+                "live_heaps_at_seal": len(trace.heaps),
+                "open_probe_alloc_pairs": len(trace.pending_probe),
+                "upload": {
+                    "installs_in_segment": trace.upload_installs - initial_installs,
+                    "removes_in_segment": trace.upload_removes,
+                    "installed_bytes_at_seal": trace.upload_bytes,
+                    "peak_installed_bytes_including_baseline": trace.upload_peak,
+                    "probe_misses": trace.upload_misses,
+                    "probe_refusals": trace.upload_refusals,
+                },
+                "unvalidated": ["logical scopes and links", "arena lifetimes and fences",
+                                "reservation state", "driver lifecycle", "snapshot prehistory"],
+            },
+            "logical_model": {"status": "unavailable",
+                              "reasons": ["late segment lacks full logical/arena history"],
+                              "results": []},
+        }
+    output["segment"] = segment
+    return output
+
+
 @dataclass(frozen=True)
 class Request:
     ident: int
@@ -933,10 +1115,14 @@ def main(argv=None):
                         help="validate all complete lines, then select the last sealed prefix")
     args = parser.parse_args(argv)
     try:
-        opener = gzip.open if args.trace.suffix.lower() == ".gz" else open
-        with opener(args.trace, "rt", encoding="utf-8-sig") as file:
-            trace = read_sealed_prefix(file) if args.sealed_prefix else read_trace(file)
-        output = {"physical": trace.physical_report()} if args.physical_only else report(trace)
+        if args.trace.suffix.lower() == ".htr":
+            with args.trace.open("rb") as file:
+                output = read_binary_segment(file, args.physical_only)
+        else:
+            opener = gzip.open if args.trace.suffix.lower() == ".gz" else open
+            with opener(args.trace, "rt", encoding="utf-8-sig") as file:
+                trace = read_sealed_prefix(file) if args.sealed_prefix else read_trace(file)
+            output = {"physical": trace.physical_report()} if args.physical_only else report(trace)
         print(json.dumps(output, indent=2, sort_keys=True))
     except (OSError, EOFError, UnicodeError, InvalidTrace) as exc:
         print(f"heap-replay: {exc}", file=sys.stderr)
