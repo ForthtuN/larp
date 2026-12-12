@@ -391,6 +391,30 @@ fn coalesce_exact_spans_into(writes: &mut [SmallWrite], out: &mut Vec<CoalescedB
     coalesce_spans_into(writes, 0, &[], 0, MAX_SPAN_BYTES, 0, out);
 }
 
+/// A non-overlapping exact span can be streamed in one burst when its
+/// snapshots are already contiguous in destination and scratch order.
+/// Check the endpoints first to cheaply reject interleaved scratch ranges;
+/// the interior check also rejects permutations with identical endpoints.
+#[inline]
+fn linear_snapshot<'a>(block: &CoalescedBlock, group: &[SmallWrite], scratch: &'a [u8]) -> Option<&'a [u8]> {
+    let first = group.first()?;
+    let last = group.last()?;
+    let src = first.scratch_off as usize;
+    let end = last.scratch_off as usize + last.len as usize;
+    if block.has_overlap
+        || first.at != block.start
+        || last.at + u64::from(last.len) != block.end
+        || end.checked_sub(src)? as u64 != block.end - block.start
+        || !group.windows(2).all(|p| {
+            p[0].at + u64::from(p[0].len) == p[1].at
+                && p[0].scratch_off + p[0].len == p[1].scratch_off
+        })
+    {
+        return None;
+    }
+    scratch.get(src..end)
+}
+
 /// Assembles the exact bytes for coalesced block `[span_start, span_end)` into
 /// `out`: scans `group` to fill uncovered gaps via `read_gap(heap_offset, dst)`
 /// (only called for gaps verified outside `cards_own`, where title memory is
@@ -726,21 +750,27 @@ impl Feed {
             };
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
-                // Non-overlapping writes are already sorted by `w.at`: stream
-                // strictly sequentially into write-combined upload memory.
-                let mut cursor = block.start;
-                for w in group.iter() {
-                    assert_eq!(w.at, cursor, "CPUFlow fed-heap span contains a gap");
-                    let dst_off = (w.at - block.start) as usize;
-                    let len = w.len as usize;
-                    // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                    // written sequentially left-to-right.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                if group.len() > 1 && let Some(bytes) = linear_snapshot(block, group, &self.scratch) {
+                    // SAFETY: the snapshot is exactly block_len bytes, and
+                    // data is the disjoint mapped staging piece for this block.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                } else {
+                    // Non-overlapping writes are already sorted by `w.at`: stream
+                    // strictly sequentially into write-combined upload memory.
+                    let mut cursor = block.start;
+                    for w in group.iter() {
+                        assert_eq!(w.at, cursor, "CPUFlow fed-heap span contains a gap");
+                        let dst_off = (w.at - block.start) as usize;
+                        let len = w.len as usize;
+                        // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                        // written sequentially left-to-right.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                        }
+                        cursor = w.at + u64::from(w.len);
                     }
-                    cursor = w.at + u64::from(w.len);
+                    assert_eq!(cursor, block.end);
                 }
-                assert_eq!(cursor, block.end);
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |_, _| {
                     unreachable!("CPUFlow fed-heap span contains a gap");
@@ -2326,6 +2356,43 @@ mod coalesce_tests {
     use super::*;
 
     #[test]
+    fn linear_snapshot_requires_contiguous_source_and_destination() {
+        let scratch: Vec<u8> = (0..32).collect();
+        let mut writes = [
+            SmallWrite { at: 100, scratch_off: 4, len: 4 },
+            SmallWrite { at: 104, scratch_off: 8, len: 4 },
+            SmallWrite { at: 108, scratch_off: 12, len: 4 },
+            SmallWrite { at: 112, scratch_off: 16, len: 4 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_exact_spans_into(&mut writes, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        let b = blocks[0];
+        assert_eq!(linear_snapshot(&b, &writes, &scratch), Some(&scratch[4..20]));
+        // Same endpoint offsets and span length, but an interleaved interior.
+        writes[1].scratch_off = 12;
+        writes[2].scratch_off = 8;
+        assert_eq!(linear_snapshot(&b, &writes, &scratch), None);
+        writes[1].scratch_off = 8;
+        writes[2].scratch_off = 12;
+        writes[1].at += 1;
+        assert_eq!(linear_snapshot(&b, &writes, &scratch), None);
+        writes[1].at -= 1;
+        let mut overlap = b;
+        overlap.has_overlap = true;
+        assert_eq!(linear_snapshot(&overlap, &writes, &scratch), None);
+        assert_eq!(linear_snapshot(&b, &writes, &scratch[..19]), None);
+        // The helper must work with a nonzero scratch offset after a split.
+        coalesce_spans_into(&mut writes, 0, &[], 0, 8, 0, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        for b in &blocks {
+            let group = &writes[b.first..b.first + b.count];
+            let start = group[0].scratch_off as usize;
+            assert_eq!(linear_snapshot(b, group, &scratch), Some(&scratch[start..start + 8]));
+        }
+    }
+
+    #[test]
     fn cpuflow_feed_coalesce_exact_coverage_and_chronological_snapshots() {
         let mut writes = vec![
             SmallWrite { at: 4, scratch_off: 0, len: 4 },
@@ -3117,6 +3184,7 @@ mod tests {
         }
 
         struct Sink {
+            fast: bool,
             pending: Vec<SmallWrite>,
             blocks: Vec<CoalescedBlock>,
             scratch: Vec<u8>,
@@ -3128,13 +3196,14 @@ mod tests {
         }
 
         impl Sink {
-            fn new(batch: usize, len: usize) -> Self {
+            fn new(batch: usize, len: usize, fast: bool) -> Self {
                 // All cases fit within one production 16 MiB arena. Coalescing
                 // only decreases logical bytes; each piece in these cases is
                 // 16-byte aligned, including split windows and overlap unions.
                 let capacity = batch * len.next_multiple_of(16);
                 assert!(capacity <= 16 << 20);
                 Self {
+                    fast,
                     pending: Vec::new(),
                     blocks: Vec::new(),
                     scratch: Vec::new(),
@@ -3187,6 +3256,8 @@ mod tests {
                             panic!("exact coalescer emitted an unannounced gap");
                         });
                         target.copy_from_slice(&self.block_buf);
+                    } else if self.fast && group.len() > 1 && let Some(bytes) = linear_snapshot(&block, group, &self.scratch) {
+                        target.copy_from_slice(bytes);
                     } else {
                         // Same non-overlap streaming algorithm as Feed::flush_pending.
                         let mut cursor = block.start;
@@ -3307,45 +3378,54 @@ mod tests {
                     if pattern == "scratch_cap" && batch != count {
                         continue; // Only the full batch exercises the payload cap.
                     }
-                    let case = format!("feed_mock_{pattern}_{count}_batch_{batch}");
-                    let mut arms = [Sink::new(batch, fixture.len), Sink::new(batch, fixture.len)];
-                    let baseline = arms[0].run(&fixture, batch, false, true);
-                    let candidate = arms[1].run(&fixture, batch, true, true);
-                    assert_eq!(baseline.bytes, count * fixture.len);
-                    assert!(candidate.bytes <= baseline.bytes);
-                    assert!(candidate.copies <= baseline.copies);
-                    assert_eq!(baseline.scratch_bytes, 0);
-                    if pattern == "sparse" {
-                        assert_eq!(candidate.copies, count);
-                        assert_eq!(candidate.bytes, baseline.bytes);
-                    }
-                    if pattern == "scratch_cap" {
-                        assert!(candidate.flushes >= 2);
-                        assert_eq!(candidate.scratch_bytes, SCRATCH_CAP);
-                    }
+                    for compare_opt in [false, true] {
+                        // feed_mock: immediate vs optimized coalescing.
+                        // feed_opt: original vs optimized coalescing, same runner.
+                        let prefix = if compare_opt { "feed_opt" } else { "feed_mock" };
+                        let case = format!("{prefix}_{pattern}_{count}_batch_{batch}");
+                        let mut arms = [Sink::new(batch, fixture.len, false), Sink::new(batch, fixture.len, true)];
+                        let baseline = arms[0].run(&fixture, batch, compare_opt, true);
+                        let candidate = arms[1].run(&fixture, batch, true, true);
+                        if compare_opt {
+                            assert_eq!(baseline, candidate);
+                        } else {
+                            assert_eq!(baseline.bytes, count * fixture.len);
+                            assert!(candidate.bytes <= baseline.bytes);
+                            assert!(candidate.copies <= baseline.copies);
+                            assert_eq!(baseline.scratch_bytes, 0);
+                            if pattern == "sparse" {
+                                assert_eq!(candidate.copies, count);
+                                assert_eq!(candidate.bytes, baseline.bytes);
+                            }
+                            if pattern == "scratch_cap" {
+                                assert!(candidate.flushes >= 2);
+                                assert_eq!(candidate.scratch_bytes, SCRATCH_CAP);
+                            }
+                        }
 
-                    // Warm each arm independently, retaining its reusable buffers.
-                    for (i, arm) in arms.iter_mut().enumerate() {
-                        black_box(arm.run(&fixture, batch, i != 0, false));
-                    }
-                    let mut samples = [0; 2];
-                    for _ in 0..4 {
-                        for i in [0, 1, 1, 0] {
-                            let start = Instant::now();
-                            let metrics = black_box(arms[i].run(black_box(&fixture), batch, i != 0, false));
-                            let ns = start.elapsed().as_nanos();
-                            let expected = if i == 0 { &baseline } else { &candidate };
-                            assert_eq!(metrics.copies, expected.copies);
-                            assert_eq!(metrics.bytes, expected.bytes);
-                            assert_eq!(metrics.cuts, expected.cuts);
-                            let arm = if i == 0 { "baseline" } else { "candidate" };
-                            let sample = samples[i];
-                            samples[i] += 1;
-                            println!(
-                                "PERFLAB {{\"case\":\"{case}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"copies\":{},\"bytes\":{},\"scratch_bytes\":{},\"metadata_bytes\":{},\"staging_bytes\":{},\"cuts\":{},\"flushes\":{}}}",
-                                metrics.copies, metrics.bytes, metrics.scratch_bytes, metrics.metadata_bytes,
-                                metrics.staging_bytes, metrics.cuts, metrics.flushes,
-                            );
+                        // Warm each arm independently, retaining its reusable buffers.
+                        for (i, arm) in arms.iter_mut().enumerate() {
+                            black_box(arm.run(&fixture, batch, compare_opt || i != 0, false));
+                        }
+                        let mut samples = [0; 2];
+                        for _ in 0..4 {
+                            for i in [0, 1, 1, 0] {
+                                let start = Instant::now();
+                                let metrics = black_box(arms[i].run(black_box(&fixture), batch, compare_opt || i != 0, false));
+                                let ns = start.elapsed().as_nanos();
+                                let expected = if i == 0 { &baseline } else { &candidate };
+                                assert_eq!(metrics.copies, expected.copies);
+                                assert_eq!(metrics.bytes, expected.bytes);
+                                assert_eq!(metrics.cuts, expected.cuts);
+                                let arm = if i == 0 { "baseline" } else { "candidate" };
+                                let sample = samples[i];
+                                samples[i] += 1;
+                                println!(
+                                    "PERFLAB {{\"case\":\"{case}\",\"arm\":\"{arm}\",\"sample\":{sample},\"ns\":{ns},\"copies\":{},\"bytes\":{},\"scratch_bytes\":{},\"metadata_bytes\":{},\"staging_bytes\":{},\"cuts\":{},\"flushes\":{}}}",
+                                    metrics.copies, metrics.bytes, metrics.scratch_bytes, metrics.metadata_bytes,
+                                    metrics.staging_bytes, metrics.cuts, metrics.flushes,
+                                );
+                            }
                         }
                     }
                 }
