@@ -151,6 +151,17 @@ pub(crate) fn heap_v29_trim() -> bool {
     })
 }
 
+/// Exact-equivalent search pruning. Separately switchable for A/B.
+#[inline]
+pub(crate) fn heap_v29_fast_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_v29() && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref());
+        tracing::info!(on, "Heap V2.9 pruned heap search (LARP_HEAP_V29_FAST_FIT)");
+        on
+    })
+}
+
 /// Record the title's existing measured intervals in bounded log batches.
 #[inline]
 pub(crate) fn frame_times() -> bool {
@@ -194,7 +205,7 @@ mod tests {
 
     #[test]
     fn heap_runtime_selection_matches_environment() {
-        use super::{heap_v27, heap_v28, heap_v28_precreate, heap_v29, heap_v29_trim, pr_5499_enabled};
+        use super::{heap_v27, heap_v28, heap_v28_precreate, heap_v29, heap_v29_fast_fit, heap_v29_trim, pr_5499_enabled};
         let enabled = |name| pr_5499_enabled(std::env::var(name).ok().as_deref());
         let v29 = enabled("LARP_HEAP_V29");
         let v28 = v29 || enabled("LARP_HEAP_V28");
@@ -204,6 +215,7 @@ mod tests {
         assert_eq!(heap_v27(), v27);
         assert_eq!(heap_v28_precreate(), v28 && enabled(if v29 { "LARP_HEAP_V29_PRECREATE" } else { "LARP_HEAP_V28_PRECREATE" }));
         assert_eq!(heap_v29_trim(), v29 && flag_on(std::env::var_os("LARP_HEAP_V29_TRIM").as_deref()));
+        assert_eq!(heap_v29_fast_fit(), v29 && flag_on(std::env::var_os("LARP_HEAP_V29_FAST_FIT").as_deref()));
     }
 
     #[test]

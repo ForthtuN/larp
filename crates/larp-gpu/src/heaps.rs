@@ -142,6 +142,21 @@ impl Free {
         piece.map(|(&at, &n)| (at, n))
     }
 
+    // Same first/best-fit choice, including the first offset on ties.
+    // An exact-size hole is already optimal; no reason to scan the rest.
+    fn fit_fast(&self, len: u64, best_fit: bool) -> Option<(u64, u64)> {
+        if self.bytes < len { return None; }
+        let mut best: Option<(u64, u64)> = None;
+        for (&at, &n) in &self.pieces {
+            if n < len { continue; }
+            if !best_fit || n == len { return Some((at, n)); }
+            if best.is_none_or(|(_, size)| n < size) {
+                best = Some((at, n));
+            }
+        }
+        best
+    }
+
     /// `len` bytes taken from the front of the free piece of `n` at `at` ([`Free::fit`]'s).
     fn take(&mut self, at: u64, n: u64, len: u64) {
         self.pieces.remove(&at);
@@ -172,6 +187,26 @@ impl Free {
     fn empty(&self, size: u64) -> bool {
         self.bytes == size
     }
+}
+
+// Skip heaps which cannot fit, or cannot beat the fullest fitting heap
+// already found. Input is in stable slot order, preserving tie behavior.
+fn fullest_fit_fast<'a>(
+    heaps: impl Iterator<Item = (usize, &'a Free)>,
+    len: u64,
+    best_fit: bool,
+) -> Option<(u64, usize, u64, u64)> {
+    let mut best: Option<(u64, usize, u64, u64)> = None;
+    for (i, free) in heaps {
+        if free.bytes < len || best.is_some_and(|(bytes, ..)| free.bytes >= bytes) {
+            continue;
+        }
+        if let Some((at, n)) = free.fit_fast(len, best_fit) {
+            best = Some((free.bytes, i, at, n));
+            if free.bytes == len { break; }
+        }
+    }
+    best
 }
 
 #[derive(Default)]
@@ -699,7 +734,13 @@ fn take_with_growth(device: &ID3D12Device, kind: Kind, len: u64, grow: bool) -> 
 fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
     let mut pools = upload_measured_pools(kind == Kind::Upload);
     let pool = &mut pools[kind as usize];
-    let fullest = pool
+    let fullest = if crate::perf_flags::heap_v29_fast_fit() {
+        fullest_fit_fast(
+            pool.heaps.iter().enumerate().filter_map(|(i, h)| Some((i, &h.as_ref()?.free))),
+            len,
+            crate::perf_flags::heap_tuning(),
+        )
+    } else { pool
         .heaps
         .iter()
         .enumerate()
@@ -708,7 +749,7 @@ fn probe_piece(kind: Kind, len: u64) -> Probe<(ID3D12Heap, usize, u64)> {
             let (at, n) = h.free.fit(len)?;
             Some((h.free.bytes, i, at, n))
         })
-        .min_by_key(|&(free, ..)| free);
+        .min_by_key(|&(free, ..)| free) };
     if let Some((_, i, at, n)) = fullest
         && let Some(h) = pool.heaps[i].as_mut()
     {
@@ -1283,6 +1324,23 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v29_pruned_search_preserves_fullest_fit_and_ties() {
+        let heaps = [
+            Free { pieces: BTreeMap::from([(0, STEP), (2 * STEP, STEP)]), bytes: 2 * STEP },
+            Free { pieces: BTreeMap::from([(0, 4 * STEP), (5 * STEP, 2 * STEP)]), bytes: 6 * STEP },
+            Free { pieces: BTreeMap::from([(0, 2 * STEP), (3 * STEP, 4 * STEP)]), bytes: 6 * STEP },
+        ];
+        let scan = |best_fit| fullest_fit_fast(heaps.iter().enumerate(), 2 * STEP, best_fit);
+        assert_eq!(scan(true), Some((6 * STEP, 1, 5 * STEP, 2 * STEP)));
+        assert_eq!(scan(false), Some((6 * STEP, 1, 0, 4 * STEP)));
+        let tight = Free { pieces: BTreeMap::from([(0, 2 * STEP)]), bytes: 2 * STEP };
+        assert_eq!(
+            fullest_fit_fast(heaps.iter().chain(std::iter::once(&tight)).enumerate(), 2 * STEP, true),
+            Some((2 * STEP, 3, 0, 2 * STEP))
+        );
+    }
 
     #[test]
     fn v29_cold_trim_requires_idle_empty_and_no_recent_growth() {
