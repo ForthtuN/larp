@@ -1,7 +1,7 @@
 name: LarpCity 1.3.1 stable custom Windows
 on:
   push:
-    branches: [v1.3.1-stable-custom, work/heap-v28]
+    branches: [v1.3.1-stable-custom, work/heap-v28, work/heap-v29]
   workflow_dispatch:
 permissions:
   contents: read
@@ -81,6 +81,32 @@ jobs:
       - run: cargo test --locked -p larp-loader --lib ps5_rumble
       - run: cargo test --locked -p larp-hle --lib modules::gameinput::haptics
       - run: cargo check --locked -p larp --features diagnostics
+      - name: V2.9 baseline with cold trim, no speculative growth
+        env:
+          LARP_HEAP_V27: '0'
+          LARP_HEAP_V28: '0'
+          LARP_HEAP_V29: '1'
+          LARP_HEAP_V29_TRIM: '1'
+          LARP_HEAP_V29_PRECREATE: '0'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib perf_flags::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: V2.9 guarded precreation, cold trim off
+        env:
+          LARP_HEAP_V29: '1'
+          LARP_HEAP_V29_TRIM: '0'
+          LARP_HEAP_V29_PRECREATE: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib texevents
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib heaps::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: V2.8 without optional backing heap preparation
         env:
           LARP_HEAP_V28_PRECREATE: '0'
