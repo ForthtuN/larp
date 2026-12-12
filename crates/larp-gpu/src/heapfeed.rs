@@ -249,6 +249,56 @@ fn resize_bounded_bytes(bytes: &mut Vec<u8>, len: usize, cap: usize) {
     bytes.resize(len, 0);
 }
 
+/// Keep the initialized backing allocation across batches. Only the prefix
+/// below `used` is live snapshot data. Appending overwrites the entire returned
+/// slice before publishing its SmallWrite; newly grown bytes are initialized
+/// normally, so the existing fault-recovery path can still use a byte slice.
+struct SnapshotScratch {
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl SnapshotScratch {
+    const fn new() -> Self {
+        Self { bytes: Vec::new(), used: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.used
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.used]
+    }
+
+    fn append(&mut self, len: usize) -> &mut [u8] {
+        let start = self.used;
+        let end = start + len;
+        assert!(end <= SCRATCH_CAP);
+        if end > self.bytes.len() {
+            resize_bounded_bytes(&mut self.bytes, end, SCRATCH_CAP);
+        }
+        self.used = end;
+        &mut self.bytes[start..end]
+    }
+
+    fn clear(&mut self) {
+        self.used = 0;
+        if self.bytes.capacity() > SCRATCH_CAP {
+            self.bytes.clear();
+            self.bytes.shrink_to(SCRATCH_CAP / 2);
+        }
+    }
+
+    fn compact(&mut self, pending: &mut [SmallWrite]) {
+        // The uncommon retry path retains exactly the old compaction
+        // algorithm and never includes bytes outside the live prefix.
+        self.bytes.truncate(self.used);
+        compact_pending_writes(pending, &mut self.bytes);
+        self.used = self.bytes.len();
+    }
+}
+
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
 /// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
 /// increasing in chronological capture order across partial flush retries.
@@ -554,7 +604,7 @@ struct Feed {
     pending_min_at: u64,
     pending_max_end: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
-    scratch: Vec<u8>,
+    scratch: SnapshotScratch,
     block_buf: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -580,7 +630,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_min_at: u64::MAX,
     pending_max_end: 0,
     coalesced_blocks: Vec::new(),
-    scratch: Vec::new(),
+    scratch: SnapshotScratch::new(),
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -740,7 +790,7 @@ impl Feed {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
                     retain_unflushed_exact_writes(&mut writes, block.first, block.start);
-                    compact_pending_writes(&mut writes, &mut self.scratch);
+                    self.scratch.compact(&mut writes);
                     self.pending_small = writes;
                     self.recompute_pending_bounds();
                     blocks.clear();
@@ -750,7 +800,7 @@ impl Feed {
             };
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
-                if group.len() > 1 && let Some(bytes) = linear_snapshot(block, group, &self.scratch) {
+                if group.len() > 1 && let Some(bytes) = linear_snapshot(block, group, self.scratch.as_slice()) {
                     // SAFETY: the snapshot is exactly block_len bytes, and
                     // data is the disjoint mapped staging piece for this block.
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
@@ -765,14 +815,14 @@ impl Feed {
                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                         // written sequentially left-to-right.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                            std::ptr::copy_nonoverlapping(self.scratch.as_slice().as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
                         }
                         cursor = w.at + u64::from(w.len);
                     }
                     assert_eq!(cursor, block.end);
                 }
             } else {
-                assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |_, _| {
+                assemble_block(block.start, block.end, group, self.scratch.as_slice(), &mut self.block_buf, |_, _| {
                     unreachable!("CPUFlow fed-heap span contains a gap");
                 });
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
@@ -795,9 +845,6 @@ impl Feed {
         }
         self.coalesced_blocks = blocks;
         self.scratch.clear();
-        if self.scratch.capacity() > SCRATCH_CAP {
-            self.scratch.shrink_to(SCRATCH_CAP / 2);
-        }
         if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
             self.block_buf.clear();
             self.block_buf.shrink_to(65536);
@@ -839,12 +886,11 @@ impl Feed {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            resize_bounded_bytes(&mut self.scratch, scratch_off + byte_len, SCRATCH_CAP);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let snapshot = self.scratch.append(byte_len);
+            take(from, snapshot.as_mut_ptr(), byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
-                model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
+                model[from - start..to - start].copy_from_slice(snapshot);
             }
             let at = (from - start) as u64;
             self.pending_min_at = self.pending_min_at.min(at);
@@ -2288,7 +2334,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let held = std::time::Instant::now();
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
-            compact_pending_writes(pending_small, scratch);
+            scratch.compact(pending_small);
         }
         break (guard, held);
     };
@@ -2354,6 +2400,45 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_scratch_reuse_preserves_live_prefix_and_retry_compaction() {
+        let mut scratch = SnapshotScratch::new();
+        assert_eq!(scratch.bytes.capacity(), 0);
+        scratch.append(4096).fill(0xA5);
+        let capacity = scratch.bytes.capacity();
+        scratch.clear();
+        assert!(scratch.as_slice().is_empty());
+        assert_eq!(scratch.bytes.len(), 4096);
+        assert_eq!(scratch.bytes.capacity(), capacity);
+
+        // A shorter subsequent batch overwrites only the live prefix.
+        // Bytes left from the previous batch cannot be read as snapshots.
+        scratch.append(8).copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        scratch.append(4).fill(0xFE);
+        scratch.append(4).copy_from_slice(&[9, 10, 11, 12]);
+        assert_eq!(scratch.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 0xFE, 0xFE, 0xFE, 0xFE, 9, 10, 11, 12]);
+        let mut remaining = [
+            SmallWrite { at: 4, scratch_off: 12, len: 4 },
+            SmallWrite { at: 0, scratch_off: 4, len: 4 },
+        ];
+        scratch.compact(&mut remaining);
+        assert_eq!(scratch.as_slice(), &[5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(remaining[0].scratch_off, 0);
+        assert_eq!(remaining[1].scratch_off, 4);
+        scratch.append(3).fill(0xDD);
+        assert_eq!(scratch.as_slice(), &[5, 6, 7, 8, 9, 10, 11, 12, 0xDD, 0xDD, 0xDD]);
+        assert_eq!(scratch.bytes.capacity(), capacity);
+        scratch.clear();
+        scratch.append(SCRATCH_CAP).fill(0x42);
+        assert_eq!(scratch.len(), SCRATCH_CAP);
+        assert!(scratch.bytes.capacity() <= SCRATCH_CAP);
+        assert!(pending_over_cap(1, scratch.len(), 1));
+        scratch.clear();
+        scratch.append(17).fill(0);
+        assert_eq!(scratch.as_slice(), &[0; 17]);
+        assert!(!pending_over_cap(1, scratch.len(), 1));
+    }
 
     #[test]
     fn linear_snapshot_requires_contiguous_source_and_destination() {
