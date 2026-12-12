@@ -8579,6 +8579,224 @@ mod mip_seen_index_tests {
     }
 }
 
+/// A bounded wave may move transitions ahead of earlier copies only when
+/// those copies use disjoint resources or the same resource in the same role.
+/// The physical resource key additionally catches distinct Hosted aliases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MipWaveUse {
+    resource: usize,
+    seen: usize,
+    write: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MipWaveAction {
+    Append,
+    Flush,
+    Direct,
+}
+
+struct MipWave<T> {
+    pending: Vec<(T, Option<MipWaveUse>, MipWaveUse)>,
+}
+
+impl<T> MipWave<T> {
+    const LIMIT: usize = 32;
+
+    fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    fn action(&self, source: Option<MipWaveUse>, dest: MipWaveUse) -> MipWaveAction {
+        if source.is_some_and(|s| s.resource == dest.resource || s.seen == dest.seen) {
+            // Preserve the original self-copy path rather than inventing
+            // subresource state tracking or silently dropping the copy.
+            return MipWaveAction::Direct;
+        }
+        let mut action = if self.pending.len() >= Self::LIMIT { MipWaveAction::Flush } else { MipWaveAction::Append };
+        for (_, old_source, old_dest) in &self.pending {
+            for old in old_source.iter().chain(std::iter::once(old_dest)) {
+                for new in source.iter().chain(std::iter::once(&dest)) {
+                    if old.resource == new.resource || old.seen == new.seen {
+                        if old.resource != new.resource || old.seen != new.seen {
+                            return MipWaveAction::Direct;
+                        }
+                        if old.write != new.write {
+                            action = MipWaveAction::Flush;
+                        }
+                    }
+                }
+            }
+        }
+        action
+    }
+
+    fn push(&mut self, copy: T, source: Option<MipWaveUse>, dest: MipWaveUse) {
+        self.pending.push((copy, source, dest));
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.pending.drain(..).map(|(copy, _, _)| copy)
+    }
+}
+
+#[cfg(test)]
+mod cpuflow_mip_wave_tests {
+    use super::{MipWave, MipWaveAction, MipWaveUse};
+
+    fn use_of(seen: usize, write: bool) -> MipWaveUse {
+        MipWaveUse { resource: seen + 1, seen, write }
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_keep_copy_order_and_split_role_changes() {
+        let mut wave = MipWave::new();
+        let mut emitted = Vec::new();
+        let mut sizes = Vec::new();
+        let ops = [
+            (None, use_of(0, true)),
+            (None, use_of(1, true)),
+            (None, use_of(0, true)),
+            (Some(use_of(0, false)), use_of(2, true)),
+            (Some(use_of(0, false)), use_of(3, true)),
+            (None, use_of(0, true)),
+        ];
+        for (i, (source, dest)) in ops.into_iter().enumerate() {
+            match wave.action(source, dest) {
+                MipWaveAction::Flush => {
+                    sizes.push(wave.pending.len());
+                    emitted.extend(wave.drain());
+                }
+                MipWaveAction::Append => {}
+                MipWaveAction::Direct => panic!("unexpected alias"),
+            }
+            wave.push(i, source, dest);
+        }
+        sizes.push(wave.pending.len());
+        emitted.extend(wave.drain());
+        assert_eq!(sizes, [3, 2, 1]);
+        assert_eq!(emitted, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_aliases_use_original_direct_path() {
+        let mut wave = MipWave::new();
+        wave.push(0, None, use_of(0, true));
+        let alias = MipWaveUse { resource: 1, seen: 8, write: true };
+        assert_eq!(wave.action(None, alias), MipWaveAction::Direct);
+        assert_eq!(wave.action(Some(use_of(0, false)), use_of(0, true)), MipWaveAction::Direct);
+        assert_eq!(wave.action(Some(use_of(0, false)), alias), MipWaveAction::Direct);
+        assert_eq!(wave.drain().collect::<Vec<_>>(), [0]);
+        // The direct operation is not consumed by the wave. The caller
+        // records it on the original path after flushing earlier copies.
+        assert_eq!(wave.action(None, alias), MipWaveAction::Append);
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_are_bounded_and_empty_is_allocation_free() {
+        let mut wave = MipWave::new();
+        assert_eq!(wave.pending.capacity(), 0);
+        assert_eq!(wave.drain().count(), 0);
+        for i in 0..MipWave::<usize>::LIMIT {
+            assert_eq!(wave.action(None, use_of(i, true)), MipWaveAction::Append);
+            wave.push(i, None, use_of(i, true));
+        }
+        assert_eq!(wave.action(None, use_of(0, true)), MipWaveAction::Flush);
+        let capacity = wave.pending.capacity();
+        assert_eq!(wave.drain().collect::<Vec<_>>(), (0..MipWave::<usize>::LIMIT).collect::<Vec<_>>());
+        assert_eq!(wave.pending.capacity(), capacity);
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_preserve_transitions_and_copy_states() {
+        type Copy = (usize, Option<usize>, usize);
+        #[derive(Default)]
+        struct Trace {
+            planned: [u8; 10],
+            actual: [u8; 10],
+            barriers: Vec<(usize, u8, u8)>,
+            transitions: Vec<(usize, u8, u8)>,
+            copies: Vec<Copy>,
+            calls: usize,
+        }
+        impl Trace {
+            fn move_to(&mut self, i: usize, state: u8) {
+                let old = self.planned[i];
+                if old != state {
+                    self.barriers.push((i, old, state));
+                    self.planned[i] = state;
+                }
+            }
+            fn flush(&mut self) {
+                self.calls += usize::from(!self.barriers.is_empty());
+                for (i, old, state) in self.barriers.drain(..) {
+                    assert_eq!(self.actual[i], old);
+                    self.actual[i] = state;
+                    self.transitions.push((i, old, state));
+                }
+            }
+            fn copy(&mut self, copy: Copy) {
+                let (_, source, dest) = copy;
+                assert_eq!(self.actual[dest], 2);
+                if let Some(source) = source {
+                    assert_eq!(self.actual[source], 1);
+                }
+                self.copies.push(copy);
+            }
+        }
+        fn run(batched: bool) -> Trace {
+            let mut trace = Trace::default();
+            let mut wave = MipWave::new();
+            let ops = [
+                Some((None, 0)), Some((None, 1)), Some((None, 2)), None,
+                Some((None, 3)), Some((None, 4)), Some((None, 5)), Some((None, 6)),
+                Some((Some(0), 7)), Some((Some(0), 8)), Some((None, 0)),
+                Some((Some(8), 9)), Some((Some(7), 9)),
+            ];
+            for (n, op) in ops.into_iter().enumerate() {
+                // A failed lookup queues neither a transition nor a copy.
+                let Some((source, dest)) = op else { continue };
+                let src = source.map(|i| use_of(i, false));
+                let dst = use_of(dest, true);
+                let action = if batched { wave.action(src, dst) } else { MipWaveAction::Direct };
+                if action != MipWaveAction::Append {
+                    trace.flush();
+                    for copy in wave.drain() {
+                        trace.copy(copy);
+                    }
+                }
+                if let Some(i) = source {
+                    trace.move_to(i, 1);
+                }
+                trace.move_to(dest, 2);
+                let copy = (n, source, dest);
+                if action == MipWaveAction::Direct {
+                    trace.flush();
+                    trace.copy(copy);
+                } else {
+                    wave.push(copy, src, dst);
+                }
+            }
+            trace.flush();
+            for copy in wave.drain() {
+                trace.copy(copy);
+            }
+            for i in 0..trace.planned.len() {
+                trace.move_to(i, 0);
+            }
+            trace.flush();
+            trace
+        }
+        let old = run(false);
+        let new = run(true);
+        assert_eq!(new.copies, old.copies);
+        assert_eq!(new.transitions, old.transitions);
+        assert_eq!(new.actual, [0; 10]);
+        assert_eq!(new.actual, old.actual);
+        assert!(new.calls < old.calls);
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -9560,6 +9778,9 @@ impl Host {
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let optimized = crate::cpuflow::mips();
+        // No wave allocation for small batches or cached Shows-only exchanges.
+        let waves = crate::cpuflow::mip_waves() && ops.len() >= 8
+            && ops.iter().filter(|op| matches!(op, Op::Upload { .. } | Op::Copy { .. })).nth(7).is_some();
         let mut index = MipSeenIndex::new(optimized);
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -9571,20 +9792,17 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut index, &mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                if optimized {
-                                    list.ResourceBarrier(&barriers);
-                                    barriers.clear();
-                                } else {
-                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
-                                }
-                            }
+                // A wave keeps only borrowed operation data and Seen indices;
+                // their existing owners outlive recording and submission.
+                struct CopyOp<'a> {
+                    op: &'a Op,
+                    source: Option<usize>,
+                    dest: usize,
+                }
+                let record_copy = |copy: CopyOp<'_>, seen: &[Seen]| {
+                    let i = copy.dest;
+                    match copy.op {
+                        Op::Upload { buffer, copies, .. } => {
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -9599,20 +9817,8 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut index, &mut seen, from), find(&mut index, &mut seen, into)) else {
-                                continue;
-                            };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                if optimized {
-                                    list.ResourceBarrier(&barriers);
-                                    barriers.clear();
-                                } else {
-                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
-                                }
-                            }
+                        Op::Copy { subresources, .. } => {
+                            let f = copy.source.expect("resolved mip source");
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -9627,12 +9833,74 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
+                        Op::Shows { .. } => unreachable!("not a mip copy"),
+                    }
+                };
+                let emit_barriers = |barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                    if !barriers.is_empty() {
+                        if optimized || waves {
+                            list.ResourceBarrier(barriers);
+                            barriers.clear();
+                        } else {
+                            list.ResourceBarrier(&std::mem::take(barriers));
+                        }
+                    }
+                };
+                let flush = |wave: &mut MipWave<CopyOp<'_>>, seen: &[Seen], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                    emit_barriers(barriers);
+                    for copy in wave.drain() {
+                        record_copy(copy, seen);
+                    }
+                };
+                let mut wave = MipWave::new();
+                for op in &ops {
+                    let (source, dest) = match op {
+                        Op::Upload { into, buffer, .. } => {
+                            buffers.push(buffer.clone());
+                            let Some(i) = find(&mut index, &mut seen, into) else { continue };
+                            (None, i)
+                        }
+                        Op::Copy { from, into, .. } => {
+                            let (Some(f), Some(i)) = (find(&mut index, &mut seen, from), find(&mut index, &mut seen, into)) else {
+                                continue;
+                            };
+                            (Some(f), i)
+                        }
                         Op::Shows { handle, hosted } => {
                             let _ = find(&mut index, &mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
+                            continue;
                         }
+                    };
+                    let usage = |i: usize, write| MipWaveUse { resource: seen[i].texture.as_raw() as usize, seen: i, write };
+                    // A wave only starts with a transition to batch; plain
+                    // copies on an empty wave keep the immediate fast path.
+                    let (action, src_use, dst_use) = if waves && (!wave.pending.is_empty()
+                        || seen[dest].state != D3D12_RESOURCE_STATE_COPY_DEST
+                        || source.is_some_and(|f| seen[f].state != D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    {
+                        let src_use = source.map(|f| usage(f, false));
+                        let dst_use = usage(dest, true);
+                        (wave.action(src_use, dst_use), src_use, Some(dst_use))
+                    } else {
+                        (MipWaveAction::Direct, None, None)
+                    };
+                    if action != MipWaveAction::Append && !wave.pending.is_empty() {
+                        flush(&mut wave, &seen, &mut barriers);
+                    }
+                    if let Some(f) = source {
+                        move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                    }
+                    move_to(&mut seen, dest, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                    let copy = CopyOp { op, source, dest };
+                    if action == MipWaveAction::Direct || (wave.pending.is_empty() && barriers.is_empty()) {
+                        emit_barriers(&mut barriers);
+                        record_copy(copy, &seen);
+                    } else {
+                        wave.push(copy, src_use, dst_use.expect("wave destination"));
                     }
                 }
+                flush(&mut wave, &seen, &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
