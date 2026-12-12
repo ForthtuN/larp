@@ -8891,6 +8891,224 @@ mod mip_seen_index_tests {
     }
 }
 
+/// A bounded wave may move transitions ahead of earlier copies only when
+/// those copies use disjoint resources or the same resource in the same role.
+/// The physical resource key additionally catches distinct Hosted aliases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MipWaveUse {
+    resource: usize,
+    seen: usize,
+    write: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MipWaveAction {
+    Append,
+    Flush,
+    Direct,
+}
+
+struct MipWave<T> {
+    pending: Vec<(T, Option<MipWaveUse>, MipWaveUse)>,
+}
+
+impl<T> MipWave<T> {
+    const LIMIT: usize = 32;
+
+    fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    fn action(&self, source: Option<MipWaveUse>, dest: MipWaveUse) -> MipWaveAction {
+        if source.is_some_and(|s| s.resource == dest.resource || s.seen == dest.seen) {
+            // Preserve the original self-copy path rather than inventing
+            // subresource state tracking or silently dropping the copy.
+            return MipWaveAction::Direct;
+        }
+        let mut action = if self.pending.len() >= Self::LIMIT { MipWaveAction::Flush } else { MipWaveAction::Append };
+        for (_, old_source, old_dest) in &self.pending {
+            for old in old_source.iter().chain(std::iter::once(old_dest)) {
+                for new in source.iter().chain(std::iter::once(&dest)) {
+                    if old.resource == new.resource || old.seen == new.seen {
+                        if old.resource != new.resource || old.seen != new.seen {
+                            return MipWaveAction::Direct;
+                        }
+                        if old.write != new.write {
+                            action = MipWaveAction::Flush;
+                        }
+                    }
+                }
+            }
+        }
+        action
+    }
+
+    fn push(&mut self, copy: T, source: Option<MipWaveUse>, dest: MipWaveUse) {
+        self.pending.push((copy, source, dest));
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.pending.drain(..).map(|(copy, _, _)| copy)
+    }
+}
+
+#[cfg(test)]
+mod cpuflow_mip_wave_tests {
+    use super::{MipWave, MipWaveAction, MipWaveUse};
+
+    fn use_of(seen: usize, write: bool) -> MipWaveUse {
+        MipWaveUse { resource: seen + 1, seen, write }
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_keep_copy_order_and_split_role_changes() {
+        let mut wave = MipWave::new();
+        let mut emitted = Vec::new();
+        let mut sizes = Vec::new();
+        let ops = [
+            (None, use_of(0, true)),
+            (None, use_of(1, true)),
+            (None, use_of(0, true)),
+            (Some(use_of(0, false)), use_of(2, true)),
+            (Some(use_of(0, false)), use_of(3, true)),
+            (None, use_of(0, true)),
+        ];
+        for (i, (source, dest)) in ops.into_iter().enumerate() {
+            match wave.action(source, dest) {
+                MipWaveAction::Flush => {
+                    sizes.push(wave.pending.len());
+                    emitted.extend(wave.drain());
+                }
+                MipWaveAction::Append => {}
+                MipWaveAction::Direct => panic!("unexpected alias"),
+            }
+            wave.push(i, source, dest);
+        }
+        sizes.push(wave.pending.len());
+        emitted.extend(wave.drain());
+        assert_eq!(sizes, [3, 2, 1]);
+        assert_eq!(emitted, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_aliases_use_original_direct_path() {
+        let mut wave = MipWave::new();
+        wave.push(0, None, use_of(0, true));
+        let alias = MipWaveUse { resource: 1, seen: 8, write: true };
+        assert_eq!(wave.action(None, alias), MipWaveAction::Direct);
+        assert_eq!(wave.action(Some(use_of(0, false)), use_of(0, true)), MipWaveAction::Direct);
+        assert_eq!(wave.action(Some(use_of(0, false)), alias), MipWaveAction::Direct);
+        assert_eq!(wave.drain().collect::<Vec<_>>(), [0]);
+        // The direct operation is not consumed by the wave. The caller
+        // records it on the original path after flushing earlier copies.
+        assert_eq!(wave.action(None, alias), MipWaveAction::Append);
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_are_bounded_and_empty_is_allocation_free() {
+        let mut wave = MipWave::new();
+        assert_eq!(wave.pending.capacity(), 0);
+        assert_eq!(wave.drain().count(), 0);
+        for i in 0..MipWave::<usize>::LIMIT {
+            assert_eq!(wave.action(None, use_of(i, true)), MipWaveAction::Append);
+            wave.push(i, None, use_of(i, true));
+        }
+        assert_eq!(wave.action(None, use_of(0, true)), MipWaveAction::Flush);
+        let capacity = wave.pending.capacity();
+        assert_eq!(wave.drain().collect::<Vec<_>>(), (0..MipWave::<usize>::LIMIT).collect::<Vec<_>>());
+        assert_eq!(wave.pending.capacity(), capacity);
+    }
+
+    #[test]
+    fn cpuflow_mip_waves_preserve_transitions_and_copy_states() {
+        type Copy = (usize, Option<usize>, usize);
+        #[derive(Default)]
+        struct Trace {
+            planned: [u8; 10],
+            actual: [u8; 10],
+            barriers: Vec<(usize, u8, u8)>,
+            transitions: Vec<(usize, u8, u8)>,
+            copies: Vec<Copy>,
+            calls: usize,
+        }
+        impl Trace {
+            fn move_to(&mut self, i: usize, state: u8) {
+                let old = self.planned[i];
+                if old != state {
+                    self.barriers.push((i, old, state));
+                    self.planned[i] = state;
+                }
+            }
+            fn flush(&mut self) {
+                self.calls += usize::from(!self.barriers.is_empty());
+                for (i, old, state) in self.barriers.drain(..) {
+                    assert_eq!(self.actual[i], old);
+                    self.actual[i] = state;
+                    self.transitions.push((i, old, state));
+                }
+            }
+            fn copy(&mut self, copy: Copy) {
+                let (_, source, dest) = copy;
+                assert_eq!(self.actual[dest], 2);
+                if let Some(source) = source {
+                    assert_eq!(self.actual[source], 1);
+                }
+                self.copies.push(copy);
+            }
+        }
+        fn run(batched: bool) -> Trace {
+            let mut trace = Trace::default();
+            let mut wave = MipWave::new();
+            let ops = [
+                Some((None, 0)), Some((None, 1)), Some((None, 2)), None,
+                Some((None, 3)), Some((None, 4)), Some((None, 5)), Some((None, 6)),
+                Some((Some(0), 7)), Some((Some(0), 8)), Some((None, 0)),
+                Some((Some(8), 9)), Some((Some(7), 9)),
+            ];
+            for (n, op) in ops.into_iter().enumerate() {
+                // A failed lookup queues neither a transition nor a copy.
+                let Some((source, dest)) = op else { continue };
+                let src = source.map(|i| use_of(i, false));
+                let dst = use_of(dest, true);
+                let action = if batched { wave.action(src, dst) } else { MipWaveAction::Direct };
+                if action != MipWaveAction::Append {
+                    trace.flush();
+                    for copy in wave.drain() {
+                        trace.copy(copy);
+                    }
+                }
+                if let Some(i) = source {
+                    trace.move_to(i, 1);
+                }
+                trace.move_to(dest, 2);
+                let copy = (n, source, dest);
+                if action == MipWaveAction::Direct {
+                    trace.flush();
+                    trace.copy(copy);
+                } else {
+                    wave.push(copy, src, dst);
+                }
+            }
+            trace.flush();
+            for copy in wave.drain() {
+                trace.copy(copy);
+            }
+            for i in 0..trace.planned.len() {
+                trace.move_to(i, 0);
+            }
+            trace.flush();
+            trace
+        }
+        let old = run(false);
+        let new = run(true);
+        assert_eq!(new.copies, old.copies);
+        assert_eq!(new.transitions, old.transitions);
+        assert_eq!(new.actual, [0; 10]);
+        assert_eq!(new.actual, old.actual);
+        assert!(new.calls < old.calls);
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -9959,32 +10177,34 @@ impl Host {
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let optimized = crate::cpuflow::mips();
+        // No wave allocation for small batches or cached Shows-only exchanges.
+        let waves = crate::cpuflow::mip_waves() && ops.len() >= 8
+            && ops.iter().filter(|op| matches!(op, Op::Upload { .. } | Op::Copy { .. })).nth(7).is_some();
         let mut index = MipSeenIndex::new(optimized);
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
+        let counts = crate::cpuflow::MipCounts::default();
         let mut cpuflow_recording = crate::cpuflow::Scope::new(crate::cpuflow::Phase::MipRecord);
         cpuflow_recording.items(ops.len());
         let recording = crate::stream_diag::Scope::new("host.mips_record_submit");
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut index, &mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                if optimized {
-                                    list.ResourceBarrier(&barriers);
-                                    barriers.clear();
-                                } else {
-                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
-                                }
-                            }
+                // A wave keeps only borrowed operation data and Seen indices;
+                // their existing owners outlive recording and submission.
+                struct CopyOp<'a> {
+                    op: &'a Op,
+                    source: Option<usize>,
+                    dest: usize,
+                }
+                let record_copy = |copy: CopyOp<'_>, seen: &[Seen], work: &mut CompactStreamingWork| {
+                    let i = copy.dest;
+                    match copy.op {
+                        Op::Upload { buffer, copies, .. } => {
+                            counts.copy(copies.len());
                             for &(subresource, footprint) in copies {
                                 work.upload(&footprint);
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -10000,20 +10220,9 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut index, &mut seen, from), find(&mut index, &mut seen, into)) else {
-                                continue;
-                            };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                if optimized {
-                                    list.ResourceBarrier(&barriers);
-                                    barriers.clear();
-                                } else {
-                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
-                                }
-                            }
+                        Op::Copy { subresources, .. } => {
+                            let f = copy.source.expect("resolved mip source");
+                            counts.copy(subresources.len());
                             work.count(subresources.len());
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -10029,17 +10238,82 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
+                        Op::Shows { .. } => unreachable!("not a mip copy"),
+                    }
+                };
+                let emit_barriers = |barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                    if !barriers.is_empty() {
+                        counts.barrier(barriers.len());
+                        if optimized || waves {
+                            list.ResourceBarrier(barriers);
+                            barriers.clear();
+                        } else {
+                            list.ResourceBarrier(&std::mem::take(barriers));
+                        }
+                    }
+                };
+                let flush = |wave: &mut MipWave<CopyOp<'_>>, seen: &[Seen], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>, work: &mut CompactStreamingWork| {
+                    emit_barriers(barriers);
+                    if !wave.pending.is_empty() { counts.wave(); }
+                    for copy in wave.drain() {
+                        record_copy(copy, seen, work);
+                    }
+                };
+                let mut wave = MipWave::new();
+                for op in &ops {
+                    let (source, dest) = match op {
+                        Op::Upload { into, buffer, .. } => {
+                            buffers.push(buffer.clone());
+                            let Some(i) = find(&mut index, &mut seen, into) else { continue };
+                            (None, i)
+                        }
+                        Op::Copy { from, into, .. } => {
+                            let (Some(f), Some(i)) = (find(&mut index, &mut seen, from), find(&mut index, &mut seen, into)) else {
+                                continue;
+                            };
+                            (Some(f), i)
+                        }
                         Op::Shows { handle, hosted } => {
                             let _ = find(&mut index, &mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
+                            continue;
                         }
+                    };
+                    let usage = |i: usize, write| MipWaveUse { resource: seen[i].texture.as_raw() as usize, seen: i, write };
+                    // A wave only starts with a transition to batch; plain
+                    // copies on an empty wave keep the immediate fast path.
+                    let (action, src_use, dst_use) = if waves && (!wave.pending.is_empty()
+                        || seen[dest].state != D3D12_RESOURCE_STATE_COPY_DEST
+                        || source.is_some_and(|f| seen[f].state != D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    {
+                        let src_use = source.map(|f| usage(f, false));
+                        let dst_use = usage(dest, true);
+                        (wave.action(src_use, dst_use), src_use, Some(dst_use))
+                    } else {
+                        (MipWaveAction::Direct, None, None)
+                    };
+                    if action != MipWaveAction::Append && !wave.pending.is_empty() {
+                        flush(&mut wave, &seen, &mut barriers, work);
+                    }
+                    if let Some(f) = source {
+                        move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                    }
+                    move_to(&mut seen, dest, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                    let copy = CopyOp { op, source, dest };
+                    if action == MipWaveAction::Direct || (wave.pending.is_empty() && barriers.is_empty()) {
+                        emit_barriers(&mut barriers);
+                        record_copy(copy, &seen, work);
+                    } else {
+                        wave.push(copy, src_use, dst_use.expect("wave destination"));
                     }
                 }
+                flush(&mut wave, &seen, &mut barriers, work);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
                 }
                 if !barriers.is_empty() {
+                    counts.barrier(barriers.len());
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
@@ -10056,6 +10330,7 @@ impl Host {
         };
         drop(recording);
         drop(cpuflow_recording);
+        counts.report(waves);
         drop(index);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
@@ -12150,6 +12425,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
+        let cpuflow_lock = crate::cpuflow::Scope::new(crate::cpuflow::Phase::SubmitLock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -12160,6 +12436,8 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(cpuflow_lock);
+        let cpuflow_before = crate::cpuflow::Scope::new(crate::cpuflow::Phase::BeforePrepare);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -12233,7 +12511,10 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        drop(cpuflow_before);
         let started = std::time::Instant::now();
+        use crate::cpuflow::PrepStage;
+        let mut cpuflow_prep = crate::cpuflow::PrepTrace::new(started);
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -12246,10 +12527,12 @@ impl Host {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        batch.fast = crate::cpuflow::deferred_fast();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        cpuflow_prep.to(PrepStage::Ask, settled);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -12338,6 +12621,7 @@ impl Host {
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
+            cpuflow_prep.to(PrepStage::Steps, settled);
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
@@ -12365,6 +12649,7 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            cpuflow_prep.to(PrepStage::Preludes, settled);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -12425,11 +12710,13 @@ impl Host {
                 lists.push(Some(behind));
             }
         }
+        cpuflow_prep.to(PrepStage::Flush, settled);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        cpuflow_prep.to(PrepStage::Snapshots, settled);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -12461,8 +12748,10 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        cpuflow_prep.to(PrepStage::Textures, settled);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        cpuflow_prep.to(PrepStage::Buffers, settled);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12558,6 +12847,7 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        cpuflow_prep.to(PrepStage::Card, settled);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -12566,6 +12856,8 @@ impl Host {
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
+        cpuflow_prep.finish(prepared, settled);
+        let cpuflow_touch = crate::cpuflow::Scope::new(crate::cpuflow::Phase::PostPrepareTouch);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -12607,7 +12899,9 @@ impl Host {
         } else {
             None
         };
+        drop(cpuflow_touch);
         if late {
+            let cpuflow_execute = crate::cpuflow::Scope::new(crate::cpuflow::Phase::SubmitExecute);
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -12627,6 +12921,7 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
+            drop(cpuflow_execute);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -14721,6 +15016,11 @@ impl HostList {
         if !had_deferred {
             return false;
         }
+        // PLANNED is thread-local and its writers run under the submission
+        // mutex, before this loop. Never borrow it across arbitrary work;
+        // re-read the empty-plan shortcut after every opaque callback.
+        let fast = batch.fast;
+        let mut may_plan = !fast || PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -14754,7 +15054,7 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                    if may_plan && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
                         _ => None,
                     }) {
@@ -14791,7 +15091,7 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                    if may_plan && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
                         _ => None,
                     }) {
@@ -14827,38 +15127,40 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if may_plan {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -14883,6 +15185,9 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                     }
+                    if fast {
+                        may_plan = PLANNED.with(|p| !p.borrow().is_empty());
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
@@ -14896,7 +15201,14 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
-                    if batch.has(shadow) {
+                    if fast {
+                        // Remove once rather than checking membership and
+                        // then looking up the same entry again.
+                        if let Some(gathered) = batch.take_one(shadow) {
+                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
+                            Batch::update(gathered);
+                        }
+                    } else if batch.has(shadow) {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
                         batch.flush_one(shadow);
                     }
@@ -14949,6 +15261,7 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct Batch {
+    fast: bool,
     refreshes: Vec<Gathered>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
@@ -14974,27 +15287,128 @@ struct Gathered {
     exact_members: Vec<(usize, usize, Ask)>,
 }
 
+/// Find the existing slot or reserve the next one, without a second hash
+/// lookup on a miss in the fast path. Slots are never reordered here.
+#[inline]
+fn batch_slot(index: &mut FastMap<usize, usize>, key: usize, next: usize, fast: bool) -> usize {
+    if fast {
+        *index.entry(key).or_insert(next)
+    } else if let Some(&at) = index.get(&key) {
+        at
+    } else {
+        index.insert(key, next);
+        next
+    }
+}
+
+/// Remove a pending entry once and repair the index of the last entry
+/// moved into its place, exactly as the original flush_one did.
+#[inline]
+fn batch_take<T>(
+    entries: &mut Vec<T>,
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    key_of: impl FnOnce(&T) -> usize,
+) -> Option<T> {
+    let at = index.remove(&key)?;
+    let gathered = entries.swap_remove(at);
+    if let Some(moved) = entries.get(at) {
+        index.insert(key_of(moved), at);
+    }
+    Some(gathered)
+}
+
+#[cfg(test)]
+mod cpuflow_deferred_batch_tests {
+    use super::{batch_slot, batch_take, FastMap};
+
+    #[test]
+    fn cpuflow_batch_slots_and_removals_match_original() {
+        let mut reference: Vec<(usize, usize)> = Vec::new();
+        let mut reference_index: FastMap<usize, usize> = FastMap::default();
+        let mut actual = Vec::new();
+        let mut actual_index = FastMap::default();
+        let mut seed = 0xC0FFEE_u64;
+        for n in 0..2048 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = ((seed >> 32) % 31) as usize;
+            if n % 3 == 0 {
+                let expected = reference_index.remove(&key).map(|at| {
+                    let item = reference.swap_remove(at);
+                    if let Some(&(moved, _)) = reference.get(at) {
+                        reference_index.insert(moved, at);
+                    }
+                    item
+                });
+                assert_eq!(batch_take(&mut actual, &mut actual_index, key, |r: &(usize, usize)| r.0), expected);
+            } else {
+                let expected = match reference_index.get(&key) {
+                    Some(&at) => at,
+                    None => {
+                        let at = reference.len();
+                        reference_index.insert(key, at);
+                        reference.push((key, 0));
+                        at
+                    }
+                };
+                let at = batch_slot(&mut actual_index, key, actual.len(), true);
+                assert_eq!(at, expected);
+                if at == actual.len() {
+                    actual.push((key, 0));
+                }
+                reference[expected].1 += 1;
+                actual[at].1 += 1;
+            }
+            assert_eq!(actual, reference);
+            assert_eq!(actual_index, reference_index);
+        }
+        // The gated-off lookup and insertion path remains identical.
+        let mut index = FastMap::default();
+        assert_eq!(batch_slot(&mut index, 7, 0, false), 0);
+        assert_eq!(batch_slot(&mut index, 7, 1, false), 0);
+        assert_eq!(batch_slot(&mut index, 8, 1, false), 1);
+    }
+
+    #[test]
+    fn cpuflow_batch_take_preserves_owner_until_update() {
+        use std::sync::Arc;
+        let a = Arc::new(1u8);
+        let b = Arc::new(1u8);
+        let key = |r: &Arc<u8>| Arc::as_ptr(r) as usize;
+        let (ka, kb) = (key(&a), key(&b));
+        let (wa, wb) = (Arc::downgrade(&a), Arc::downgrade(&b));
+        let mut entries = vec![a, b];
+        let mut index: FastMap<usize, usize> = [(ka, 0), (kb, 1)].into_iter().collect();
+        let removed = batch_take(&mut entries, &mut index, ka, key).unwrap();
+        assert!(wa.upgrade().is_some());
+        assert_eq!(index.get(&kb), Some(&0));
+        assert!(batch_take(&mut entries, &mut index, ka, key).is_none());
+        drop(removed);
+        assert!(wa.upgrade().is_none());
+        assert!(wb.upgrade().is_some());
+        drop(batch_take(&mut entries, &mut index, kb, key));
+        assert!(wb.upgrade().is_none());
+        assert!(index.is_empty() && entries.is_empty());
+    }
+}
+
 impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
+        let at = batch_slot(&mut self.index, key, self.refreshes.len(), self.fast);
+        if at == self.refreshes.len() {
+            self.refreshes.push(Gathered {
+                shadow: shadow.clone(),
+                from: usize::MAX,
+                to: 0,
+                exact: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                members: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact_members: Vec::new(),
+            });
+        }
         &mut self.refreshes[at]
     }
 
@@ -15031,15 +15445,18 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
-            return;
-        };
-        let gathered = self.refreshes.swap_remove(at);
-        // The last entry took its place.
-        if let Some(moved) = self.refreshes.get(at) {
-            self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
+        if let Some(gathered) = self.take_one(shadow) {
+            Self::update(gathered);
         }
-        Self::update(gathered);
+    }
+
+    fn take_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Gathered> {
+        batch_take(
+            &mut self.refreshes,
+            &mut self.index,
+            std::sync::Arc::as_ptr(shadow) as usize,
+            |r| std::sync::Arc::as_ptr(&r.shadow) as usize,
+        )
     }
 
     /// Brings what was gathered for a copy up to date, timed.

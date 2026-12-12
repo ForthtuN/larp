@@ -13,6 +13,28 @@ struct Flags {
     plan: bool,
     overlap: bool,
     diag: bool,
+    v2: V2Flags,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct V2Flags {
+    enabled: bool,
+    mip_waves: bool,
+    deferred_fast: bool,
+    draw_fast: bool,
+}
+
+impl V2Flags {
+    fn resolve(enabled: bool, mips: bool, submit: bool, values: [Option<&str>; 4]) -> Self {
+        let [v2, waves, deferred, draw] = values;
+        let enabled = enabled && flag(v2, false);
+        Self {
+            enabled,
+            mip_waves: enabled && mips && flag(waves, true),
+            deferred_fast: enabled && submit && flag(deferred, true),
+            draw_fast: enabled && flag(draw, true),
+        }
+    }
 }
 
 fn flag(value: Option<&str>, default: bool) -> bool {
@@ -24,18 +46,20 @@ fn flag(value: Option<&str>, default: bool) -> bool {
 }
 
 impl Flags {
-    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>) -> Self {
+    fn resolve(master: Option<&str>, mips: Option<&str>, submit: Option<&str>, diag: Option<&str>, advanced: Option<&str>, plan: Option<&str>, overlap: Option<&str>, v2: [Option<&str>; 4]) -> Self {
         let enabled = flag(master, false);
         let advanced = flag(advanced, false);
         let submit = enabled && flag(submit, true);
+        let mips = enabled && flag(mips, true);
         Self {
             enabled,
-            mips: enabled && flag(mips, true),
+            mips,
             submit,
             plan: submit && flag(plan, advanced),
             overlap: submit && flag(overlap, advanced),
             // Diagnostics also work with the master disabled for baseline measurements.
             diag: flag(diag, false),
+            v2: V2Flags::resolve(enabled, mips, submit, v2),
         }
     }
 }
@@ -51,8 +75,14 @@ fn flags() -> &'static Flags {
             std::env::var("LARP_CPUFLOW_ADVANCED").ok().as_deref(),
             std::env::var("LARP_CPUFLOW_PLAN").ok().as_deref(),
             std::env::var("LARP_CPUFLOW_OVERLAP").ok().as_deref(),
+            [
+                std::env::var("LARP_CPUFLOW_V2").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_MIP_WAVES").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_DEFERRED_FAST").ok().as_deref(),
+                std::env::var("LARP_CPUFLOW_DRAW_FAST").ok().as_deref(),
+            ],
         );
-        tracing::info!(version = "v1-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, "CPUFlow flags");
+        tracing::info!(version = "v2-dev", enabled = f.enabled, mips = f.mips, submit = f.submit, plan = f.plan, overlap = f.overlap, diag = f.diag, v2 = f.v2.enabled, mip_waves = f.v2.mip_waves, deferred_fast = f.v2.deferred_fast, draw_fast = f.v2.draw_fast, "CPUFlow flags");
         f
     })
 }
@@ -69,13 +99,36 @@ pub(crate) fn plan() -> bool { flags().plan }
 #[inline]
 pub(crate) fn overlap() -> bool { flags().overlap }
 
+#[inline]
+pub(crate) fn mip_waves() -> bool { flags().v2.mip_waves }
+
+#[inline]
+pub(crate) fn deferred_fast() -> bool { flags().v2.deferred_fast }
+
+#[inline]
+pub(crate) fn draw_fast() -> bool { flags().v2.draw_fast }
+
 /// Optional aggregate wall-time diagnostics (not exclusive CPU time).
 /// The hot path does not query the clock when diagnostics are disabled.
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked, TextureSend, PlanIndexBuild, OverlapIndexBuild }
+pub(crate) enum Phase {
+    MipRecord, StaleSpans, JoinRanges, JoinCopyRanges, PlanCardOrder, LateBlocked,
+    TextureSend, PlanIndexBuild, OverlapIndexBuild,
+    SubmitLock, BeforePrepare, PrepareSetup, PrepareAsk, PrepareSteps, PreparePreludes,
+    PrepareFlush, PrepareSnapshots, PrepareTextures, PrepareBuffers, PrepareCard,
+    PrepareTotal, PostPrepareTouch, SubmitExecute,
+}
 
 impl Phase {
-    const ALL: [Self; 9] = [Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges, Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend, Self::PlanIndexBuild, Self::OverlapIndexBuild];
+    const ALL: [Self; 23] = [
+        Self::MipRecord, Self::StaleSpans, Self::JoinRanges, Self::JoinCopyRanges,
+        Self::PlanCardOrder, Self::LateBlocked, Self::TextureSend, Self::PlanIndexBuild,
+        Self::OverlapIndexBuild, Self::SubmitLock, Self::BeforePrepare,
+        Self::PrepareSetup, Self::PrepareAsk, Self::PrepareSteps, Self::PreparePreludes,
+        Self::PrepareFlush, Self::PrepareSnapshots, Self::PrepareTextures,
+        Self::PrepareBuffers, Self::PrepareCard, Self::PrepareTotal,
+        Self::PostPrepareTouch, Self::SubmitExecute,
+    ];
     fn name(self) -> &'static str {
         match self {
             Self::MipRecord => "mip_record",
@@ -87,6 +140,20 @@ impl Phase {
             Self::TextureSend => "texture_send",
             Self::PlanIndexBuild => "plan_index_build",
             Self::OverlapIndexBuild => "overlap_index_build",
+            Self::SubmitLock => "submit_lock",
+            Self::BeforePrepare => "before_prepare",
+            Self::PrepareSetup => "prepare_setup",
+            Self::PrepareAsk => "prepare_ask_once",
+            Self::PrepareSteps => "prepare_steps",
+            Self::PreparePreludes => "prepare_preludes",
+            Self::PrepareFlush => "prepare_flush",
+            Self::PrepareSnapshots => "prepare_snapshots",
+            Self::PrepareTextures => "prepare_textures",
+            Self::PrepareBuffers => "prepare_buffers",
+            Self::PrepareCard => "prepare_card",
+            Self::PrepareTotal => "prepare_total",
+            Self::PostPrepareTouch => "post_prepare_touch",
+            Self::SubmitExecute => "submit_execute",
         }
     }
 }
@@ -126,11 +193,109 @@ impl Drop for Scope {
     fn drop(&mut self) {
         let Some(started) = self.started else { return };
         let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        let s = &STATS[self.phase as usize];
-        s.items.fetch_add(self.items, Ordering::Relaxed);
-        s.total_us.fetch_add(us, Ordering::Relaxed);
-        s.max_us.fetch_max(us, Ordering::Relaxed);
-        s.calls.fetch_add(1, Ordering::Relaxed);
+        record(self.phase, self.items, us);
+    }
+}
+
+fn record(phase: Phase, items: u64, us: u64) {
+    let s = &STATS[phase as usize];
+    s.items.fetch_add(items, Ordering::Relaxed);
+    s.total_us.fetch_add(us, Ordering::Relaxed);
+    s.max_us.fetch_max(us, Ordering::Relaxed);
+    s.calls.fetch_add(1, Ordering::Relaxed);
+}
+
+// Non-overlapping preparation stages. Accumulate durations locally, even when
+// Steps/Preludes alternate; publish only once per submission. Explicit settle
+// waits are subtracted in the same manner as the late submission headline.
+// This measures wall time, not CPU thread time. It does not instrument draws.
+#[derive(Clone, Copy)]
+pub(crate) enum PrepStage { Setup, Ask, Steps, Preludes, Flush, Snapshots, Textures, Buffers, Card }
+
+impl PrepStage {
+    const PHASES: [Phase; 9] = [Phase::PrepareSetup, Phase::PrepareAsk,
+        Phase::PrepareSteps, Phase::PreparePreludes, Phase::PrepareFlush,
+        Phase::PrepareSnapshots, Phase::PrepareTextures, Phase::PrepareBuffers, Phase::PrepareCard];
+}
+
+struct PrepState {
+    start: Instant,
+    last: Instant,
+    settled: std::time::Duration,
+    stage: PrepStage,
+    times: [std::time::Duration; PrepStage::PHASES.len()],
+    visits: [u64; PrepStage::PHASES.len()],
+}
+
+impl PrepState {
+    fn advance(&mut self, now: Instant, settled: std::time::Duration) {
+        let elapsed = now.saturating_duration_since(self.last);
+        self.times[self.stage as usize] += elapsed.saturating_sub(settled.saturating_sub(self.settled));
+        self.visits[self.stage as usize] += 1;
+        self.last = now;
+        self.settled = settled;
+    }
+}
+
+pub(crate) struct PrepTrace(Option<PrepState>);
+
+impl PrepTrace {
+    #[inline]
+    pub(crate) fn new(start: Instant) -> Self {
+        Self(flags().diag.then(|| PrepState {
+            start, last: start, settled: std::time::Duration::ZERO, stage: PrepStage::Setup,
+            times: [std::time::Duration::ZERO; PrepStage::PHASES.len()],
+            visits: [0; PrepStage::PHASES.len()],
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn to(&mut self, stage: PrepStage, settled: std::time::Duration) {
+        if let Some(s) = &mut self.0 {
+            s.advance(Instant::now(), settled);
+            s.stage = stage;
+        }
+    }
+
+    pub(crate) fn finish(self, end: Instant, settled: std::time::Duration) {
+        let Some(mut s) = self.0 else { return };
+        s.advance(end, settled);
+        let us = |d: std::time::Duration| d.as_micros().min(u64::MAX as u128) as u64;
+        for (i, phase) in PrepStage::PHASES.into_iter().enumerate() {
+            if s.visits[i] != 0 { record(phase, s.visits[i], us(s.times[i])); }
+        }
+        record(Phase::PrepareTotal, 0, us(end.saturating_duration_since(s.start).saturating_sub(settled)));
+    }
+}
+
+// Mip recording work counts, collected per batch rather than timing every
+// barrier or CopyTextureRegion call. No shared atomics in the recording loop.
+#[derive(Default)]
+pub(crate) struct MipCounts {
+    calls: std::cell::Cell<u64>,
+    transitions: std::cell::Cell<u64>,
+    copies: std::cell::Cell<u64>,
+    waves: std::cell::Cell<u64>,
+}
+
+static MIP_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+impl MipCounts {
+    #[inline]
+    pub(crate) fn barrier(&self, n: usize) {
+        self.calls.set(self.calls.get() + 1);
+        self.transitions.set(self.transitions.get() + n as u64);
+    }
+    #[inline]
+    pub(crate) fn copy(&self, n: usize) { self.copies.set(self.copies.get() + n as u64); }
+    #[inline]
+    pub(crate) fn wave(&self) { self.waves.set(self.waves.get() + 1); }
+
+    pub(crate) fn report(&self, batched: bool) {
+        if !flags().diag { return }
+        for (c, n) in MIP_COUNTS.iter().zip([self.calls.get(), self.transitions.get(), self.copies.get(), self.waves.get(), u64::from(batched)]) {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
     }
 }
 
@@ -138,6 +303,10 @@ impl Drop for Scope {
 /// concurrent scope completes during the report, not synchronized tracing.
 pub(crate) fn report(frames: f64) {
     if !flags().diag { return }
+    let [barrier_calls, transitions, copy_regions, waves, wave_batches] = MIP_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if barrier_calls != 0 || copy_regions != 0 || wave_batches != 0 {
+        tracing::info!(frames, barrier_calls, transitions, copy_regions, waves, wave_batches, "CPUFlow mip recording work");
+    }
     for phase in Phase::ALL {
         let s = &STATS[phase as usize];
         let calls = s.calls.swap(0, Ordering::Relaxed);
@@ -156,21 +325,56 @@ mod tests {
 
     #[test]
     fn cpuflow_defaults_and_master_gate() {
-        assert_eq!(Flags::resolve(None, None, None, None, None, None, None), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false });
-        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1")), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true });
-        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false });
-        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false });
-        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1")), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false });
-        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None).enabled);
+        assert_eq!(Flags::resolve(None, None, None, None, None, None, None, [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
+        assert_eq!(Flags::resolve(Some("0"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), [None; 4]), Flags { enabled: false, mips: false, submit: false, plan: false, overlap: false, diag: true, v2: V2Flags::default() });
+        assert_eq!(Flags::resolve(Some(" On "), None, None, None, None, None, None, [None; 4]), Flags { enabled: true, mips: true, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
+        assert_eq!(Flags::resolve(Some("1"), Some("off"), Some("TRUE"), Some("0"), None, None, None, [None; 4]), Flags { enabled: true, mips: false, submit: true, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
+        assert_eq!(Flags::resolve(Some("1"), None, Some("false"), None, Some("1"), Some("1"), Some("1"), [None; 4]), Flags { enabled: true, mips: true, submit: false, plan: false, overlap: false, diag: false, v2: V2Flags::default() });
+        assert!(!Flags::resolve(Some("unknown"), None, None, None, None, None, None, [None; 4]).enabled);
+    }
+
+    #[test]
+    fn cpuflow_v2_switches() {
+        let all = [Some("1"), None, None, None];
+        assert_eq!(V2Flags::resolve(true, true, true, all), V2Flags {
+            enabled: true, mip_waves: true, deferred_fast: true, draw_fast: true,
+        });
+        assert_eq!(V2Flags::resolve(false, true, true, all), V2Flags::default());
+        assert_eq!(V2Flags::resolve(true, true, true, [None, Some("1"), Some("1"), Some("1")]), V2Flags::default());
+        let x = V2Flags::resolve(true, false, false, all);
+        assert!(x.enabled && !x.mip_waves && !x.deferred_fast && x.draw_fast);
+        let x = V2Flags::resolve(true, true, true, [Some("1"), Some("0"), Some("0"), Some("0")]);
+        assert!(x.enabled && !x.mip_waves && !x.deferred_fast && !x.draw_fast);
+    }
+
+    #[test]
+    fn cpuflow_prepare_partition_and_settle() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = PrepState {
+            start, last: start, settled: Duration::ZERO, stage: PrepStage::Setup,
+            times: [Duration::ZERO; PrepStage::PHASES.len()], visits: [0; PrepStage::PHASES.len()],
+        };
+        s.advance(start + ms(2), Duration::ZERO);
+        s.stage = PrepStage::Steps;
+        s.advance(start + ms(10), ms(3));
+        s.stage = PrepStage::Preludes;
+        s.advance(start + ms(11), ms(3));
+        s.stage = PrepStage::Steps;
+        s.advance(start + ms(15), ms(4));
+        assert_eq!(s.times[PrepStage::Steps as usize], ms(8));
+        assert_eq!(s.visits[PrepStage::Steps as usize], 2);
+        assert_eq!(s.times.into_iter().sum::<Duration>(), ms(11));
     }
 
     #[test]
     fn cpuflow_advanced_gate_and_individual_overrides() {
-        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None);
+        let both = Flags::resolve(Some("1"), None, None, None, Some("1"), None, None, [None; 4]);
         assert!(both.plan && both.overlap);
-        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"));
+        let plan_only = Flags::resolve(Some("1"), None, None, None, Some("1"), None, Some("0"), [None; 4]);
         assert!(plan_only.plan && !plan_only.overlap);
-        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"));
+        let overlap_only = Flags::resolve(Some("1"), None, None, None, None, None, Some("1"), [None; 4]);
         assert!(!overlap_only.plan && overlap_only.overlap);
     }
 }

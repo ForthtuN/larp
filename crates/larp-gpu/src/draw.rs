@@ -479,6 +479,8 @@ pub(crate) struct State {
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: (usize, Vec<u32>),
+    /// Unused alignment padding of the last table-list scratch allocation.
+    table_tail: TableTail,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -834,6 +836,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
+        self.table_tail.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -865,6 +868,145 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
+    }
+}
+
+/// `HostList::scratch_view` rounds every allocation up to 256 bytes. Table
+/// lists contain only raw-buffer u32 words, so they can share the unused
+/// tail of that reservation. Unlike an eager slab, this requests exactly
+/// the same number of scratch bytes as the original allocation.
+const TABLE_ALIGN_WORDS: usize = 256 / std::mem::size_of::<u32>();
+
+fn table_reserved_words(words: usize) -> Option<usize> {
+    words.checked_add(TABLE_ALIGN_WORDS - 1).map(|n| n & !(TABLE_ALIGN_WORDS - 1))
+}
+
+#[derive(Default)]
+struct TableTail {
+    list: u64,
+    heap: usize,
+    chunk: usize,
+    offset: u64,
+    base: Option<std::ptr::NonNull<u32>>,
+    used: usize,
+    reserved: usize,
+}
+
+// SAFETY: the mapped bytes belong to the owning HostList's scratch allocation;
+// State is used exclusively by its recording call. No pointer is used across
+// a list id change, reset, tables_done or replay. The list retains the buffer.
+unsafe impl Send for TableTail {}
+
+impl TableTail {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// # Safety
+    /// `base` is a mapped, u32-aligned allocation of at least `reserved`
+    /// words owned by the current list, with its first `used` words allocated.
+    /// That allocation remains live for this list id until reset/release.
+    unsafe fn remember(&mut self, list: u64, heap: usize, chunk: usize, offset: u64, base: *mut u32, used: usize, reserved: usize) {
+        self.clear();
+        if used != 0 && used < reserved {
+            *self = Self { list, heap, chunk, offset, base: std::ptr::NonNull::new(base), used, reserved };
+        }
+    }
+
+    fn take(&mut self, list: u64, heap: usize, words: usize) -> Option<(usize, u64, *mut u32)> {
+        if words == 0 || self.list != list || self.heap != heap || self.chunk == 0 {
+            return None;
+        }
+        let base = self.base?;
+        let next = self.used.checked_add(words)?;
+        if next > self.reserved {
+            return None;
+        }
+        let offset = self.offset.checked_add((self.used as u64).checked_mul(4)?)?;
+        // SAFETY: remember's live allocation, with a nonempty disjoint range
+        // inside its reservation. The list and heap keys still match.
+        let ptr = unsafe { base.as_ptr().add(self.used) };
+        self.used = next;
+        Some((self.chunk, offset, ptr))
+    }
+}
+
+#[cfg(test)]
+mod cpuflow_draw_tail_tests {
+    use super::{State, TableTail, table_reserved_words};
+
+    #[test]
+    fn cpuflow_draw_table_tail_packs_disjoint_words_without_extra_reservation() {
+        let sizes = [3usize, 5, 1, 55, 17, 64, 65, 2, 20, 41, 128, 7];
+        let baseline: usize = sizes.iter().map(|&n| table_reserved_words(n).unwrap()).sum();
+        let mut backing = vec![0u32; baseline];
+        let mut tail = TableTail::default();
+        let mut reserved = 0;
+        let mut allocations = 0;
+        let mut places = Vec::new();
+        for (i, n) in sizes.into_iter().enumerate() {
+            let (chunk, offset, to) = tail.take(7, 11, n).unwrap_or_else(|| {
+                let words = table_reserved_words(n).unwrap();
+                let offset = reserved as u64 * 4;
+                // SAFETY: backing has room for every original reservation,
+                // and we never reserve more than that sequence would.
+                let to = unsafe { backing.as_mut_ptr().add(reserved) };
+                unsafe { tail.remember(7, 11, 13, offset, to, n, words) };
+                reserved += words;
+                allocations += 1;
+                (13, offset, to)
+            });
+            assert_eq!(chunk, 13);
+            assert_eq!(offset % 4, 0);
+            let start = (offset / 4) as usize;
+            assert!(start + n <= reserved);
+            assert_eq!(to, unsafe { backing.as_mut_ptr().add(start) });
+            // SAFETY: this is a disjoint allocation within backing.
+            let out = unsafe { std::slice::from_raw_parts_mut(to, n) };
+            assert!(out.iter().all(|&w| w == 0));
+            out.fill(i as u32 + 1);
+            places.push((start, n));
+        }
+        assert!(reserved < baseline);
+        assert!(allocations < sizes.len());
+        for (i, (start, n)) in places.into_iter().enumerate() {
+            assert!(backing[start..start + n].iter().all(|&w| w == i as u32 + 1));
+        }
+    }
+
+    #[test]
+    fn cpuflow_draw_table_tail_respects_keys_capacity_and_clear() {
+        let mut backing = [0u32; 64];
+        let mut tail = TableTail::default();
+        unsafe { tail.remember(7, 11, 13, 256, backing.as_mut_ptr(), 3, 64) };
+        assert!(tail.take(8, 11, 1).is_none());
+        assert!(tail.take(7, 12, 1).is_none());
+        assert!(tail.take(7, 11, 0).is_none());
+        assert!(tail.take(7, 11, 62).is_none());
+        assert!(tail.take(7, 11, usize::MAX).is_none());
+        let (chunk, offset, ptr) = tail.take(7, 11, 61).unwrap();
+        assert_eq!((chunk, offset), (13, 268));
+        assert_eq!(ptr, unsafe { backing.as_mut_ptr().add(3) });
+        assert!(tail.take(7, 11, 1).is_none());
+        tail.clear();
+        assert!(tail.base.is_none());
+        assert!(tail.take(7, 11, 1).is_none());
+        assert_eq!(table_reserved_words(1), Some(64));
+        assert_eq!(table_reserved_words(64), Some(64));
+        assert_eq!(table_reserved_words(65), Some(128));
+        assert_eq!(table_reserved_words(usize::MAX), None);
+    }
+
+    #[test]
+    fn cpuflow_draw_table_tail_does_not_survive_table_release_or_recycle() {
+        let mut backing = [0u32; 64];
+        let mut state = Box::<State>::default();
+        unsafe { state.table_tail.remember(7, 11, 13, 0, backing.as_mut_ptr(), 3, 64) };
+        state.tables_done();
+        assert!(state.table_tail.take(7, 11, 1).is_none());
+        unsafe { state.table_tail.remember(7, 11, 13, 0, backing.as_mut_ptr(), 3, 64) };
+        state.clear_for_recycle();
+        assert!(state.table_tail.take(7, 11, 1).is_none());
     }
 }
 
@@ -2527,6 +2669,7 @@ impl State {
             built_pool,
             lent,
             singles,
+            table_tail,
             list_views,
             tables_gone,
             upload_blocks,
@@ -2598,6 +2741,7 @@ impl State {
         }
         singles.0 = 0;
         singles.1.reuse();
+        table_tail.clear();
         list_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
@@ -3068,6 +3212,7 @@ impl State {
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.mark_used();
+        self.table_tail.clear();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -6128,9 +6273,26 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let optimized = crate::cpuflow::draw_fast();
+        let mut reservation = None;
+        if optimized {
+            let id = list.id();
+            if let Some(place) = self.table_tail.take(id, heap_key, n) {
+                return Some(place);
+            }
+            self.table_tail.clear();
+            // Explicitly request the rounded size, rather than assuming an
+            // unrequested tail is available. The host already rounds to this
+            // size; zero-length requests retain their original path.
+            if n != 0 {
+                let words = table_reserved_words(n)?;
+                reservation = Some((id, words, words.checked_mul(4)? as u64));
+            }
+        }
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        let bytes = reservation.map_or_else(|| n as u64 * 4, |(_, _, bytes)| bytes);
+        let Some((buffer, offset, _, to)) = list.scratch_view(bytes) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -6141,6 +6303,12 @@ impl State {
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
+        }
+        if let Some((id, words, _)) = reservation {
+            // SAFETY: scratch_view returned the requested full reservation,
+            // kept by this list. The initial caller owns only the first n
+            // words. The cached remainder is never returned twice.
+            unsafe { self.table_tail.remember(id, heap_key, chunk, offset, to.cast(), n, words) };
         }
         Some((chunk, offset, to.cast()))
     }
