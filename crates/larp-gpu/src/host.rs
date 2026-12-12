@@ -17048,6 +17048,7 @@ impl Meter {
             crate::texevents::report_upload_ahead();
             crate::heaps::report_upload_growth();
             crate::stream_diag::report();
+            crate::texheap::report_placement_diag();
             let [stream_bursts, slow_presents, gated_submissions, max_drain_us, max_upload_estimate, max_hitch_us] =
                 COMPACT_GATE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
             if stream_bursts != 0 || slow_presents != 0 || gated_submissions != 0 {

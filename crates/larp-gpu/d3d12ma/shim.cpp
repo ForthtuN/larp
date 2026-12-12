@@ -24,6 +24,7 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include "placement_diag.h"
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -100,12 +101,26 @@ static const UINT64 SMALL_MOST = 128 << 10;
 
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
 static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+    placement_diag::Measure timing(&PlacementDiag::info_us, &PlacementDiag::info_calls);
 #if defined(_MSC_VER) || !defined(_WIN32)
     return device->GetResourceAllocationInfo(0, 1, desc);
 #else
     D3D12_RESOURCE_ALLOCATION_INFO info;
     return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
 #endif
+}
+
+static HRESULT allocate_memory(Heaps* heaps, const D3D12MA::ALLOCATION_DESC* desc,
+                               const D3D12_RESOURCE_ALLOCATION_INFO* info, D3D12MA::Allocation** piece) {
+    placement_diag::Measure timing(&PlacementDiag::allocate_us, &PlacementDiag::allocate_calls);
+    return heaps->allocator->AllocateMemory(desc, info, piece);
+}
+
+static HRESULT create_placed(ID3D12Device* device, ID3D12Heap* heap, UINT64 offset,
+                             const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                             ID3D12Resource** texture) {
+    placement_diag::Measure timing(&PlacementDiag::placed_us, &PlacementDiag::placed_calls, true);
+    return device->CreatePlacedResource(heap, offset, desc, state, nullptr, IID_PPV_ARGS(texture));
 }
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
@@ -156,7 +171,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             D3D12MA::ALLOCATION_DESC in = {};
             in.CustomPool = heaps->pools[4];
             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            hr = allocate_memory(heaps, &in, info, &piece);
             if (SUCCEEDED(hr)) pool_idx = 4;
         }
         if (FAILED(hr)) {
@@ -164,7 +179,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
             own.ExtraHeapFlags = holds(target);
             own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-            hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+            hr = allocate_memory(heaps, &own, info, &piece);
             *how = grow || !(heaps->tuning || heaps->split) ? 2 : 3;
         }
     } else {
@@ -188,16 +203,16 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
         in.CustomPool = heaps->pools[pool_idx];
         in.Flags = strategy | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
-        hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        hr = allocate_memory(heaps, &in, info, &piece);
         if (FAILED(hr) && !grow) {
             in.Flags = strategy;
-            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            hr = allocate_memory(heaps, &in, info, &piece);
             *how = 1;
         }
     }
     if (FAILED(hr)) return hr;
     ID3D12Heap* const heap = piece->GetHeap();
-    hr = device->CreatePlacedResource(heap, piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    hr = create_placed(device, heap, piece->GetOffset(), desc, state, texture);
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
     if (SUCCEEDED(hr) && (*how & 2) == 0 && pool_idx < 5) {
         if (out_heap_id) *out_heap_id = reinterpret_cast<UINT64>(heap);
@@ -222,7 +237,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                                            UINT64* bytes, UINT32* how, UINT64* saved,
-                                           UINT64* out_heap_id, UINT32* out_pool) {
+                                           UINT64* out_heap_id, UINT32* out_pool, PlacementDiag* diag) {
+    placement_diag::Request request(diag);
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -256,7 +272,8 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
                                             D3D12_RESOURCE_STATES state, UINT64 avoid_heap,
                                             UINT32 source_pool, UINT64 source_bytes, UINT64 expected_live, UINT64 expected_count,
                                             ID3D12Resource** texture, UINT64* bytes,
-                                            UINT64* out_heap_id, UINT32* out_pool) {
+                                            UINT64* out_heap_id, UINT32* out_pool, PlacementDiag* diag) {
+    placement_diag::Request request(diag);
     *texture = nullptr;
     if (bytes) *bytes = 0;
     if (out_heap_id) *out_heap_id = 0;
@@ -284,7 +301,7 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     in.CustomPool = heaps->pools[source_pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* piece = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    HRESULT hr = allocate_memory(heaps, &in, &info, &piece);
     if (FAILED(hr)) return hr;
     ID3D12Heap* const heap = piece->GetHeap();
     const UINT64 got_heap = reinterpret_cast<UINT64>(heap);
@@ -304,7 +321,7 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     }
 
     ID3D12Resource* res = nullptr;
-    hr = device->CreatePlacedResource(heap, piece->GetOffset(), &desc, state, nullptr, IID_PPV_ARGS(&res));
+    hr = create_placed(device, heap, piece->GetOffset(), &desc, state, &res);
     if (SUCCEEDED(hr)) hr = res->SetPrivateDataInterface(PIECE, piece);
     piece->Release();
     if (FAILED(hr)) {

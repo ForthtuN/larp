@@ -21,6 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include "placement_diag.h"
 
 #include <combaseapi.h>
 #include <mutex>
@@ -7859,6 +7860,7 @@ HRESULT AllocatorPimpl::AllocateHeap(
 
     HRESULT hr;
     ID3D12Heap* heap = nullptr;
+    placement_diag::Measure timing(&PlacementDiag::heap_us, &PlacementDiag::heap_calls, true);
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     if (m_Device4)
         hr = m_Device4->CreateHeap1(&heapDesc, committedAllocParams.m_ProtectedSession, D3D12MA_IID_PPV_ARGS(&heap));
@@ -7870,6 +7872,7 @@ HRESULT AllocatorPimpl::AllocateHeap(
         else
             hr = E_NOINTERFACE;
     }
+    timing.finish();
 
     if (SUCCEEDED(hr))
     {
@@ -8432,6 +8435,7 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
     heapDesc.Flags = m_HeapFlags;
 
     HRESULT hr;
+    placement_diag::Measure timing(&PlacementDiag::heap_us, &PlacementDiag::heap_calls, true);
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     ID3D12Device4* const device4 = m_Allocator->GetDevice4();
     if (device4)
@@ -8444,6 +8448,7 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
         else
             hr = E_NOINTERFACE;
     }
+    timing.finish();
 
     if (SUCCEEDED(hr))
     {
@@ -8665,7 +8670,9 @@ HRESULT BlockVector::Allocate(
     HRESULT hr = S_OK;
 
     {
+        placement_diag::Measure wait(&PlacementDiag::pool_wait_us);
         MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        wait.finish();
         for (allocIndex = 0; allocIndex < allocationCount; ++allocIndex)
         {
             hr = AllocatePage(
