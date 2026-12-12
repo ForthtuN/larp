@@ -13,13 +13,13 @@ out = pathlib.Path(sys.argv[1])
 src = source.read_text(encoding="utf-8")
 
 
-def section(start, end):
-    if src.count(start) != 1 or src.count(end) != 1:
+def section(start, end, text=src):
+    if text.count(start) != 1 or text.count(end) != 1:
         raise SystemExit(f"heap source changed; review extraction: {start!r}, {end!r}")
-    a, b = src.index(start), src.index(end)
+    a, b = text.index(start), text.index(end)
     if a >= b:
         raise SystemExit(f"heap source boundary reversed: {start!r}")
-    return src[a:b]
+    return text[a:b]
 
 
 parts = [
@@ -38,10 +38,19 @@ test_marker = "#[cfg(test)]\nmod tests {"
 if src.count(test_marker) != 1:
     raise SystemExit("heap test module boundary changed")
 parts.append(src[src.index(test_marker):])
+search_hash = ""
+if len(sys.argv) == 3:
+    # Keep the existing lifecycle model, but test the exact pure search
+    # implementation from the diagnostic revision (without Windows APIs).
+    search_source = pathlib.Path(sys.argv[2])
+    search_text = search_source.read_text(encoding="utf-8")
+    parts[2] = section("struct Free {", '#[path = "heap_search_diag.rs"]', search_text)
+    search_hash = "// search source SHA256: " + hashlib.sha256(search_source.read_bytes()).hexdigest() + "\n"
 out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(
     "// Generated from heaps.rs; exact source slices.\n"
     + "// source SHA256: " + hashlib.sha256(source.read_bytes()).hexdigest() + "\n"
+    + search_hash
     + "\n".join(parts),
     encoding="utf-8",
 )

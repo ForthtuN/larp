@@ -49,6 +49,33 @@ jobs:
           "$RUNNER_TEMP/heap-lab/growth-tests" --test-threads=1 | tee results/growth-tests.txt
           rustc +1.98.1 --edition=2024 -O tools/heap-bench/growth_regression.rs -o "$RUNNER_TEMP/heap-lab/growth-model"
           "$RUNNER_TEMP/heap-lab/growth-model" | tee results/growth-model.txt
+      - name: Replay exact diagnostic search revision
+        run: |
+          set -o pipefail
+          REV=09d479e445da967dbdbc6ae90d031d394154b2ab
+          git fetch --no-tags --depth=1 origin "$REV"
+          git show "$REV:crates/larp-gpu/src/heaps.rs" > "$RUNNER_TEMP/heap-lab/diagnostic-source.rs"
+          python3 tools/heap-bench/extract.py "$RUNNER_TEMP/heap-lab/diag-helpers.rs" "$RUNNER_TEMP/heap-lab/diagnostic-source.rs"
+          printf '%s\n' "$REV" > results/diagnostic-source.txt
+          sha256sum "$RUNNER_TEMP/heap-lab/diagnostic-source.rs" "$RUNNER_TEMP/heap-lab/diag-helpers.rs" >> results/diagnostic-source.txt
+          HEAP_HELPERS="$RUNNER_TEMP/heap-lab/diag-helpers.rs" rustc +1.98.1 --edition=2024 -O --test tools/heap-bench/main.rs -o "$RUNNER_TEMP/heap-lab/diag-tests"
+          "$RUNNER_TEMP/heap-lab/diag-tests" --test-threads=1 | tee results/diagnostic-tests.txt
+          HEAP_HELPERS="$RUNNER_TEMP/heap-lab/diag-helpers.rs" rustc +1.98.1 --edition=2024 -O tools/heap-bench/main.rs -o "$RUNNER_TEMP/heap-lab/diag-bench"
+          "$RUNNER_TEMP/heap-lab/diag-bench" | tee results/diagnostic-replay.csv
+          python3 tools/heap-bench/report.py results/diagnostic-replay.csv results/diagnostic-summary.md
+          python3 - <<'PY'
+          import csv
+          def rows(path):
+              with open(path) as f:
+                  result = {}
+                  for r in csv.DictReader(f):
+                      r.pop("replay_ms")
+                      result[(r["workload"], r["policy"], r["seed"])] = r
+                  return result
+          a, b = rows("results/replay.csv"), rows("results/diagnostic-replay.csv")
+          assert a == b, "diagnostic search changed deterministic replay metrics"
+          print(f"Diagnostic search matches all {len(a)} original replay rows")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
